@@ -1,5 +1,39 @@
 # Changelog
 
+## [0.38.4]: Muse-Glimmer-1.5 Doubled Tool Name Fix (PR #181) & Cross-Dialect Tool-Call Parser Hardening
+
+Fixes Muse-Glimmer-1.5's doubled plain tool names (`Bash.Bash` → `Bash`, PR #181 by `@m-yasir`) that previously returned HTTP 500 on long tool lists (such as Claude Code's 12 tools), and follows up with a cross-dialect tool-call parser, JSON Schema coercion, and Anthropic/loop namespace hardening pass across all 9 chat dialects.
+
+### Muse-Glimmer-1.5 Doubled Tool Names (PR #181 by `@m-yasir`; `src/text/chat_muse_parse.c`, `include/osmos/text/chat_muse.h`)
+
+- **Unambiguous `name.name` → `name` fallback (`undoubled`):**
+  - Resolves Muse-Glimmer-1.5's Glimmer-1.0 qualified-name prior (`to=Bash` + `<atem:invoke name="Bash.Bash">`, doubled recipient, or both doubled) back to the plain tool name before comparing recipient and invoke (and before parameter schema lookup), across strict parse, loose truncation fallback, `/v1/chat/completions`, and `/v1/messages`.
+  - Applied strictly where unambiguous: requires a plain tool with that name, no tool with the doubled name, no namespace with that name (`search.search` stays qualified), and no dot in the tool name. Improves valid tool calls on Claude Code's 12-tool prompt from `24/32` to `32/32`.
+
+### Cross-Dialect Tool-Call Parser, Schema & API Hardening (`src/text/{chat_args.*,chat_parse_impl.h,chat_*parse*.c}`, `tools/api/{anthropic.c,loop.c}`)
+
+- **Shared JSON Schema coercion & XML helpers (`chat_args.c`, `chat_args.h`, `chat_parse_impl.h`):**
+  - Resolves local JSON Pointer `$ref` (`#/$defs/...`, `#/definitions/...`, depth-capped at 8 against cycles), `allOf`, `enum`/`const`, and untyped `properties`/`items` schemas across Muse, Hy4, Qwen3.8, Qwen4, LFM3, and MiniCPM5 so Pydantic v2 / FastMCP / MCP object and array arguments are no longer stringified.
+  - Coerces Python `True`/`False`/`None` literals when a parameter's schema permits `boolean`/`null` and does not permit `string`.
+  - Adds O(N) lookahead-safe `cspan_upto_before()` for unescaped closing tags inside tool-call parameter values and accepts both `&apos;` and `&#39;` XML entities unconditionally.
+- **Muse (`chat_muse_parse.c`):**
+  - Evaluates generic `to=tool` on the raw trimmed recipient *before* `undoubled()` so a plain tool named `"tool"` called as `to=tool.tool` cannot match unrelated invokes; handles literal `</atem:parameter>` inside parameter values (matching Meta's `atem.py`), space-trimmed attributes, and optional spaces before `>`.
+- **Qwen3.8 / Qwen4 / LFM3 (`chat_qwen_parse.c`):**
+  - Handles literal `</parameter>` inside parameter values (coding-agent file edits), multiple `<function=...>...</function>` calls inside a single `<tool_call>...</tool_call>` wrapper (strict and loose), and space-trimmed `<parameter= k >` names.
+- **Hy4 / Hy4.1-flash (`chat_hy4_parse.c`):**
+  - Tolerates whitespace between structural tags inside `<tool_calls:...>`, trims leading/trailing whitespace and rejects empty/control-char function and parameter names, and accepts consecutive `<tool_calls:...>` blocks (strict and loose).
+- **MiniCPM5 (`chat_mc5_parse.c`):**
+  - Tolerates whitespace around `<![CDATA[...]]>` and split-CDATA (`]]]]><![CDATA[>`), handles literal `</param>` inside unescaped values, trims `<param name=" k ">`, allows spaces before `>`, and supports self-closing `<function name="f"/>` and `<param name="k"/>`.
+- **Inkling-2 & Mistral 5 (`chat_ink2_parse.c`, `chat_m5_parse.c`):**
+  - Inkling-2 trims spaces around header/JSON call names, accepts omitted or `null` `"args"` as `{}`, and tolerates inter-block whitespace in `ichat_header`, `ichat_parse_shaped`, and `ichat_loose`.
+  - Mistral 5 trims leading/trailing newlines/tabs around tool names (still rejecting internal control chars) and accepts empty `[ARGS]` or `[ARGS]null` as `{}`.
+- **DeepSeek & Anthropic API (`chat_parse.c`, `tools/api/anthropic.c`, `tools/api/loop.c`):**
+  - Preserves DeepSeek `"namespace"` (`ns::fn`) on both non-streaming and streaming `/v1/messages` `tool_use` blocks and in `loop_read` call identity; tolerates trailing whitespace after `</｜DSML｜ calls>` before EOS and space-trimmed invoke names.
+
+### Verification
+
+- `make tests` (including new regression tests across `test_chat_muse`, `test_chat_qwen`, `test_chat_hy4`, `test_chat_mc5`, `test_chat_ink2`, `test_chat_m5`, `test_chat`, `test_api_safety`), `make api-test` (`289/289` ok, 30 skipped for absent local models), `make asan` (ASan/LSan/UBSan), and `make tsan` all pass with zero warnings, leaks, or data races.
+
 ## [0.38.3]: Hy4.1-Flash Concurrency & DFly2.1 Drafter Engine + NemoChonk Nano Sparse MXFP4 Down Planes (`+11–16%` Nano, `-406 MB` DFly2.1 VRAM)
 
 Accelerates **AMD Strix Halo (`gfx1151`)** lossless `Hy4.1-flash-INT4` multi-stream decode/verify + **DFly2.1** speculative drafting and **NemoChonk Nano** MXFP4 routed-expert decode while preserving **100% 0-ULP bit-exact parity** against `v0.38.2` (`plain == drafted`, `S=1 == S=2 == S=4 == S=8`) and **0 B register spills** across all Hy4.1-flash, DFly2.1, and NemoChonk Nano kernels. On `Hy4.1-flash-INT4` 2K/128–96 concurrency benchmarks (`S=1/2/4/8`), drafted throughput improves **`+8.3%` at `S=1`** (`39.23 → 42.49 tok/s`), **`+6.3%` steady / `+5.6%` clean at `S=2`** (`51.34 → 54.55` / `51.54 → 54.45 tok/s`), **`+4.3%` steady / `+2.8%` clean at `S=4`** (`54.61 → 56.98` / `52.27 → 53.73 tok/s`), and **`+7.1%` clean at `S=8`** (`57.91 → 62.05 tok/s`, steady `64.04 → 64.95 tok/s`), with plain multi-stream decode up **`+2.9%` at `S=8`** (`55.86 → 57.46 tok/s`), DFly2.1 latency cut **`-28%` at `S=4`** (`16.51 → 11.92 ms`) and **`-37%` at `S=8`** (`~25.8 → 16.2 ms`), and **`-406 MB` VRAM** saved on the drafter. On `NemoChonk-Nano-95B` (unified memory, resident MXFP4 experts), skipping zero squared-ReLU inputs in the down projection accelerates lossless BF16 decode by **`+11.3%` to `+14.8%` drafted** (`S=1/2/4/8`: `57.5 / 83.1 / 116.0 / 155.4 → 64.0 / 94.9 / 132.3 / 178.4 tok/s` steady; `173.4 tok/s` clean at `S=8`) and **`+4.0%` to `+14.6%` plain** (`29.9 / 52.0 / 85.8 / 116.1 → 31.1 / 56.2 / 96.1 / 133.1 tok/s` clean), and pushes `--q8-dense` to **`75.8 tok/s` (`S=1`) / `147.0 tok/s` (`S=4`)** drafted with bit-exact answers.
