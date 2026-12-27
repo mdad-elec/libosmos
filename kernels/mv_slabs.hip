@@ -38,7 +38,11 @@ bool by_tokens(uint32_t n_tok, const slabs::Slab* s, hipStream_t st) {
 
 template <int NT = 1>
 bool by_tokens_bf16_f32(uint32_t n_tok, const slabs::Slab* s, hipStream_t st) {
+#if defined(__CUDACC__)
+  constexpr int u = NT == 1 ? 4 : 2, uf = NT == 1 ? 4 : NT == 2 ? 2 : 1;
+#else
   constexpr int u = NT == 1 ? 8 : 4, uf = NT == 1 ? 4 : 2;
+#endif
   if (n_tok == NT) return slabs::launch<quant::kBF16, NT, 1, u, uf, quant::kF32>(s[1], s[2], s[0], st);
   if constexpr (NT < 4) return by_tokens_bf16_f32<NT + 1>(n_tok, s, st);
   return false;

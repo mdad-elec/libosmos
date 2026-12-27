@@ -666,6 +666,9 @@ bool fwd_cpu_submit(Forward *f, int l, uint32_t picks, uint32_t nc, const int32_
 /* hip_ds4_make.c / hip_ds4_mgpu.c: per-stage buffer init/teardown and multi-GPU pipeline split */
 bool fwd_stage_init_bufs(Forward *f, bool has_npu, uint32_t kv_tokens, char *err);
 void fwd_stage_destroy_body(Forward *f);
+#ifndef __HIP_PLATFORM_AMD__
+void fwd_cuda_auto_cpu(Forward *f, uint32_t n_stages);
+#endif
 bool ds4_mgpu_plan(const Weights *w, int n_layers, const ForwardOptions *o, uint32_t kv_pages,
                    uint32_t layer_lo[OSMOS_MAX_GPUS], uint32_t layer_hi[OSMOS_MAX_GPUS], char err[OSMOS_ERR]);
 bool ds4_mgpu_create_stages(Forward *f, const ForwardOptions *o, uint32_t kv_tokens,

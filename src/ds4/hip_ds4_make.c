@@ -91,11 +91,12 @@ static int ds4_cuda_phys_cores(void)
 }
 
 /* Auto-enable 0-ULP AVX-512 VNNI hybrid CPU+GPU decode for Tier-1 RAM-spilled experts on discrete CUDA GPUs when the
-   caller did not pass --cpu-threads. Degrades silently if CPU lacks AVX-512 VNNI or RAM headroom is tight. */
-static void ds4_cuda_auto_cpu(Forward *f, uint32_t n_stages)
+   caller did not pass --cpu-threads. Called before experts_plan()/experts_create() so 70+ GiB hipHostRegister()
+   metadata cannot starve the ~55 MiB pinned CpuLane buffers; degrades silently if CPU lacks AVX-512 VNNI or RAM is tight. */
+void fwd_cuda_auto_cpu(Forward *f, uint32_t n_stages)
 {
   if (!f || f->cpu || f->lane_threads || !f->lane || f->no_int8 || !q8_enabled() || f->w4a4_experts || f->whole ||
-      !f->mem || !ledger_is_discrete(f->ledger) || f->stage_ring.slab_bytes == 0)
+      !ledger_is_discrete(f->ledger))
     return;
   const char *env = getenv("OSMOS_DS4_CPU");
   if (env && env[0] == '0' && env[1] == '\0')
@@ -112,7 +113,7 @@ static void ds4_cuda_auto_cpu(Forward *f, uint32_t n_stages)
     if (L->exp_gate->type == L->exp_up->type)
       any_eq = true;
   }
-  if (!any_eq || ledger_ram_left_settled(f->ledger) < (128ull << 20))
+  if (!any_eq || ledger_ram_left_settled(f->ledger) < (256ull << 20))
     return;
   const int n_phys = ds4_cuda_phys_cores();
   int auto_t = n_phys > 1 ? n_phys - 1 : 0;
@@ -628,8 +629,6 @@ Forward *forward_create_with(const Weights *w, const ForwardOptions *o, char err
     for (uint32_t d = 0; d < n_stages; d++)
       if (f->stages[d])
         f->stages[d]->pcie_gbps = ds4_cuda_pcie_gbps(f->stages[d]->device_id);
-    if (!o->cpu_threads)
-      ds4_cuda_auto_cpu(f, n_stages);
   }
 #endif
   for (uint32_t d = 0; ok && d < n_stages; d++)
