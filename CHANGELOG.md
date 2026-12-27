@@ -37,6 +37,12 @@ Pushes **AMD Strix Halo (`gfx1151`)** `Hy4.1-flash-INT4` plain and multi-stream 
 - The router reads F32 `x` at every step size, a prompt's included, so picks and logits keep their bits. Unified memory only; CUDA's joints are untouched.
 - On top of the passes above (`ab.py`, two rounds each way): `S=1` plain / drafted `+0.8% / +1.2%`, `S=2` `+1.5% / +1.4%`, `S=4` `+1.2% / +1.1%`, `S=8` `+2.0% / +0.5%`, all hashes `v0.38.4`'s.
 
+### DeepSeek: a Decode's Math No Longer Depends on Its Round's Size (`src/ds4/`)
+
+- A decode or verify step of `n_experts / n_used` rows or more (V4.1-Flash: 64) took a prompt's f16 math for the routed experts instead of the lane's int8, so every row of it left the bits it has alone. One to eight drafting streams never reach it (48 rows); a full round of 11 or more does. In the code since `0.5.x`'s split of prompt and decode steps.
+- `fwd_small` now takes every decode step a round can have (`LANE_TOKENS`: `OSMOS_MAX_LANES` x a draft block and its token, 384 rows), the lane's, CPU half's and staging buffers sized to it. A prompt's read is unchanged.
+- `test_lane_gpu`: 384 rows a token a step alone, then in rounds of 63, 64, 66, 96 and 384, and 64 and 96 with most experts streamed and the CPU half on - every row's stream bit for bit. The old rule fails it at 64 (64 of 64 rows).
+
 ### Verification
 
 - **Hy4.1-Flash 0-ULP A/B (`v0.38.3 → v0.38.5`, AMD Strix Halo `gfx1151`, `calib16k.txt[:2048]`):**

@@ -94,10 +94,10 @@ bool fwd_npu_make(Forward *f, const char *dir, float share, char *err)
 }
 
 /* what the NPU takes of layer l: bit 0 its gate and up, bit 1 its down. Always active during prompt reads
-   (f->reading, at ANY chunk size for 100% split/batch invariance) and on large non-lane steps (pairs >= E) */
+   (f->reading, at ANY chunk size for 100% split/batch invariance) and on large non-lane steps (pairs >= E, not fwd_small's) */
 uint32_t fwd_npu_layer(const Forward *f, int l, uint32_t pairs)
 {
-  if (!f->npu || (!f->reading && pairs < (uint32_t)f->g->n_experts))
+  if (!f->npu || (!f->reading && (pairs < (uint32_t)f->g->n_experts || fwd_small(f, pairs))))
     return 0;
   const LayerWeights *L = &f->w->layer[l];
   return (uint32_t)(L->exp_gate->type == L->exp_up->type && npu_has(f->npu, NPU_GATE_UP, L->exp_gate->type)) |

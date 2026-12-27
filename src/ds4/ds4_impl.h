@@ -34,12 +34,14 @@
 #include "osmos/gpu/w4a4.h"
 #include "osmos/model/engram.h"
 #include "osmos/npu/npu.h"
+#include "osmos/ds4/drafter.h"
 #include "osmos/ds4/forward.h"
 #include "osmos/gpu/overflow.h"
 #include "osmos/model/dspark.h"
 #include "osmos/ds4/recur.h"
 #include "osmos/recur/recur.h"
 #include "osmos/run/adapter_gpu.h"
+#include "osmos/run/engine.h"
 
 #define FWD_MAX_FILES WEIGHTS_MAX_FILES
 #define FWD_SCORE_BYTES (512ull << 20) /* the indexer's scores at most: past it a step is scored in chunks of
@@ -52,7 +54,10 @@
 #define FWD_PEND_ROWS(step, r) ((step) + (r) - 1)
 #define FWD_MAX_STEP FORWARD_MAX_TOKENS             /* the experts' tokens: a layer's every sub-batch at once */
 #define FWD_MAX_GROUPS 64                           /* a layer's wo_a groups */
-#define LANE_PAIRS OPS_MAX_EXPERTS             /* a small step's pairs (the lane's): fewer than a layer's experts */
+/* the largest decode step the lane takes: a round of the engine's every lane, each its last token and a whole draft
+   block. a decode's math is the lane's at every size a round can have (never a matter of how many rows share it) */
+#define LANE_TOKENS (OSMOS_MAX_LANES * (DRAFTER_BLOCK + 1))
+#define LANE_PAIRS (LANE_TOKENS * OPS_MAX_TOPK) /* a small step's pairs (the lane's) at most */
 #define LANE_ROWS (LANE_PAIRS + MV_MAX_TOKENS) /* the lane's rows' buffers: an entry's rows past it read, not used */
 /* a sequence's window rings at most: a layer's, and a looped core's layers' again for each pass past the first (the
    recur module's slots: osmos/recur/schedule.h) */
@@ -134,7 +139,8 @@ static inline uint64_t fwd_up_bytes(uint64_t pairs, uint32_t experts, bool has_n
   const uint64_t r2 = pairs / 33 < (uint64_t)experts ? pairs / 33 : (uint64_t)experts;
   const uint64_t te = nd + r1 + r2 + pairs / 65;
   const uint64_t tiles_b = pairs * 4 + te * (5 * 4 + 3 * 8) + 2 * slots * 4 + 3 * (uint64_t)experts * 4 + 13 * 16;
-  const uint64_t small_b = nd * (4 * 4 + 3 * 8) + 6 * 16;
+  const uint64_t lane = pairs < LANE_PAIRS ? pairs : LANE_PAIRS;
+  const uint64_t small_b = lane * (4 * 4 + 3 * 8) + 6 * 16;
   const uint64_t w4_ne = pairs <= (uint64_t)experts ? pairs : (uint64_t)experts + (pairs - (uint64_t)experts) / W4A4_GROUP_CHUNK;
   const uint64_t w4_b = 2 * pairs * 4 + w4_ne * (2 * 4 + 3 * 8) + 8 * 16;
   uint64_t m = host_b > tiles_b ? host_b : tiles_b;
@@ -469,12 +475,18 @@ static inline bool fwd_mm_takes(uint32_t type, uint32_t rows, uint32_t cols)
   return mm_known(type) && mm_fits(type, rows, cols);
 }
 
-/* a small step's routed experts the lane's (int8, the matvec's order): a step of `picks` under n_experts, the lane
-   set, and not a prompt's read - which takes the large steps' (mm's) math at any size, so a prompt's bits are its
+/* a small step's routed experts the lane's (int8, the matvec's order): a decode or a verify of up to LANE_TOKENS rows,
+   the lane set, and not a prompt's read - which takes the large steps' (mm's) math at any size, so a prompt's bits are its
    own however it is split and wherever its read began */
 static inline bool fwd_small(const Forward *f, uint32_t picks)
 {
-  return f->lane && !f->reading && picks < (uint32_t)f->g->n_experts;
+  return f->lane && !f->reading && picks <= LANE_TOKENS * (uint32_t)f->g->n_used;
+}
+
+/* the most tokens of a small step this forward can be given (its lane's buffers) */
+static inline uint32_t fwd_lane_tokens(const Forward *f)
+{
+  return f->max_tokens < LANE_TOKENS ? f->max_tokens : LANE_TOKENS;
 }
 
 static inline bool fwd_vram_ready(const Forward *f, uint32_t unit, const void *ex[POOL_PARTS])

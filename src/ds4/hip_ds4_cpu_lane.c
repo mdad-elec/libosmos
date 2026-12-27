@@ -21,11 +21,7 @@ static bool refused(Forward *f, char *err, const char *why)
 bool fwd_cpu_create(Forward *f, int threads, const int *cores, char *err)
 {
   const Geometry *g = f->g;
-  const uint64_t D = (uint64_t)g->n_embd, S = (uint64_t)f->max_tokens, K = (uint64_t)g->n_used;
-  const uint64_t E = (uint64_t)g->n_experts, pairs = f->lane_pairs, rows = f->lane_rows;
-  uint64_t toks = (E > 1 && K) ? ((E - 1) / K < S ? (E - 1) / K : S) : 1;
-  if (!toks)
-    toks = 1;
+  const uint64_t D = (uint64_t)g->n_embd, pairs = f->lane_pairs, rows = f->lane_rows, toks = fwd_lane_tokens(f);
   int auto_cores[CPU_LANE_THREADS_MAX];
   const int *pin = cores ? cores : (cpu_lane_pick_cores(threads, auto_cores) ? auto_cores : NULL);
   if (!(f->cpu = cpu_lane_create(threads, pin, (uint32_t)pairs, (uint32_t)D, (uint32_t)g->expert_ff)))

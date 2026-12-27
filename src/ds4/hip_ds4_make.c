@@ -65,7 +65,7 @@ static bool scratch(Forward *f, bool has_npu)
   const uint64_t ih = g->ix_head_dim, nh = g->ix_heads, egv = cols * (uint64_t)g->engram_head_dim;
   const uint64_t B = f->step, Fs = OPS_MAX_SELECT, NS = f->n_subs;
   const uint64_t S = f->max_tokens, P = S * K, E = (uint64_t)g->n_experts;
-  const uint64_t hh_rows = (has_npu || f->int4) ? P : (P < E ? P : E);
+  const uint64_t lane_p = (uint64_t)fwd_lane_tokens(f) * K, hh_rows = (has_npu || f->int4) ? P : lane_p;
   uint64_t widest = (uint64_t)g->o_groups * g->o_lora > D ? (uint64_t)g->o_groups * g->o_lora : D;
   widest = HQ > widest ? HQ : widest;
   if (f->eg_layers && egv > widest)

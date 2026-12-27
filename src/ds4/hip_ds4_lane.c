@@ -84,17 +84,9 @@ bool fwd_lane_make(Forward *f, int cpu_threads, const int *cpu_cores, char *err)
     return osmos_fail(err, "the lane: a count of CPU threads it does not take");
   const Geometry *g = f->g;
   const uint64_t D = (uint64_t)g->n_embd, FF = (uint64_t)g->expert_ff;
-  const uint64_t S = (uint64_t)f->max_tokens, K = (uint64_t)g->n_used, E = (uint64_t)g->n_experts;
-  /* A6: small steps have picks < E and <= S*K, and tokens <= min(S, (E-1)/K) */
-  uint64_t pairs = S * K < E ? S * K : E;
-  if (!pairs)
-    pairs = 1;
-  if (pairs > LANE_PAIRS)
-    pairs = LANE_PAIRS;
-  const uint64_t rows = pairs + MV_MAX_TOKENS;
-  uint64_t toks = (E > 1 && K) ? ((E - 1) / K < S ? (E - 1) / K : S) : 1;
-  if (!toks)
-    toks = 1;
+  const uint64_t K = (uint64_t)g->n_used;
+  /* small steps: tokens <= min(S, LANE_TOKENS), picks K each (fwd_small) */
+  const uint64_t toks = fwd_lane_tokens(f), pairs = toks * K, rows = pairs + MV_MAX_TOKENS;
   f->lane_pairs = (uint32_t)pairs, f->lane_rows = (uint32_t)rows;
   /* B3: lane_q/lane_qd store FF-wide hidden activations; skip int8 buffers when int8 cannot run */
   const bool want_q8 = (!f->no_int8 || cpu_threads > 0 || f->lane_threads > 0) && D % LANE_Q8_VALUES == 0 &&
