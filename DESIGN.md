@@ -10566,3 +10566,34 @@ Follow-up hardening and Strix Halo (`gfx1151`) optimization pass on top of PR #1
   with tokens), every scale. Both use two experts of their own weights. Eight kernels made wrong by one line each fail them.
   `test_m5_parity_gpu` covers the engine: close to v0.38.2's goldens, and bit for bit between resident experts (planes) and
   streamed ones (the file's layout), for decode, the drafter and a prompt.
+
+### Muse says a plain tool's name twice: `Read.Read` is `Read` (design + measured, 2026-12-27)
+
+- **The problem.** Given a long tool list, Muse-Glimmer-1.5 often writes a plain tool's call as
+  `to=Bash<|message|>...<atem:invoke name="Bash.Bash">`. The parse wants the recipient and the invoke's name equal, so the
+  turn was a 500 ("ATEM invoke name does not match recipient"). At times it doubles both: that parsed, and the client got a
+  call of a tool it never gave (`Read.Read`). Claude Code retried, then ended the session.
+- **Why.** Not the render: with Claude Code's 12 tools and system prompt, `musechat_render` is byte for byte Meta's
+  template, but for its `Current date` line. Glimmer 1.0's template listed a plain tool as the recipient `Bash.*`, and Meta's
+  own server (pytorch/executorch, `examples/models/muse-glimmer/serving`) still shows the model `lookup` as `lookup.lookup`
+  by default. Its parser calls this "Muse Glimmer 1.0's qualified-name prior"; 1.5's template lists plain names, and the
+  habit shows.
+- **The decision** (`undoubled`, `src/text/chat_muse_parse.c`). Meta's fallback (`tool_parsers/atem.py`, `_parse_calls`): a
+  name that is no tool's, but is a plain tool's said twice, is that tool. Here it is applied to the recipient too, as this
+  parse compares the two. A namespace of that name also keeps it as written (`search.search` could be its function), and a
+  tool with a dot in its name is never doubled, as in Meta's. Every other mismatch is refused as before.
+- **Not taken.** Showing the tools as `Name.Name` and mapping them back, as Meta's server does: no call was misnamed in the
+  30 of 32 requests that finished (2 timed out at 90 s), but the prompt would no longer be the 1.5 template's. A grammar over the names, as
+  llama.cpp: the engine has none. vLLM's wider rule (`Bash.command` and `Bash.` are `Bash`): neither was seen here.
+- **Measured** (Strix Halo, `muse-glimmer-1.5`, 4 streams, one request a call, sampled at the pack's temperature 1):
+
+  | valid calls | v0.38.3 | with this |
+  |---|---:|---:|
+  | Claude Code 2.1.358's prompt, 12 tools | 24 of 32 | 32 of 32 |
+  | a one-line system prompt, 12 tools with short descriptions | 62 of 64 | 64 of 64 |
+
+  An earlier run of the first row, on v0.38.2 with the same parser, gave 20 of 32, and 32 of 32 with this. With 2 or 4
+  tools it was not seen (0 of 16, 0 of 64).
+- **Tests.** `test_chat_muse`: 13 pairs of recipient and invoke name, over plain tools, a real `search.search`, a namespace,
+  and names that only look doubled. The change broken in seven ways, one at a time, fails it each time. `test_api`: the three doubled
+  forms through `/v1/chat/completions` (streamed) and `/v1/messages`.

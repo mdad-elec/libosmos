@@ -132,6 +132,27 @@ static void emit_param_val(JsonBuf *args, const char *raw, size_t n, const Json 
   json_dump_string(args, raw, n);
 }
 
+/* a plain tool's name said twice ("Read.Read") is that tool, where no tool or namespace could be meant by it */
+static Span undoubled(const Json *tools, Span name)
+{
+  const size_t half = name.n / 2;
+  if (!half || name.n != 2 * half + 1 || memchr(name.p, '.', name.n) != name.p + half ||
+      memcmp(name.p, name.p + half + 1, half) || !tools || tools->type != JSON_ARRAY)
+    return name;
+  bool plain = false;
+  for (size_t i = 0; i < tools->n; i++)
+  {
+    const Json *t = tools->item[i], *nm = json_get(chat_fn_obj(t), "name");
+    if (!nm || nm->type != JSON_STRING)
+      continue;
+    const bool is_half = nm->len == half && !memcmp(nm->s, name.p, half);
+    if ((is_half && is_jstr(json_get(t, "type"), "namespace")) || (nm->len == name.n && !memcmp(nm->s, name.p, name.n)))
+      return name;
+    plain |= is_half;
+  }
+  return plain ? (Span){name.p, half} : name;
+}
+
 static bool parse_atem_body(Span body, const char *recip, size_t recip_n, const Json *tools, JsonBuf *calls,
                             size_t *n_calls, bool loose, bool *oom_out, char err[OSMOS_ERR])
 {
@@ -147,6 +168,8 @@ static bool parse_atem_body(Span body, const char *recip, size_t recip_n, const 
       return osmos_fail(err, "tool block missing <atem:function_calls> wrapper");
     body.n -= cl_n;
   }
+  const Span to = undoubled(tools, (Span){recip, recip_n});
+  recip = to.p, recip_n = to.n;
   const bool generic_tool = recip_n == 4 && !memcmp(recip, "tool", 4);
   size_t invoked = 0;
   while (body.n)
@@ -162,7 +185,7 @@ static bool parse_atem_body(Span body, const char *recip, size_t recip_n, const 
     if (!cspan_upto(&body, "\">", &raw_name) || !raw_attr_ok(raw_name))
       return loose ? (invoked > 0) : osmos_fail(err, "unclosed or malformed <atem:invoke> tag");
     JsonBuf fn_buf = {0};
-    const Span fn = cspan_unescape_xml(raw_name, &fn_buf, true);
+    const Span fn = undoubled(tools, cspan_unescape_xml(raw_name, &fn_buf, true));
     if (fn_buf.oom)
     {
       if (oom_out)

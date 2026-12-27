@@ -486,6 +486,52 @@ int main(void)
     assert(json_get(args, "n")->type == JSON_INT && !strcmp(json_get(args, "n")->s, "7"));
     json_free(args), json_free(j), free(out.p);
 
+    /* 1b. a plain tool's name said twice is that tool, in the recipient, the invoke or both; not where another tool
+       could be meant, nor where there is no such tool. want: the call's name, or NULL where the parse refuses it */
+    {
+#define PLAIN(n) "{\"type\":\"function\",\"function\":{\"name\":\"" n "\"}}"
+#define SPACE(n, f) "{\"type\":\"namespace\",\"name\":\"" n "\",\"tools\":[{\"name\":\"" f "\"}]}"
+      static const struct
+      {
+        const char *tools, *to, *name, *want;
+      } said[] = {
+          {"[" PLAIN("search") "]", "search", "search.search", "search"},
+          {"[" PLAIN("search") "]", "search.search", "search", "search"},
+          {"[" PLAIN("search") "]", "search.search", "search.search", "search"},
+          {"[" PLAIN("search") "]", "tool", "search.search", "search"},
+          {"[" PLAIN("a.b") "]", "a.b", "a.b.a.b", NULL},
+          {"[" PLAIN("search") "," PLAIN("search.search") "]", "search.search", "search.search", "search.search"},
+          {"[" PLAIN("search") "," PLAIN("search.search") "]", "search", "search.search", NULL},
+          {"[" SPACE("search", "search") "]", "search.search", "search.search", "search.search"},
+          {"[" PLAIN("search") "," SPACE("search", "find") "]", "search", "search.search", NULL},
+          {"[" PLAIN("search") "]", "find.find", "find.find", "find.find"},
+          {"[" PLAIN("search") "]", "search", "search.finder", NULL},
+          {"[" PLAIN("search") "]", "search", "search.search.search", NULL},
+          {"[" PLAIN("search") "]", "search", "search.", NULL},
+      };
+#undef PLAIN
+#undef SPACE
+      for (size_t i = 0; i < sizeof said / sizeof *said; i++)
+      {
+        char buf[512];
+        snprintf(buf, sizeof buf,
+                 " to=%s<|message|><atem:function_calls>\n<atem:invoke name=\"%s\">\n</atem:invoke>\n"
+                 "</atem:function_calls><|eot|>",
+                 said[i].to, said[i].name);
+        Json *given = must_json(said[i].tools);
+        JsonBuf o = {0};
+        const bool ok = musechat_parse(buf, strlen(buf), given, &o, err);
+        assert(ok == (said[i].want != NULL) && (ok || strstr(err, "does not match recipient")));
+        if (ok)
+        {
+          Json *d = must_json(o.p);
+          assert(!strcmp(json_str(json_get(json_get(d, "tool_calls")->item[0], "function"), "name"), said[i].want));
+          json_free(d);
+        }
+        free(o.p), json_free(given);
+      }
+    }
+
     /* 2. musechat_loose_with preserves completed call #1 (schema-typed) when parallel call #2 is truncated */
     const char *trunc_tc =
         " to=self<|message|>plan<|eom|>"

@@ -4728,6 +4728,16 @@ MUSE = os.environ.get("OSMOS_TEST_MUSE") or os.path.expanduser(
 )
 
 
+# a plain tool Read said twice, as Muse does with a long tool list: in the invoke, the recipient, both
+READ_TWICE_SCHEMA = {"type": "object", "properties": {"n": {"type": "integer"}}}
+READ_TWICE = [
+    f" to={to}<|message|><atem:function_calls>\n"
+    f'<atem:invoke name="{name}">\n<atem:parameter name="n">7</atem:parameter>\n'
+    "</atem:invoke>\n</atem:function_calls><|eot|>"
+    for to, name in (("Read", "Read.Read"), ("Read.Read", "Read"), ("Read.Read", "Read.Read"))
+]
+
+
 @unittest.skipUnless(os.path.exists(MUSE), "no Muse-Glimmer-1.5 GGUF on this machine")
 class MuseGlimmerApi(Served, unittest.TestCase):
     """Meta Muse-Glimmer-1.5 ATEM Harmony dialect end-to-end through osmos-api (streaming, ATEM tools, response_format)"""
@@ -4781,6 +4791,15 @@ class MuseGlimmerApi(Served, unittest.TestCase):
         self.assertEqual(json.loads(tcs[1]["function"]["arguments"]), {"q": "muse"})
         fin = [e for e in ev if e["choices"] and e["choices"][0]["finish_reason"]]
         self.assertEqual(fin[0]["choices"][0]["finish_reason"], "tool_calls")
+
+    def test_1b_a_plain_tools_name_said_twice(self):
+        self.ready()
+        tools = [{"type": "function", "function": {"name": "Read", "parameters": READ_TWICE_SCHEMA}}]
+        for text in READ_TWICE:
+            self.reply(text)
+            ev = self.stream({"messages": [{"role": "user", "content": "x"}], "tools": tools})
+            tcs = [tc["function"] for e in ev if e["choices"] for tc in e["choices"][0]["delta"].get("tool_calls", [])]
+            self.assertEqual([(f["name"], json.loads(f["arguments"])) for f in tcs], [("Read", {"n": 7})], text)
 
     def test_2_response_format_and_effort_refusals(self):
         self.ready()
@@ -6062,6 +6081,19 @@ class AnthropicMuseApi(Served, unittest.TestCase):
                             if n == "content_block_delta" and d["delta"]["type"] == "input_json_delta")
         self.assertEqual(json.loads(tool_json), {"cmd": "ls"})
         self.assertEqual(evs[-2][1]["delta"]["stop_reason"], "tool_use")
+
+    def test_1_a_plain_tools_name_said_twice(self):
+        self.ready()
+        for text in READ_TWICE:
+            self.reply(text)
+            st, raw = self.post_msg({
+                "model": "claude-sonnet-4-6", "max_tokens": 64,
+                "tools": [{"name": "Read", "input_schema": READ_TWICE_SCHEMA}],
+                "messages": [{"role": "user", "content": "x"}],
+            })
+            self.assertEqual(st, 200, raw)
+            uses = [(b["name"], b["input"]) for b in json.loads(raw)["content"] if b["type"] == "tool_use"]
+            self.assertEqual(uses, [("Read", {"n": 7})], text)
 
 
 class AnthropicVisionApi(Served, unittest.TestCase):
