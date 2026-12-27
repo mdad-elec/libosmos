@@ -290,6 +290,44 @@ uint64_t gpu_table_bytes_dq(const Gguf *g, void *const *dev, const bool *shared,
   return n;
 }
 
+bool gpu_narrow_bf16(OsmosLedger *l, const Gguf *g, void **dev, uint32_t *dq_type, const GgufTensor *t)
+{
+  if (!g || !dev || !dq_type || !t || t < g->tensors || (size_t)(t - g->tensors) >= g->n_tensors)
+    return false;
+  const size_t idx = (size_t)(t - g->tensors);
+  if (t->type != QTYPE_F32 || t->n_dims != 2 || !dev[idx] || dq_type[idx])
+    return true;
+  if (t->dims[0] % 8u != 0u) /* CUDA quant::decode<kBF16> uses 16B uint4 loads (8 BF16 elements) */
+    return true;
+  const uint64_t to = osmos_dq_bytes(QTYPE_BF16, t->dims[1], t->dims[0]), n = to / QTYPE_BF16_BYTES;
+  if (!to || n > UINT64_MAX / QTYPE_F32_BYTES || t->bytes != n * QTYPE_F32_BYTES)
+    return false;
+  uint32_t *v = malloc(t->bytes);
+  bool ok = v && hipMemcpy(v, dev[idx], t->bytes, hipMemcpyDeviceToHost) == hipSuccess;
+  uint32_t low = 0;
+  for (uint64_t i = 0; ok && i < n; i++)
+    low |= v[i] & 0xFFFFu;
+  if (ok && !low)
+  {
+    uint16_t *b = (uint16_t *)v; /* in place: value i's half never past value i */
+    for (uint64_t i = 0; i < n; i++)
+    {
+      uint32_t x;
+      memcpy(&x, (const char *)v + i * sizeof x, sizeof x);
+      const uint16_t top = (uint16_t)(x >> 16);
+      memcpy((char *)b + i * sizeof top, &top, sizeof top);
+    }
+    void *p = NULL;
+    ok = ledger_malloc(l, &p, to) == hipSuccess;
+    if (ok && !(ok = hipMemcpy(p, b, to, hipMemcpyHostToDevice) == hipSuccess))
+      ledger_free(l, p);
+    if (ok)
+      ledger_free(l, dev[idx]), dev[idx] = p, dq_type[idx] = QTYPE_BF16;
+  }
+  free(v);
+  return ok;
+}
+
 uint64_t gpu_table_bytes(const Gguf *g, void *const *dev, const bool *shared)
 {
   return gpu_table_bytes_dq(g, dev, shared, NULL);

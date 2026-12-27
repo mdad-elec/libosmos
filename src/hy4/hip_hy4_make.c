@@ -269,6 +269,15 @@ void hy4_stage_init_fields(Hy4Forward *f, Hy4Forward *root, const Hy4Weights *w,
   f->dq_mode = o->dense_quant, f->dq_calib = o->calib, f->has_calib = o->calib != NULL,
   f->calib_id = o->calib ? o->calib->identity : 0ull;
   f->skip_output = o->head_q8 && w->output->type == QTYPE_BF16 && o->dense_quant != OSMOS_DQ_Q5K;
+#ifdef __HIP_PLATFORM_AMD__
+  {
+    int integ = 0;
+    f->is_unified = !ledger_is_discrete(ledger) &&
+                    hipDeviceGetAttribute(&integ, hipDeviceAttributeIntegrated, device_id) == hipSuccess && integ != 0;
+  }
+#else
+  f->is_unified = false;
+#endif
   f->stage_moe_bytes = hy4_stage_moe_bytes(f);
   for (int l = 0; l < HY4_MAX_LAYERS; l++)
     f->dfly_slot[l] = -1;
@@ -451,6 +460,10 @@ Hy4Forward *hy4_forward_create(const Hy4Weights *w, const int *fds, const Hy4Opt
         if (st->w4a4_experts)
           st->fixed_bytes += st->ex.w4.bytes;
         st->fixed_bytes += st->bufs.bytes - bufs_before;
+        const uint64_t bufs_head = st->bufs.bytes;
+        ok = hy4_head_make(st, sb, err);
+        if (ok)
+          st->fixed_bytes += st->bufs.bytes - bufs_head;
       }
     }
     if (n_stages > 1u)

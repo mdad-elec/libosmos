@@ -50,6 +50,136 @@ __global__ __launch_bounds__(kWave* kWavesPerBlock) void round_entries_kernel(co
   round_wave(v, lane, q + (uint64_t) r * cols + (uint64_t) s * LANE_Q8_VALUES, d + (uint64_t) r * nblk + s);
 }
 
+#if !defined(__CUDACC__)
+// Q4_128 single-token 3-block burst preload for cols == 1536 (nblk == 48, 3 chunks/lane at L=16):
+// 4 waves/block (128 threads, 12 waves/EU), exact same fmaf + shfl_xor order as group_tok_kernel<kQ4_128, 1, 16>.
+__global__ __launch_bounds__(kWave * 4) osmos_waves_per_eu(12)
+void group_tok_q4_128_1536_kernel(const uint8_t* const* __restrict__ w, const int32_t* __restrict__ cnt,
+                                  const int32_t* __restrict__ xrow, const int32_t* __restrict__ xin, uint32_t rows,
+                                  const int8_t* __restrict__ q, const float* __restrict__ d, float* __restrict__ y,
+                                  uint32_t ys, int32_t lo, int32_t hi) {
+  const uint32_t m = blockIdx.y;
+  const int32_t cm = cnt[m];
+  if (cm <= lo || cm > hi) return;
+  const int lane = threadIdx.x & 31, ll = lane & 15;
+  const uint32_t row = (blockIdx.x * 4u + (threadIdx.x >> 5)) * 2u + (uint32_t) (lane >> 4);
+  const uint32_t r0 = (uint32_t) xrow[m];
+  const uint32_t xri = xin ? (uint32_t) xin[r0] : r0;
+  constexpr uint32_t cols = 1536u, nblk = 48u;
+  constexpr uint64_t rbytes = 12u * 68u;
+  const uint8_t* rb = w[m] + (uint64_t) (row < rows ? row : 0u) * rbytes;
+  const int sub = ll & 3;
+  const RawQ4_128 r0w = load_raw_q4_128(rb + ((uint32_t) ll / 4u) * 68u, sub);
+  const RawQ4_128 r1w = load_raw_q4_128(rb + (((uint32_t) ll + 16u) / 4u) * 68u, sub);
+  const RawQ4_128 r2w = load_raw_q4_128(rb + (((uint32_t) ll + 32u) / 4u) * 68u, sub);
+  float acc = 0.0f;
+  Codes c;
+  {
+    const uint32_t s = (uint32_t) ll;
+    const int4* xp = (const int4*) (q + (uint64_t) xri * cols + (uint64_t) s * LANE_Q8_VALUES);
+    const int4 a = xp[0], b = xp[1];
+    const float xd = d[(uint64_t) xri * nblk + s];
+    const int x[kWords] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+    decode_raw_q4_128(r0w, c);
+    acc = fmaf(xd, block_sum<quant::kQ4_128>(c, x), acc);
+  }
+  {
+    const uint32_t s = (uint32_t) ll + 16u;
+    const int4* xp = (const int4*) (q + (uint64_t) xri * cols + (uint64_t) s * LANE_Q8_VALUES);
+    const int4 a = xp[0], b = xp[1];
+    const float xd = d[(uint64_t) xri * nblk + s];
+    const int x[kWords] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+    decode_raw_q4_128(r1w, c);
+    acc = fmaf(xd, block_sum<quant::kQ4_128>(c, x), acc);
+  }
+  {
+    const uint32_t s = (uint32_t) ll + 32u;
+    const int4* xp = (const int4*) (q + (uint64_t) xri * cols + (uint64_t) s * LANE_Q8_VALUES);
+    const int4 a = xp[0], b = xp[1];
+    const float xd = d[(uint64_t) xri * nblk + s];
+    const int x[kWords] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+    decode_raw_q4_128(r2w, c);
+    acc = fmaf(xd, block_sum<quant::kQ4_128>(c, x), acc);
+  }
+  for (int o = 8; o > 0; o >>= 1) acc += __shfl_xor(acc, o, kWave);
+  if (ll == 0 && row < rows) y[(uint64_t) r0 * ys + row] = acc;
+}
+
+// Q4_128 single-token 3-block burst preload fused gate+up+round for cols == 1536 (nblk == 48):
+// 8 waves/block (256 threads, 2 passes x 16 rows = 32 rows/block), preloads x once across both passes and bursts
+// gate's 3 blocks then up's 3 blocks sequentially (DRAM row-buffer locality; 0-ULP identical to gate_up_fused_16_kernel).
+__global__ __launch_bounds__(kWave * 8) osmos_waves_per_eu(8)
+void gate_up_fused_16_q4_128_1536_kernel(const uint8_t* const* __restrict__ wg, const uint8_t* const* __restrict__ wu,
+                                         const int32_t* __restrict__ cnt, const int32_t* __restrict__ xrow,
+                                         const int32_t* __restrict__ xin, uint32_t rows, const int8_t* __restrict__ q,
+                                         const float* __restrict__ d, int act_kind, ActArgs act,
+                                         int8_t* __restrict__ hq, float* __restrict__ hqd, int32_t lo, int32_t hi) {
+  const uint32_t m = blockIdx.y;
+  const int32_t cm = cnt[m];
+  if (cm <= lo || cm > hi) return;
+  __shared__ float lds_h[32];
+  const uint32_t row0 = blockIdx.x * 32u, r0 = (uint32_t) xrow[m];
+  const uint32_t xri = xin ? (uint32_t) xin[r0] : r0;
+  const int lane = threadIdx.x & 31, ll = lane & 15, wave = threadIdx.x >> 5;
+  constexpr uint32_t cols = 1536u, nblk = 48u;
+  constexpr uint64_t rbytes = 12u * 68u;
+  const uint8_t *wg_m = wg[m], *wu_m = wu[m];
+  int4 xa[3], xb[3];
+  float xd[3];
+#pragma unroll
+  for (int k = 0; k < 3; k++) {
+    const uint32_t s = (uint32_t) ll + (uint32_t) k * 16u;
+    const int4* xp = (const int4*) (q + (uint64_t) xri * cols + (uint64_t) s * LANE_Q8_VALUES);
+    xa[k] = xp[0], xb[k] = xp[1];
+    xd[k] = d[(uint64_t) xri * nblk + s];
+  }
+  const uint64_t at0 = ((uint32_t) ll / 4u) * 68u;
+  const uint64_t at1 = (((uint32_t) ll + 16u) / 4u) * 68u;
+  const uint64_t at2 = (((uint32_t) ll + 32u) / 4u) * 68u;
+  const int sub = ll & 3;
+  const int x0[kWords] = {xa[0].x, xa[0].y, xa[0].z, xa[0].w, xb[0].x, xb[0].y, xb[0].z, xb[0].w};
+  const int x1[kWords] = {xa[1].x, xa[1].y, xa[1].z, xa[1].w, xb[1].x, xb[1].y, xb[1].z, xb[1].w};
+  const int x2[kWords] = {xa[2].x, xa[2].y, xa[2].z, xa[2].w, xb[2].x, xb[2].y, xb[2].z, xb[2].w};
+#pragma unroll
+  for (int p = 0; p < 2; p++) {
+    const uint32_t local_row = (uint32_t) ((p * 8 + wave) * 2) + (uint32_t) (lane >> 4);
+    const uint32_t row = row0 + local_row;
+    const uint64_t off = (uint64_t) (row < rows ? row : 0u) * rbytes;
+    const uint8_t *rg = wg_m + off, *ru = wu_m + off;
+    float ag = 0.0f, au = 0.0f;
+    Codes c;
+    {
+      const RawQ4_128 g0 = load_raw_q4_128(rg + at0, sub);
+      const RawQ4_128 g1 = load_raw_q4_128(rg + at1, sub);
+      const RawQ4_128 g2 = load_raw_q4_128(rg + at2, sub);
+      decode_raw_q4_128(g0, c);
+      ag = fmaf(xd[0], block_sum<quant::kQ4_128>(c, x0), ag);
+      decode_raw_q4_128(g1, c);
+      ag = fmaf(xd[1], block_sum<quant::kQ4_128>(c, x1), ag);
+      decode_raw_q4_128(g2, c);
+      ag = fmaf(xd[2], block_sum<quant::kQ4_128>(c, x2), ag);
+    }
+    {
+      const RawQ4_128 u0 = load_raw_q4_128(ru + at0, sub);
+      const RawQ4_128 u1 = load_raw_q4_128(ru + at1, sub);
+      const RawQ4_128 u2 = load_raw_q4_128(ru + at2, sub);
+      decode_raw_q4_128(u0, c);
+      au = fmaf(xd[0], block_sum<quant::kQ4_128>(c, x0), au);
+      decode_raw_q4_128(u1, c);
+      au = fmaf(xd[1], block_sum<quant::kQ4_128>(c, x1), au);
+      decode_raw_q4_128(u2, c);
+      au = fmaf(xd[2], block_sum<quant::kQ4_128>(c, x2), au);
+    }
+    for (int o = 8; o > 0; o >>= 1) ag += __shfl_xor(ag, o, kWave), au += __shfl_xor(au, o, kWave);
+    if (ll == 0 && row < rows) lds_h[local_row] = activate(act_kind, ag, au, act, r0);
+  }
+  __syncthreads();
+  if (wave == 0)
+    round_wave(lds_h[lane], lane, hq + (uint64_t) r0 * rows + blockIdx.x * LANE_Q8_VALUES,
+               hqd + (uint64_t) r0 * (rows / LANE_Q8_VALUES) + blockIdx.x);
+}
+#endif
+
 }  // namespace q8
 
 namespace {
@@ -58,6 +188,16 @@ template <quant::Type T, int NT, int L>
 bool launch(const void* const* w, const int32_t* cnt, const int32_t* xrow, const int32_t* xin, uint32_t n,
             uint32_t rows, uint32_t cols, const int8_t* q, const float* d, float* y, uint32_t ys, int32_t lo,
             int32_t hi, hipStream_t s) {
+#if !defined(__CUDACC__)
+  if constexpr (T == quant::kQ4_128 && NT == 1 && L == 16) {
+    if (cols == 1536u) {
+      constexpr uint32_t per_block = 4u * 2u;
+      q8::group_tok_q4_128_1536_kernel<<<dim3((rows + per_block - 1u) / per_block, n), q8::kWave * 4u, 0, s>>>(
+          (const uint8_t* const*) w, cnt, xrow, xin, rows, q, d, y, ys, lo, hi);
+      return hipGetLastError() == hipSuccess;
+    }
+  }
+#endif
   const uint32_t per_block = q8::kWavesPerBlock * (q8::kWave / L);
   q8::group_tok_kernel<T, NT, L><<<dim3((rows + per_block - 1) / per_block, n), q8::kWave * q8::kWavesPerBlock, 0,
                                    s>>>((const uint8_t* const*) w, cnt, xrow, xin, rows, cols, q, d, y, ys, lo, hi);
@@ -234,6 +374,16 @@ bool launch_gate_up_fused_16(const q8::GateUp& g, uint32_t max_cnt, uint32_t cap
     return m < cap ? m : cap;
   };
   if (max_cnt == 1) {
+#if !defined(__CUDACC__)
+    if constexpr (T == quant::kQ4_128) {
+      if (g.cols == 1536u) {
+        q8::gate_up_fused_16_q4_128_1536_kernel<<<dim3(gx, cap), q8::kWave * 8u, 0, s>>>(
+            (const uint8_t* const*) g.wg, (const uint8_t* const*) g.wu, g.cnt, g.xrow, g.xin, g.rows, g.q, g.d, g.act,
+            g.args, g.hq, g.hqd, 0, hi);
+        return hipGetLastError() == hipSuccess;
+      }
+    }
+#endif
     q8::gate_up_fused_16_kernel<T><<<dim3(gx, cap), threads, 0, s>>>(
         (const uint8_t* const*) g.wg, (const uint8_t* const*) g.wu, g.cnt, g.xrow, g.xin, g.rows, g.cols, g.q, g.d,
         g.act, g.args, g.hq, g.hqd, 0, hi);

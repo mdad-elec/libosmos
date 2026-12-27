@@ -62,6 +62,10 @@ void gpu_free_table(OsmosLedger *l, const Gguf *g, void **dev, const bool *share
 /* the bytes a table holds (each tensor read, a shared one - shared[i] - not its): a build's count of its upload */
 uint64_t gpu_table_bytes(const Gguf *g, void *const *dev, const bool *shared);
 uint64_t gpu_table_bytes_dq(const Gguf *g, void *const *dev, const bool *shared, const uint32_t *dq_type);
+/* t's resident F32 values as BF16 where that loses nothing (every low half zero: a BF16 checkpoint's tensor kept F32
+   by the converter): dev's entry replaced, its dq_type QTYPE_BF16. a tensor of any other type or with one value BF16
+   cannot hold is left as it is. false: a copy or an allocation failed (dev still whole) */
+bool gpu_narrow_bf16(OsmosLedger *l, const Gguf *g, void **dev, uint32_t *dq_type, const GgufTensor *t);
 
 struct GpuBufs;
 /* concatenate k resident tensors of g into one new GpuBufs allocation (*slot_out): copies each dev[i] into the

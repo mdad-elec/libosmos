@@ -476,7 +476,8 @@ bool hy4_moe(Hy4Forward *f, uint32_t n, int l, bool read, bool on_xn, const floa
   const bool on_x =
       joint1    ? hy4_joint(f, J, D, f->xn, f->jo_ffn)
       : joint_n ? hy4_joint_n(f, J, D, f->xn, n, dsts)
-                : hy4_mat_on(f, L->router, E, logit, f->xn, D, n, read, &on_xn) &&
+                : /* F32 x at every step size, whatever type the router is held in: a prompt's picks are a decode's */
+                hy4_mat_raw(f, hy4_type(f, L->router), hy4_dev(f, L->router), E, D, f->xn, n, logit, false) &&
                       hy4_mat_pair(f, L->routed_down, lat, rin, NULL, 0, NULL, f->xn, D, n, read, &on_xn) &&
                       (sh_fused ? mm_tokens_swiglu_x16(hy4_type(f, L->sh_gate), hy4_dev(f, L->sh_gate),
                                                        hy4_dev(f, L->sh_up), sh, D, f->x16, n, INFINITY, f->sh_ga,
@@ -497,6 +498,30 @@ bool hy4_moe(Hy4Forward *f, uint32_t n, int l, bool read, bool on_xn, const floa
       hy4_moe_abort_stage(f);
     return false;
   }
+  MvOut tail_out[2];
+  MvSlab tail[2];
+  const bool tail_slabs =
+      !read && !f->probe && f->pf.on <= 1 && !rup_mm && !sh_mm && !sh_fused && f->is_unified && n <= MV_MAX_TOKENS &&
+      !hy4_is_w4(f, L->routed_up) && !hy4_is_w4(f, L->sh_down) &&
+      (tail_out[0] = (MvOut){f->out_moe, D, D}, tail_out[1] = (MvOut){f->sh, D, D},
+       tail[0] = (MvSlab){hy4_type(f, L->routed_up), lat, hy4_dev(f, L->routed_up), f->rsum, lat, 1u, &tail_out[0]},
+       tail[1] = (MvSlab){hy4_type(f, L->sh_down), sh, hy4_dev(f, L->sh_down), f->sh_act, sh, 1u, &tail_out[1]},
+       mv_slabs_ok(tail, 2u, n));
+  if (tail_slabs)
+    return ((K == 16u && lat == sh && !(lat & 3u) &&
+             !(((uintptr_t)f->rsum | (uintptr_t)f->eg_y | (uintptr_t)ga | (uintptr_t)up | (uintptr_t)f->sh_act) & 15u))
+                ? hy4_gather_sum_swiglu(f->rsum, f->eg_y, sidx, ga, up, f->sh_act, n, lat, f->st)
+                : (ops_gather_sum(f->rsum, f->eg_y, sidx, K, n, lat, f->st) &&
+                   ops_swiglu(ga, up, sh, INFINITY, NULL, n, f->sh_act, f->st))) &&
+           mv_slabs(tail, 2u, n, f->st) &&
+           (!(f->ad.sites & OSMOS_ADAPTER_FFN) ||
+            osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_FFN, l, f->out_moe, n, D, f->st)) &&
+           (!(f->ad.sites & (OSMOS_ADAPTER_FFN | OSMOS_ADAPTER_FFN_SHEXP)) ||
+            osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_FFN, l, f->sh, n, D, f->st)) &&
+           (next_fn ? hy4_rms_hc_post_dot_r(f->h, f->out_moe, f->sh, hy4_fv(f, L->post_ffn_norm), g->rms_eps, f->post,
+                                            (uint32_t)g->hc, D, n, next_fn, next_rows, f->hcs, f->hc_r, f->st)
+                    : hy4_rms_hc_post(f->h, f->out_moe, f->sh, hy4_fv(f, L->post_ffn_norm), g->rms_eps, f->post,
+                                      (uint32_t)g->hc, D, n, f->st));
   return (t = f->pf.on > 1 ? osmos_now_s() : 0, true) &&
          (rup_mm ? ops_gather_sum_x16(f->probe ? f->rsum : NULL, f->eg_y, sidx, K, n, lat, f->x16, f->overflow, f->st)
                  : ops_gather_sum(f->rsum, f->eg_y, sidx, K, n, lat, f->st)) &&

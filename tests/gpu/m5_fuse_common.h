@@ -81,11 +81,19 @@ static std::vector<uint8_t> weights(uint32_t type, uint64_t rows, uint32_t cols)
   std::vector<uint8_t> w(rows * (cols / q->values) * q->bytes);
   for (auto& b : w) b = (uint8_t) (rnd32() >> 11);
   for (size_t at = 0; at < w.size(); at += q->bytes) {
-    if (type == QTYPE_BF16) {
+    if (type == QTYPE_F32) {
+      const float v = frand(-0.2f, 0.2f);
+      memcpy(&w[at], &v, 4);
+    } else if (type == QTYPE_BF16) {
       for (size_t j = 0; j < q->bytes; j += 2) {
         const uint16_t v = bf16(frand(-0.2f, 0.2f));
         memcpy(&w[at + j], &v, 2);
       }
+    } else if (type == QTYPE_FP8_128) {
+      const float d = frand(0.001f, 0.01f);
+      memcpy(&w[at], &d, 4);
+      for (size_t j = 4; j < q->bytes; j++)
+        if ((w[at + j] & 0x7Fu) == 0x7Fu) w[at + j] ^= 1u;  // no E4M3 NaN
     } else if (type == QTYPE_Q8_0 || type == QTYPE_IQ2_XS) {
       const uint16_t d = (uint16_t) (0x1400u + (rnd32() & 0x3FFu));  // f16 2^-10 .. 2^-9
       memcpy(&w[at], &d, 2);
@@ -146,5 +154,55 @@ static void test_slabs() {
       CHECK(nt == 1 || !mv_slabs(bad, c.n, nt, nullptr));
     }
   }
-  printf("  mv_slabs: Q8_0 / MXFP8 / BF16 + BF16 slabs, 1..8 rows: the bits of mv_joint\n");
+  // Hy4 mixed-dtype slabs: FP8_128 + BF16 (2 or 3 slabs, cols % 128 == 0) and BF16 + F32 (2 slabs), nt = 1..4
+  {
+    const uint32_t Dm = 1024, Dm2 = 768, xsm = Dm + 32;
+    struct MixedCase {
+      uint32_t main, sub, n, max_nt;
+      uint32_t main_rows[2], a_rows[2], b_rows[2];
+    } mcases[] = {
+        {QTYPE_FP8_128, QTYPE_BF16, 2, 4, {4096, 512}, {1024, 576}, {0, 0}},
+        {QTYPE_FP8_128, QTYPE_BF16, 3, 4, {2048, 384}, {512, 128}, {256, 64}},
+        {QTYPE_BF16, QTYPE_F32, 2, 4, {3072, 1536}, {512, 64}, {0, 0}},
+    };
+    for (const MixedCase& c : mcases) {
+      const uint32_t *r[3] = {c.main_rows, c.a_rows, c.b_rows}, col[3] = {Dm, Dm, Dm2};
+      const uint32_t ty[3] = {c.main, c.sub, QTYPE_BF16};
+      Dev<uint8_t> w0(weights(ty[0], r[0][0] + r[0][1], Dm)), w1(weights(ty[1], r[1][0] + r[1][1], Dm)),
+          w2(weights(ty[2], r[2][0] + r[2][1] + 1, Dm2));
+      const void* w[3] = {w0.p, w1.p, w2.p};
+      Dev<float> x(floats(8ull * xsm)), x2(floats(8ull * xsm));
+      for (uint32_t nt = 1; nt <= MV_MAX_TOKENS; nt++) {
+        const size_t cap = 8ull * (r[0][0] + r[0][1] + 64);
+        Dev<float> a0(cap), a1(cap), a2(cap), a3(cap), a4(cap), a5(cap), b0(cap), b1(cap), b2(cap), b3(cap), b4(cap), b5(cap);
+        float *ya[6] = {a0.p, a1.p, a2.p, a3.p, a4.p, a5.p}, *yb[6] = {b0.p, b1.p, b2.p, b3.p, b4.p, b5.p};
+        MvOut oa[3][2], ob[3][2];
+        MvSlab s[3];
+        for (uint32_t i = 0; i < c.n; i++) {
+          for (uint32_t j = 0; j < 2; j++) {
+            oa[i][j] = {ya[2 * i + j], r[i][j], r[i][j] + 7 * j};
+            ob[i][j] = {yb[2 * i + j], r[i][j], r[i][j] + 7 * j};
+          }
+          s[i] = {ty[i], col[i], w[i], i == 2 ? x2.p : x.p, xsm, 2, ob[i]};
+        }
+        if (nt > c.max_nt) {
+          CHECK(!mv_slabs_ok(s, c.n, nt) && !mv_slabs(s, c.n, nt, nullptr));
+          continue;
+        }
+        for (uint32_t i = 0; i < c.n; i++) CHECK(mv_joint(ty[i], w[i], col[i], s[i].x, xsm, nt, oa[i], 2, nullptr));
+        CHECK(mv_slabs_ok(s, c.n, nt) && mv_slabs(s, c.n, nt, nullptr));
+        CHECK(hipDeviceSynchronize() == hipSuccess);
+        same(a0, b0, "mixed slabs main 0", nt), same(a1, b1, "mixed slabs main 1", nt);
+        same(a2, b2, "mixed slabs a 0", nt), same(a3, b3, "mixed slabs a 1", nt);
+        if (c.n == 3) same(a4, b4, "mixed slabs b 0", nt), same(a5, b5, "mixed slabs b 1", nt);
+        if (c.main == QTYPE_FP8_128) {
+          MvSlab bad_cols = s[0];
+          bad_cols.cols = 1056;  // % 32 == 0, % 128 != 0
+          MvSlab bad_s[3] = {bad_cols, s[1], s[2]};
+          CHECK(!mv_slabs_ok(bad_s, c.n, nt));
+        }
+      }
+    }
+  }
+  printf("  mv_slabs: Q8_0 / MXFP8 / BF16 / FP8_128 + BF16 & BF16 + F32 slabs: the bits of mv_joint\n");
 }

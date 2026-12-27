@@ -5,6 +5,7 @@
 #include "osmos/gpu/joint.h"
 #include "osmos/gpu/mv.h"
 #include "osmos/gpu/upload.h"
+#include "osmos/model/qtype.h"
 
 static bool w4_run_multi(const W4a4Act *w4_act, const W4a4Out *outs, uint32_t nm, uint32_t cols, const float *x,
                          uint32_t n, void *stream)
@@ -95,8 +96,67 @@ bool gpu_joint_build(GpuBufs *bufs, OsmosLedger *l, const Gguf *g, void **dev, b
   return gpu_joint_build_dq(bufs, l, g, dev, in_joint, w4_mask, NULL, ts, rows, k, out, slot_arr, n_slots);
 }
 
+static bool joint_try_slabs(const GpuJoint *j, uint32_t cols, const float *x, uint32_t n, float *flat_out,
+                            float *const *dsts, void *stream, bool *ran)
+{
+  *ran = false;
+  if (j->n_runs < 2u || j->n_runs > MV_SLABS_MAX || !n || n > MV_MAX_TOKENS ||
+      __builtin_expect(g_osmos_calib_tap != NULL, 0))
+    return true;
+  uint32_t main_r = 0;
+  bool found_special = false;
+  for (uint32_t r = 0; r < j->n_runs; r++)
+  {
+    if (j->run[r].is_w4 || (!flat_out && j->run[r].n_mem > MV_JOINT_MAX))
+      return true;
+    const uint32_t t = j->run[r].type;
+    if (t != QTYPE_BF16 && t != QTYPE_F32)
+    {
+      main_r = r;
+      found_special = true;
+    }
+    else if (!found_special && t == QTYPE_BF16 &&
+             (j->run[main_r].type != QTYPE_BF16 || j->run[r].rows > j->run[main_r].rows))
+      main_r = r;
+  }
+  MvSlab slabs[MV_SLABS_MAX];
+  MvOut outs[MV_SLABS_MAX][MV_JOINT_MAX];
+  uint32_t idx = 0;
+  for (uint32_t pass = 0; pass < 2u; pass++)
+    for (uint32_t r = 0; r < j->n_runs; r++)
+    {
+      if ((pass == 0u) != (r == main_r))
+        continue;
+      uint32_t n_out;
+      if (flat_out)
+      {
+        outs[idx][0] = (MvOut){flat_out + j->run[r].off, j->run[r].rows, j->run[r].rows};
+        n_out = 1u;
+      }
+      else
+      {
+        n_out = j->run[r].n_mem;
+        for (uint32_t k = 0; k < n_out; k++)
+        {
+          const uint32_t m = j->run[r].mem[k], rows = j->run[r].m_rows[k];
+          outs[idx][k] = (MvOut){dsts[m], rows, rows};
+        }
+      }
+      slabs[idx] = (MvSlab){j->run[r].type, cols, j->run[r].w, x, cols, n_out, outs[idx]};
+      idx++;
+    }
+  if (!mv_slabs_ok(slabs, j->n_runs, n))
+    return true;
+  *ran = true;
+  return mv_slabs(slabs, j->n_runs, n, stream);
+}
+
 bool gpu_joint_flat(const GpuJoint *j, const W4a4Act *w4_act, uint32_t cols, const float *x, float *out, void *stream)
 {
+  bool ran = false;
+  const bool slab_ok = joint_try_slabs(j, cols, x, 1u, out, NULL, stream, &ran);
+  if (ran)
+    return slab_ok;
   bool ok = true;
   for (uint32_t r = 0; ok && r < j->n_runs; r++)
   {
@@ -134,6 +194,10 @@ bool gpu_joint_flat(const GpuJoint *j, const W4a4Act *w4_act, uint32_t cols, con
 bool gpu_joint_run(const GpuJoint *j, const W4a4Act *w4_act, uint32_t cols, const float *x, uint32_t n,
                    float *const *dsts, void *stream)
 {
+  bool ran = false;
+  const bool slab_ok = joint_try_slabs(j, cols, x, n, NULL, dsts, stream, &ran);
+  if (ran)
+    return slab_ok;
   bool ok = true;
   for (uint32_t r = 0; ok && r < j->n_runs; r++)
   {

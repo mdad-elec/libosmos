@@ -9,6 +9,7 @@
 #include "osmos/gpu/attn_core.h"
 #include "osmos/gpu/bufs.h"
 #include "osmos/gpu/joint.h"
+#include "osmos/gpu/m5_head.h"
 #include "osmos/gpu/mat_dispatch.h"
 #include "osmos/gpu/mm.h"
 #include "osmos/gpu/moe_stage_gpu.h"
@@ -48,6 +49,16 @@ typedef struct Hy4RamBatch
   uint32_t n_exp;  /* exact count of distinct experts contained in [lo, hi) (upper bound per tile-run bucket) */
 } Hy4RamBatch;
 
+typedef struct Hy4Head
+{
+  void *q4;      /* Q4_0 copy of output head (adopted into f->bufs, or borrowed from f->dfly->head4) */
+  void *slab;    /* bounds + scratch arena (adopted into f->bufs) */
+  void *bounds;
+  void *scratch;
+  uint32_t rows; /* deferred kept rows of the last step (0: already scored in step) */
+  float have[M5_HEAD_MAX_ROWS];
+} Hy4Head;
+
 struct Hy4Forward
 {
   OsmosLedger *ledger;
@@ -70,7 +81,7 @@ struct Hy4Forward
   uint32_t max_tokens, chunk_tokens, max_ctx, logit_rows, ring, kring, lanes;
   uint32_t x16_tokens; /* min(max_tokens, MM_X16_ROWS_MAX) */
   uint32_t joint_most;
-  bool kv8, skip_output, whole, q8, kv_full, int4, int4_dense, w4a4_experts;
+  bool kv8, skip_output, whole, q8, kv_full, int4, int4_dense, w4a4_experts, is_unified;
   uint8_t *w4_m;         /* [w->model->n_tensors]: 1 if f->dev[i] is repacked in-place to W4H32 */
   int64_t w4_dense_delta;
   OsmosDenseQuant dq_mode;
@@ -90,6 +101,7 @@ struct Hy4Forward
   const void **w4_wptr;
   uint64_t identity;
   void *head8;
+  Hy4Head head;
   const void **kb_tab, **vb_tab;
   uint32_t *kb_yo, *vb_yo, *head_xo;
   int32_t *hcnt;
@@ -290,6 +302,11 @@ bool hy4_layer(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t n, int 
 bool hy4_moe(Hy4Forward *f, uint32_t n, int l, bool read, bool on_xn, const float *next_fn, uint32_t next_rows);
 bool hy4_moe_prime_step(Hy4Forward *f, uint32_t n, bool read);
 void hy4_moe_abort_stage(Hy4Forward *f);
+
+/* Target head by need (hip_hy4_head.c): Q4_0 copy + exact bounds on AMD unified memory */
+bool hy4_head_make(Hy4Forward *f, uint64_t budget, char *err);
+bool hy4_head_defer(Hy4Forward *f, uint32_t kept, bool read);
+bool hy4_head_need(void *ctx, uint32_t slot, uint32_t n, float margin);
 
 /* DFly2 (hip_hy4_draft_make.c / hip_hy4_draft.c) */
 void hy4_dfly_free(Hy4Forward *f);

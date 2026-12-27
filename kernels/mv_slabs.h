@@ -45,17 +45,17 @@ __device__ inline __attribute__((always_inline)) void run(const Slab& s, uint32_
                                                                              RangeBlock{at});
 }
 
-// a, b: the short BF16 slabs, first in the grid - the long one's blocks fill in behind them and end it evenly
-template <quant::Type T, int NT, int R, int U, int UB>
+// a, b: the short slabs (a of TA, default BF16; b of BF16), first in the grid - the long one's blocks fill in behind them
+template <quant::Type T, int NT, int R, int U, int UB, quant::Type TA = quant::kBF16>
 __global__ __launch_bounds__(mv::kWave* mv::kWavesPerBlock) void kernel(Slab a, Slab b, Slab m) {
   uint32_t at = blockIdx.x;
-  if (at < a.blocks) return run<quant::kBF16, NT, 1, UB>(a, at);
+  if (at < a.blocks) return run<TA, NT, 1, UB>(a, at);
   at -= a.blocks;
   if (at < b.blocks) return run<quant::kBF16, NT, 1, UB>(b, at);
   run<T, NT, R, U>(m, at - b.blocks);
 }
 
-template <quant::Type T, int NT, int R, int U, int UB>
+template <quant::Type T, int NT, int R, int U, int UB, quant::Type TA = quant::kBF16>
 bool launch(Slab a, Slab b, Slab m, hipStream_t st) {
   const auto blocks = [](uint32_t rows, uint32_t r) {
     return (uint32_t) (((uint64_t) rows + mv::kWavesPerBlock * r - 1u) / (mv::kWavesPerBlock * r));
@@ -63,7 +63,7 @@ bool launch(Slab a, Slab b, Slab m, hipStream_t st) {
   a.blocks = blocks(a.rows, 1), b.blocks = blocks(b.rows, 1), m.blocks = blocks(m.rows, R);
   const uint64_t gx = (uint64_t) a.blocks + b.blocks + m.blocks;
   if (gx > UINT32_MAX / (mv::kWave * mv::kWavesPerBlock)) return false;
-  kernel<T, NT, R, U, UB><<<(uint32_t) gx, mv::kWave * mv::kWavesPerBlock, 0, st>>>(a, b, m);
+  kernel<T, NT, R, U, UB, TA><<<(uint32_t) gx, mv::kWave * mv::kWavesPerBlock, 0, st>>>(a, b, m);
   return hipGetLastError() == hipSuccess;
 }
 

@@ -22,7 +22,7 @@
    weights are written after the ready ones are launched, entries those kernels do not read */
 typedef struct LaneTabs
 {
-  /* fixed once per layer before any kernel launch (contiguous for 1 H2D memcpy on discrete GPUs when nr == ne) */
+  /* fixed once per layer before any kernel launch (live slices synced on discrete GPUs via lane_sync_init) */
   int32_t tok[LANE_PAIRS], pair[LANE_PAIRS]; /* a row's token, and its pair (the router's order) */
   int32_t order[LANE_PAIRS];                 /* each token's rows in ascending expert id */
   int32_t look_order[LANE_PAIRS];            /* deterministic pool-resident-only rows (cold -> picks zero row) */
@@ -34,6 +34,15 @@ typedef struct LaneTabs
   const void *gu_w[2][LANE_PAIRS];
   int32_t gu_cnt[LANE_PAIRS], gu_xrow[LANE_PAIRS];
 } LaneTabs;
+
+struct LaneHostScratch
+{
+  int32_t rows[LANE_PAIRS][2];
+  uint32_t row_of[LANE_PAIRS];
+  uint32_t unit_of[LANE_PAIRS];
+  bool is_host[LANE_PAIRS];
+  bool gu_done[LANE_PAIRS];
+};
 
 static bool lane_h2d(void *dst, const void *src, size_t bytes)
 {
@@ -67,15 +76,17 @@ static bool lane_sync_gu(const Forward *f, uint32_t a, uint32_t z)
          lane_h2d(d->gu_xrow + a, t->gu_xrow + a, n * sizeof(int32_t));
 }
 
-static bool lane_sync_init(const Forward *f, uint32_t nr, uint32_t ne)
+static bool lane_sync_init(const Forward *f, uint32_t picks, uint32_t n_cpu, bool lookahead, uint32_t nr)
 {
   if (!ledger_is_discrete(f->ledger))
     return true;
   const LaneTabs *t = (const LaneTabs *)f->lane_up;
   LaneTabs *d = (LaneTabs *)f->lane_dev;
-  if (nr == ne)
-    return lane_h2d(d, t, offsetof(LaneTabs, gu_w));
-  return lane_h2d(d, t, offsetof(LaneTabs, w)) && lane_sync_entries(f, 0, nr);
+  const size_t pb = (size_t)picks * sizeof(int32_t);
+  return lane_h2d(d->tok, t->tok, pb) && lane_h2d(d->pair, t->pair, pb) && lane_h2d(d->order, t->order, pb) &&
+         (!lookahead || lane_h2d(d->look_order, t->look_order, pb)) &&
+         (!n_cpu || lane_h2d(d->cpu_row, t->cpu_row, (size_t)n_cpu * sizeof(int32_t))) &&
+         lane_sync_entries(f, 0, nr);
 }
 
 bool fwd_lane_make(Forward *f, int cpu_threads, const int *cpu_cores, char *err)
@@ -84,27 +95,28 @@ bool fwd_lane_make(Forward *f, int cpu_threads, const int *cpu_cores, char *err)
     return osmos_fail(err, "the lane: a count of CPU threads it does not take");
   const Geometry *g = f->g;
   const uint64_t D = (uint64_t)g->n_embd, FF = (uint64_t)g->expert_ff;
-  const uint64_t S = (uint64_t)f->max_tokens, K = (uint64_t)g->n_used, E = (uint64_t)g->n_experts;
-  /* A6: small steps have picks < E and <= S*K, and tokens <= min(S, (E-1)/K) */
-  uint64_t pairs = S * K < E ? S * K : E;
-  if (!pairs)
-    pairs = 1;
-  if (pairs > LANE_PAIRS)
-    pairs = LANE_PAIRS;
-  const uint64_t rows = pairs + MV_MAX_TOKENS;
-  uint64_t toks = (E > 1 && K) ? ((E - 1) / K < S ? (E - 1) / K : S) : 1;
-  if (!toks)
-    toks = 1;
+  const uint64_t K = (uint64_t)g->n_used;
+  /* small steps: tokens <= min(S, LANE_TOKENS), picks K each (fwd_small) */
+  const uint64_t toks = fwd_lane_tokens(f), pairs = toks * K, rows = pairs + MV_MAX_TOKENS;
   f->lane_pairs = (uint32_t)pairs, f->lane_rows = (uint32_t)rows;
-  /* B3: lane_q/lane_qd store FF-wide hidden activations; skip int8 buffers when int8 cannot run */
-  const bool want_q8 = (!f->no_int8 || cpu_threads > 0 || f->lane_threads > 0) && D % LANE_Q8_VALUES == 0 &&
-                       FF % LANE_Q8_VALUES == 0;
+  /* B3: lane_q/lane_qd store FF-wide hidden activations; skip int8 buffers when int8 cannot run.
+     Skip F32 lane_x (~47 MiB/GPU at LANE_TOKENS=384) when every stage layer takes int8; allocated lazily if needed. */
+  const int lt = cpu_threads ? cpu_threads : (f->root ? f->root->lane_threads : f->lane_threads);
+  const bool want_q8 = (!f->no_int8 || lt > 0) && D % LANE_Q8_VALUES == 0 && FF % LANE_Q8_VALUES == 0;
+  bool all_q8 = want_q8 && (lt > 0 || (!f->no_int8 && q8_enabled()));
+  for (int l = f->layer_lo; all_q8 && l < f->layer_hi; l++)
+  {
+    const LayerWeights *L = &f->w->layer[l];
+    const uint32_t gt = L->exp_gate->type, ut = L->exp_up->type, dt = L->exp_down->type;
+    all_q8 = lt > 0 ? lane_q8_types(gt, ut, dt) : (q8_takes(gt) && q8_takes(ut) && q8_takes(dt));
+  }
   const bool discrete = ledger_is_discrete(f->ledger);
-  if ((discrete ? (!fwd_pinned(&f->bufs, &f->lane_up, sizeof(LaneTabs)) ||
+  if (!(f->lane_sc = calloc(1, sizeof *f->lane_sc)) ||
+      (discrete ? (!fwd_pinned(&f->bufs, &f->lane_up, sizeof(LaneTabs)) ||
                    !fwd_alloc(&f->bufs, &f->lane_dev, sizeof(LaneTabs)))
                 : (!fwd_mapped(&f->bufs, &f->lane_up, sizeof(LaneTabs)) ||
                    hipHostGetDevicePointer(&f->lane_dev, f->lane_up, 0) != hipSuccess)) ||
-      !fwd_alloc(&f->bufs, &f->lane_x, rows * D * sizeof(float)) ||
+      (!all_q8 && !fwd_alloc(&f->bufs, &f->lane_x, rows * D * sizeof(float))) ||
       !fwd_alloc(&f->bufs, &f->lane_w, rows * sizeof(float)) ||
       (want_q8 && (!fwd_alloc(&f->bufs, &f->lane_q, rows * FF) ||
                    !fwd_alloc(&f->bufs, &f->lane_qd, rows * (FF / LANE_Q8_VALUES) * sizeof(float)) ||
@@ -301,14 +313,15 @@ bool fwd_lane_experts(Forward *f, int l, const int32_t *ids, uint32_t picks, boo
   if (picks > f->lane_pairs)
     return osmos_fail(err, "a small step of more pairs than the lane's tables");
   LaneTabs *t = (LaneTabs *)f->lane_up;
-  int32_t rows[LANE_PAIRS][2];
+  LaneHostScratch *sc = f->lane_sc;
+  int32_t (*rows)[2] = sc->rows;
   for (uint32_t m = 0; m < picks; m++)
     rows[m][0] = ids[m], rows[m][1] = (int32_t)m;
   qsort(rows, picks, sizeof *rows, cmp_row);
   /* an expert's rows: the CPU's (fwd_moe marked it this visit) one entry of them all, the GPU's entries of at most
      MV_MAX_TOKENS */
-  uint32_t ne = 0, nc = 0, n_cpu = 0, row_of[LANE_PAIRS], unit_of[LANE_PAIRS]; /* unit_of: a reading entry's */
-  bool is_host[LANE_PAIRS] = {false};
+  uint32_t ne = 0, nc = 0, n_cpu = 0, *row_of = sc->row_of, *unit_of = sc->unit_of; /* unit_of: a reading entry's */
+  bool *is_host = sc->is_host;
   bool on_cpu = false;
   for (uint32_t r = 0; r < picks; r++)
   {
@@ -380,6 +393,8 @@ bool fwd_lane_experts(Forward *f, int l, const int32_t *ids, uint32_t picks, boo
   /* the CPU's experts given first: its threads run while the GPU runs the others */
   if (nc && !fwd_cpu_submit(f, l, picks, nc, t->tok, t->pair, err))
     return false;
+  if (!q8 && !f->lane_x && !fwd_alloc(&f->bufs, &f->lane_x, (uint64_t)f->lane_rows * D * sizeof(float)))
+    return osmos_fail(err, "memory refused (the lane's F32 inputs)");
   const LaneTabs *d = (const LaneTabs *)f->lane_dev;
   const bool use_stage = ledger_is_discrete(f->ledger) && f->stage_ring.slab_bytes > 0;
   const Ds4StageLaneJob sjob = {
@@ -413,7 +428,7 @@ bool fwd_lane_experts(Forward *f, int l, const int32_t *ids, uint32_t picks, boo
   /* the experts over int8 inputs (q8.h: the IQ types), else the F32 matvec; either way a token's rows its own. over
      int8, each token's input rounded once and read by token (no copy a pair); the weights gathered for the unfused
      activation alone. the F32 matvec reads its rows gathered */
-  bool ok = lane_sync_init(f, use_stage ? nv : nr, ne) &&
+  bool ok = lane_sync_init(f, picks, n_cpu, lookahead, use_stage ? nv : nr) &&
             (q8 ? f->xf_q8 || q8_round(b->xf, n, D, D, f->lane_xq, f->lane_xqd, NULL)
                 : ops_gather_rows(f->lane_x, b->xf, d->tok, picks, D, NULL)) &&
             (fused || ops_gather_rows(f->lane_w, b->rw, d->pair, picks, 1, NULL));
@@ -445,7 +460,9 @@ bool fwd_lane_experts(Forward *f, int l, const int32_t *ids, uint32_t picks, boo
     }
     /* sub-expert streaming + out-of-order wave launches: launch gate+up as soon as parts 0+1 land while part 2 (down)
        is still reading, and launch down (or full gu+dn) as soon as any cold expert finishes reading */
-    bool gu_done[LANE_PAIRS] = {false};
+    bool *gu_done = sc->gu_done;
+    if (nr < ne)
+      memset(gu_done + nr, 0, (size_t)(ne - nr) * sizeof *gu_done);
     uint32_t gu_pos = 0;
     for (uint32_t k = nr; ok && k < ne;)
     {

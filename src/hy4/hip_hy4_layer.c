@@ -164,34 +164,6 @@ static bool attention_slice(Hy4Forward *f, const Hy4Run *run, uint32_t runs, con
   const bool q16 = sides && qb_mm && !(rd % 8) && mm_group_put_ok(QTYPE_Q8_0, lat, nope, n) &&
                    mm_heads_split_ok(hy4_mm_type(f, L->q_b), H, qk, nope, ql, n);
   float *const q_rope = q16 ? (float *)((uint16_t *)q_buf + (uint64_t)n * H * nope) : q_buf;
-  if (qb_mm)
-  {
-    ok = ok && ops_rms_x16(qr, ql, ql, hy4_fv(f, L->q_a_norm), g->rms_eps, n, f->probe ? qres_buf : NULL, ql, f->x16,
-                           f->overflow, f->st);
-    on_qres = ok;
-  }
-  else
-  {
-    ok = ok && ops_rms(qr, ql, ql, hy4_fv(f, L->q_a_norm), g->rms_eps, n, qres_buf, ql, f->st);
-  }
-  ok = ok && hy4_seen(f, "q_x", l, qres_buf, (uint64_t)n * ql, false) &&
-       (q16 ? mm_heads_split(hy4_mm_type(f, L->q_b), hy4_dev(f, L->q_b), H, qk, nope, ql, f->x16, n, q_buf, q_rope,
-                             f->overflow, f->st) &&
-                  (sw || hy4_mat_on(f, L->ix_q_b, IH * ID, f->ixq, qres_buf, ql, n, read, &on_qres))
-        : !read && !sw
-            ? hy4_joint_n(f, &f->j_qb[l], ql, qres_buf, n, qb_dsts)
-                     : hy4_mat_pair(f, L->q_b, H * qk, q_buf, sw ? NULL : L->ix_q_b, IH * ID, f->ixq, qres_buf, ql, n,
-                                    read, &on_qres));
-  if (ok && !sw)
-    ok = hy4_ix_query(f->ixq, ixw, IH, ID, rd, f->freqs_sparse, pos, n, f->st);
-  ok = ok && hy4_part_done(f, 9, &t);
-  ok = ok && (q16    ? hy4_heads_q16(f, f->kb_tab + (uint64_t)l * HY4_MAX_HEADS, H, lat, nope, q_buf, n, qa_buf,
-                                     H * row, f->kb_yo) &&
-                           hy4_mla_qrope16(q_rope, H, rd, row, rd, freqs, pos, n, qa_buf, f->st)
-              : read ? hy4_heads_mm(f, f->kb_tab + (uint64_t)l * HY4_MAX_HEADS, H, lat, nope, q_buf, H * qk, qk, n,
-                                    qa_buf, H * row, f->kb_yo) &&
-                           hy4_mla_qrope(q_buf, H, qk, row, rd, freqs, pos, n, qa_buf, f->st)
-                     : hy4_mla_q(q_buf, hy4_dev(f, L->k_b), H, nope, lat, rd, freqs, pos, n, qa_buf, f->st));
   Hy4KvRun kv_runs[HY4_MAX_RUNS];
   AttnStep asteps[HY4_MAX_RUNS];
   for (uint32_t r = 0; r < runs; r++)
@@ -222,8 +194,42 @@ static bool attention_slice(Hy4Forward *f, const Hy4Run *run, uint32_t runs, con
                                     .stride = sw ? 0 : top,
                                     .block_table = bt}};
   }
-  ok = ok && hy4_mla_kv_runs(kv_runs, runs, hy4_fv(f, L->kv_a_norm), lat, rd, g->rms_eps, freqs, sw ? f->ring : 0,
-                             f->kv8, f->st) &&
+  const bool fuse_qnorm_kv = !qb_mm && !read && !f->probe && f->pf.on <= 1 && runs <= HY4_RUNS_MAX;
+  if (qb_mm)
+  {
+    ok = ok && ops_rms_x16(qr, ql, ql, hy4_fv(f, L->q_a_norm), g->rms_eps, n, f->probe ? qres_buf : NULL, ql, f->x16,
+                           f->overflow, f->st);
+    on_qres = ok;
+  }
+  else if (fuse_qnorm_kv)
+  {
+    ok = ok && hy4_mla_qnorm_kv_runs(qr, ql, hy4_fv(f, L->q_a_norm), n, qres_buf, kv_runs, runs, hy4_fv(f, L->kv_a_norm),
+                                     lat, rd, g->rms_eps, freqs, sw ? f->ring : 0, f->kv8, f->st);
+  }
+  else
+  {
+    ok = ok && ops_rms(qr, ql, ql, hy4_fv(f, L->q_a_norm), g->rms_eps, n, qres_buf, ql, f->st);
+  }
+  ok = ok && hy4_seen(f, "q_x", l, qres_buf, (uint64_t)n * ql, false) &&
+       (q16 ? mm_heads_split(hy4_mm_type(f, L->q_b), hy4_dev(f, L->q_b), H, qk, nope, ql, f->x16, n, q_buf, q_rope,
+                             f->overflow, f->st) &&
+                  (sw || hy4_mat_on(f, L->ix_q_b, IH * ID, f->ixq, qres_buf, ql, n, read, &on_qres))
+        : !read && !sw
+            ? hy4_joint_n(f, &f->j_qb[l], ql, qres_buf, n, qb_dsts)
+                     : hy4_mat_pair(f, L->q_b, H * qk, q_buf, sw ? NULL : L->ix_q_b, IH * ID, f->ixq, qres_buf, ql, n,
+                                    read, &on_qres));
+  if (ok && !sw)
+    ok = hy4_ix_query(f->ixq, ixw, IH, ID, rd, f->freqs_sparse, pos, n, f->st);
+  ok = ok && hy4_part_done(f, 9, &t);
+  ok = ok && (q16    ? hy4_heads_q16(f, f->kb_tab + (uint64_t)l * HY4_MAX_HEADS, H, lat, nope, q_buf, n, qa_buf,
+                                     H * row, f->kb_yo) &&
+                           hy4_mla_qrope16(q_rope, H, rd, row, rd, freqs, pos, n, qa_buf, f->st)
+              : read ? hy4_heads_mm(f, f->kb_tab + (uint64_t)l * HY4_MAX_HEADS, H, lat, nope, q_buf, H * qk, qk, n,
+                                    qa_buf, H * row, f->kb_yo) &&
+                           hy4_mla_qrope(q_buf, H, qk, row, rd, freqs, pos, n, qa_buf, f->st)
+                     : hy4_mla_q(q_buf, hy4_dev(f, L->k_b), H, nope, lat, rd, freqs, pos, n, qa_buf, f->st));
+  ok = ok && (fuse_qnorm_kv || hy4_mla_kv_runs(kv_runs, runs, hy4_fv(f, L->kv_a_norm), lat, rd, g->rms_eps, freqs,
+                                               sw ? f->ring : 0, f->kv8, f->st)) &&
        hy4_part_done(f, 10, &t) && (sw || indexer_runs(f, run, runs, pos, pin_pos, l, ixk, ixw, read)) &&
        hy4_part_done(f, 11, &t);
   ok = ok && dfly_snap_all(f, run, runs, snap_run, l);
@@ -400,7 +406,7 @@ bool hy4_layer(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t n, int 
            : hy4_mm_ok(f, L->routed_down, (uint32_t)g->latent, D) &&
                  hy4_mm_ok(f, L->sh_gate, (uint32_t)g->ff_exp * (uint32_t)g->n_shexp, D) &&
                  hy4_mm_ok(f, L->sh_up, (uint32_t)g->ff_exp * (uint32_t)g->n_shexp, D));
-  const bool ffn_xn = f->probe || (l >= g->n_dense && !hy4_mm_ok(f, L->router, (uint32_t)g->n_experts, D));
+  const bool ffn_xn = f->probe || l >= g->n_dense; /* the router reads F32 x */
   void *attn_x16_buf = attn_x16_in_xn ? (void *)f->xn : (sw ? f->x16_sw1 : f->x16_sp1);
   void *ffn_x16_buf = l < g->n_dense ? f->x16_dense : f->x16_moe;
   double t = f->pf.on > 1 ? osmos_now_s() : 0;

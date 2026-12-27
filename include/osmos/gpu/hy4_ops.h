@@ -109,6 +109,13 @@ bool hy4_mla_kv_paged(const float *kva, const float *norm_w, uint32_t latent, ui
                       uint32_t page_size, bool q8, void *stream);
 bool hy4_mla_kv_runs(const Hy4KvRun *runs, uint32_t n_runs, const float *norm_w, uint32_t latent, uint32_t rope_dim,
                      float eps, const float *freqs, uint32_t slots, bool q8, void *stream);
+/* Fused ops_rms(qr -> qres) + hy4_mla_kv_runs in one grid (0-ULP bit-identical to the two calls) */
+bool hy4_mla_qnorm_kv_runs(const float *qr, uint32_t ql, const float *q_norm_w, uint32_t n_q, float *qres,
+                           const Hy4KvRun *runs, uint32_t n_runs, const float *kv_norm_w, uint32_t latent,
+                           uint32_t rope_dim, float eps, const float *freqs, uint32_t slots, bool q8, void *stream);
+/* Fused ops_gather_sum(m=16) + ops_swiglu(lim=inf, scale=NULL) in one grid (0-ULP bit-identical to the two calls) */
+bool hy4_gather_sum_swiglu(float *rsum, const float *src, const int32_t *idx, const float *ga, const float *up,
+                           float *act, uint32_t n, uint32_t dim, void *stream);
 bool hy4_mla_q(const float *q, const void *k_b, uint32_t heads, uint32_t nope, uint32_t latent, uint32_t rope_dim,
                const float *freqs, const int32_t *pos, uint32_t n_tok, float *qa, void *stream);
 bool hy4_mla_qrope(const float *q, uint32_t heads, uint32_t qk, uint32_t row, uint32_t rope_dim, const float *freqs,
