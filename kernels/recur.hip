@@ -306,6 +306,9 @@ __global__ __launch_bounds__(kThreads) void lowrank_mid_tiled16_kernel(X x, cons
     }
     __syncthreads();
   }
+#if defined(__CUDACC__)
+#pragma unroll
+#endif
   for (uint32_t kb = 0; kb < 16; kb += 4) {
     #pragma unroll
     for (uint32_t r = 0; r < 4; r++) sm.part[r][threadIdx.x] = acc[kb + r];
@@ -358,12 +361,28 @@ __global__ __launch_bounds__(kThreads) void lowrank_add_tiled_kernel(const float
   } else {
     for (uint32_t j = 0; j < rank; j++) {
       const float bv = bg[(uint64_t) j * out + o];
+#if defined(__CUDACC__)
+#pragma unroll
+      for (int k = 0; k < TN; k++)
+        if ((uint32_t) k < kn) acc[k] = fmaf(m_sm[k][j], bv, acc[k]);
+#else
       for (uint32_t k = 0; k < kn; k++) acc[k] = fmaf(m_sm[k][j], bv, acc[k]);
+#endif
     }
+#if defined(__CUDACC__)
+#pragma unroll
+    for (int k = 0; k < TN; k++) {
+      if ((uint32_t) k < kn) {
+        float* yo = y + (uint64_t) (t0 + k) * ys + (uint64_t) g * out + o;
+        *yo = *yo + scale * acc[k];
+      }
+    }
+#else
     for (uint32_t k = 0; k < kn; k++) {
       float* yo = y + (uint64_t) (t0 + k) * ys + (uint64_t) g * out + o;
       *yo = *yo + scale * acc[k];
     }
+#endif
   }
 }
 
@@ -442,10 +461,28 @@ __global__ __launch_bounds__(BJ * 2) void entry_mid_tiled128_kernel(const float*
     float xs[TN][kChunk + 1];
     float part[kParts][TN][BJ];
   } sm;
+#if defined(__CUDACC__)
+  __shared__ float sc_sm[TN][2];
+#endif
   const uint32_t j0 = blockIdx.x * BJ, r0 = blockIdx.y * (uint32_t) TN;
   const uint32_t j_loc = threadIdx.x % BJ, p = threadIdx.x / BJ, j = j0 + j_loc;
   const uint32_t in = 2u * d;
-  float ra[TN], rs[TN], acc[TN];
+  float acc[TN];
+#if defined(__CUDACC__)
+  #pragma unroll
+  for (int k = 0; k < TN; k++) acc[k] = 0.0f;
+  if (threadIdx.x < (uint32_t) TN) {
+    const uint32_t k = threadIdx.x;
+    if (r0 + k < rows) {
+      const float* sc = scal + (uint64_t) (r0 + k) * kEntryScalars;
+      sc_sm[k][0] = sc[0], sc_sm[k][1] = sc[1];
+    } else {
+      sc_sm[k][0] = 1.0f, sc_sm[k][1] = 1.0f;
+    }
+  }
+  __syncthreads();
+#else
+  float ra[TN], rs[TN];
   #pragma unroll
   for (int k = 0; k < TN; k++) {
     acc[k] = 0.0f;
@@ -456,20 +493,26 @@ __global__ __launch_bounds__(BJ * 2) void entry_mid_tiled128_kernel(const float*
       ra[k] = 1.0f, rs[k] = 1.0f;
     }
   }
+#endif
   for (uint32_t i_base = 0; i_base < in; i_base += kChunk) {
     const bool all_s = i_base + kChunk <= d, all_a = i_base >= d && i_base + kChunk <= in;
     for (uint32_t idx = threadIdx.x; idx < (uint32_t) TN * kChunk; idx += kB) {
       const uint32_t k = idx / kChunk, col = idx % kChunk, i = i_base + col;
       float v = 0.0f;
       if (r0 + k < rows) {
+#if defined(__CUDACC__)
+        const float rak = sc_sm[k][0], rsk = sc_sm[k][1];
+#else
+        const float rak = ra[k], rsk = rs[k];
+#endif
         if (all_s)
-          v = s[(uint64_t) (r0 + k) * d + i] / rs[k];
+          v = s[(uint64_t) (r0 + k) * d + i] / rsk;
         else if (all_a)
-          v = anchor[(uint64_t) (r0 + k) * d + (i - d)] / ra[k];
+          v = anchor[(uint64_t) (r0 + k) * d + (i - d)] / rak;
         else if (i < d)
-          v = s[(uint64_t) (r0 + k) * d + i] / rs[k];
+          v = s[(uint64_t) (r0 + k) * d + i] / rsk;
         else if (i < in)
-          v = anchor[(uint64_t) (r0 + k) * d + (i - d)] / ra[k];
+          v = anchor[(uint64_t) (r0 + k) * d + (i - d)] / rak;
       }
       sm.xs[k][col] = v;
     }
@@ -539,17 +582,35 @@ __global__ __launch_bounds__(kThreads) void entry_out_tiled_kernel(const float* 
   } else {
     for (uint32_t j = 0; j < rank; j++) {
       const float bv = b[(uint64_t) j * d + i];
+#if defined(__CUDACC__)
+#pragma unroll
+      for (int k = 0; k < TN; k++)
+        if ((uint32_t) k < kn) delta[k] = fmaf(m_sm[k][j], bv, delta[k]);
+#else
       for (uint32_t k = 0; k < kn; k++) delta[k] = fmaf(m_sm[k][j], bv, delta[k]);
+#endif
     }
   }
   const uint64_t w = (uint64_t) h * d + i;
   const float tgs = tanhf(gs[w]), gmw = gm[w];
+#if defined(__CUDACC__)
+#pragma unroll
+  for (int k = 0; k < TN; k++) {
+    if ((uint32_t) k < kn) {
+      const uint64_t row = (uint64_t) (t0 + k) * hc + h;
+      const uint64_t at = row * d + i;
+      const float af = anchor[at], ns = s[at] / sc_sm[k][1], s_hat = ns * (sc_sm[k][0] / sc_sm[k][2]);
+      out[at] = af + tgs * (s_hat - af) + gmw * delta[k];
+    }
+  }
+#else
   for (uint32_t k = 0; k < kn; k++) {
     const uint64_t row = (uint64_t) (t0 + k) * hc + h;
     const uint64_t at = row * d + i;
     const float af = anchor[at], ns = s[at] / sc_sm[k][1], s_hat = ns * (sc_sm[k][0] / sc_sm[k][2]);
     out[at] = af + tgs * (s_hat - af) + gmw * delta[k];
   }
+#endif
 }
 
 // pushed = fin + omega (fin - ref), out = pushed rms(fin) / rms(pushed): a block a row (register-cached <= 6144)

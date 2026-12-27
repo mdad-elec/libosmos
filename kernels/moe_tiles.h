@@ -77,16 +77,21 @@ __device__ inline bool tiles_block(const int32_t* ids, uint32_t n, uint32_t k, u
     for (uint32_t base = 0; base < n_exp; base += kGroupThreads) {
       const uint32_t e = base + threadIdx.x;
       int o_val[A], v[A];
+      OSMOS_CUDA_UNROLL
       for (int a = 0; a < A; a++) o_val[a] = v[a] = e < n_exp ? own(e, a) : 0;
+      OSMOS_CUDA_UNROLL
       for (uint32_t o = 1; o < 32; o <<= 1)
+        OSMOS_CUDA_UNROLL
         for (int a = 0; a < A; a++) {
           const int u = __shfl_up(v[a], o, 32);
           if (lane >= o) v[a] += u;
         }
       if (lane == 31)
+        OSMOS_CUDA_UNROLL
         for (int a = 0; a < A; a++) wsum[a][w] = v[a];
       __syncthreads();
       if (w == 0) {
+        OSMOS_CUDA_UNROLL
         for (int a = 0; a < A; a++) {
           int ws = lane < (uint32_t) W ? wsum[a][lane] : 0;
           const int w_own = ws;
@@ -100,13 +105,21 @@ __device__ inline bool tiles_block(const int32_t* ids, uint32_t n, uint32_t k, u
         }
       }
       __syncthreads();
+      OSMOS_CUDA_UNROLL
       for (int a = 0; a < A; a++) {
         if (e < n_exp) sc[a][e] = v[a] + carry[a] + wsum[a][w] - o_val[a];
         carry[a] += wsum[a][W];
       }
       if (base + kGroupThreads < n_exp) __syncthreads();  // (wsum the next chunk's)
     }
+#if defined(__CUDACC__)
+    if (threadIdx.x == 0) {
+#pragma unroll
+      for (int a = 0; a < A; a++) live[a] = carry[a];
+    }
+#else
     if (threadIdx.x < A) live[threadIdx.x] = carry[threadIdx.x];
+#endif
   }
   __syncthreads();
   if (threadIdx.x == 0) {
@@ -136,9 +149,20 @@ __device__ inline bool tiles_block(const int32_t* ids, uint32_t n, uint32_t k, u
     }
     for (int s = s0 + c; s < s0 + own(e, 1); s++) t.gidx[s] = -1, t.hidx[s] = -1;
     int at[Q4X_TILE_RUNS];
+    OSMOS_CUDA_UNROLL
     for (int r = 0; r < Q4X_TILE_RUNS; r++) at[r] = (int) bd.first[r] + sc[2 + r][e];
     for (int part = 0; part * kPart < c; part++) {
-      const int m = c - part * kPart < kPart ? c - part * kPart : kPart, en = at[run_of(m)]++;
+      const int m = c - part * kPart < kPart ? c - part * kPart : kPart;
+#if defined(__CUDACC__)
+      const int rr = run_of(m);
+      int en;
+      if (rr == 0) en = at[0]++;
+      else if (rr == 1) en = at[1]++;
+      else if (rr == 2) en = at[2]++;
+      else en = at[3]++;
+#else
+      const int en = at[run_of(m)]++;
+#endif
       const int slot = s0 + part * kPart, place = p0 + part * kPart;
       t.cnt[en] = m;
       t.xg[en] = (uint32_t) slot * dim, t.xd[en] = (uint32_t) slot * ff;

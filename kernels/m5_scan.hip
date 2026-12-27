@@ -95,20 +95,17 @@ __global__ __launch_bounds__(kThreads) void scan_kernel(Scan a, uint32_t n_seqs,
 #endif
 
 extern "C" bool m5_route_few_ok(const M5RouteFew* r) {
-#if defined(__CUDACC__)
-  return (void) r, false;
-#else
   return r && r->logits && r->bias && r->tab && r->gidx && r->sidx && r->wsel && r->cnt && r->xrow && r->wptr &&
          r->fault && r->x && r->xq && r->xqd && r->n_tok && r->n_tok <= route_few::kFewTokens && r->k &&
          r->k <= OPS_MAX_TOPK && r->k <= r->n_exp && r->n_exp <= route_few::kMaxExperts && std::isfinite(r->scale) &&
          r->x_cols && !(r->x_cols % LANE_Q8_VALUES) &&
          (r->score == OPS_SCORE_SIGMOID || r->score == OPS_SCORE_SIGMOID_LOGIT_BIAS);
-#endif
 }
 
 extern "C" bool m5_gdp_scan_ok(uint32_t n_tok, uint32_t d_conv, uint32_t k_conv, uint32_t n_heads, uint32_t k_dim,
                                uint32_t v_dim, uint32_t n_hh) {
 #if defined(__CUDACC__)
+  /* CUDA standalone m5_gdp_recur uses SPLIT=64 (8x more blocks on 170 SMs, distinct fp reduction order). */
   return (void) n_tok, (void) d_conv, (void) k_conv, (void) n_heads, (void) k_dim, (void) v_dim, (void) n_hh, false;
 #else
   return n_tok && n_tok <= M5_SCAN_MAX_TOKENS && k_conv == 4u && k_dim == K && v_dim == V && n_hh == P && n_heads &&

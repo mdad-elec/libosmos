@@ -28,6 +28,43 @@ static inline uint64_t tab_need_bytes(uint64_t ne, uint64_t slots)
   return 3ull * room * sizeof(void *) + 5ull * room * 4ull + 2ull * (slots ? slots : 1ull) * 4ull + 16ull * 16ull;
 }
 
+#ifndef __HIP_PLATFORM_AMD__
+/* VRAM-resident / pre-staged grouped GEMM helpers (same bits as mm_group_runs / mm_group_runs_swiglu, higher occupancy). */
+static inline bool ds4_mm_group_runs_vram(uint32_t type, const void *const *w, const int32_t *h_cnt, const int32_t *cnt,
+                                          uint32_t ne, uint32_t rows, uint32_t cols, const void *x16,
+                                          const uint32_t *xo, float *y, const uint32_t *yo, uint32_t ys, void *stream)
+{
+  bool ok = true;
+  for (uint32_t a = 0, z = 0; ok && a < ne; a = z)
+  {
+    const uint32_t ct = mm_col_tiles(type, (uint32_t)h_cnt[a]);
+    for (z = a + 1; z < ne && mm_col_tiles(type, (uint32_t)h_cnt[z]) == ct;)
+      z++;
+    ok = mm_group_vram(type, w + a, cnt + a, z - a, (uint32_t)h_cnt[z - 1], rows, cols, x16, xo ? xo + a : NULL, cols,
+                       y, yo + a, ys, stream);
+  }
+  return ok;
+}
+
+static inline bool ds4_mm_group_runs_swiglu_vram(uint32_t type, const void *const *wg, const void *const *wu,
+                                                 const int32_t *h_cnt, const int32_t *cnt, uint32_t ne, uint32_t rows,
+                                                 uint32_t cols, const void *x16, const uint32_t *xo,
+                                                 const int32_t *gidx, const float *scale, const uint32_t *yo, float lim,
+                                                 void *xe16, int32_t *overflow, void *stream)
+{
+  bool ok = true;
+  for (uint32_t a = 0, z = 0; ok && a < ne; a = z)
+  {
+    const uint32_t ct = mm_col_tiles(type, (uint32_t)h_cnt[a]);
+    for (z = a + 1; z < ne && mm_col_tiles(type, (uint32_t)h_cnt[z]) == ct;)
+      z++;
+    ok = mm_group_swiglu_vram(type, wg + a, wu + a, cnt + a, z - a, (uint32_t)h_cnt[z - 1], rows, cols, x16, xo + a,
+                              gidx, scale, yo + a, lim, xe16, overflow, stream);
+  }
+  return ok;
+}
+#endif
+
 bool ds4_stage_ring_create(Ds4StageRing *r, OsmosLedger *ledger, const PoolUnit *units, uint32_t layer_lo,
                            uint32_t layer_hi, uint32_t E, uint32_t max_entries_hint, char err[OSMOS_ERR])
 {
@@ -59,8 +96,9 @@ bool ds4_stage_ring_create(Ds4StageRing *r, OsmosLedger *ledger, const PoolUnit 
   const uint64_t tab_cap = align256(tab_need_bytes(max_ent, max_slots));
   const uint64_t avail = ledger_vram_left_settled(ledger);
   const uint64_t ram_avail = ledger_ram_left_settled(ledger);
-  const uint64_t reserve = DS4_STAGE_VRAM_KEEP + 2ull * tab_cap;
-  if (avail <= reserve || (avail - reserve) / 2ull < max_ex || ram_avail < 2ull * tab_cap + DS4_STAGE_RAM_KEEP)
+  const uint64_t n_tabs = (uint64_t)DS4_STAGE_TABS;
+  const uint64_t reserve = DS4_STAGE_VRAM_KEEP + n_tabs * tab_cap;
+  if (avail <= reserve || (avail - reserve) / 2ull < max_ex || ram_avail < n_tabs * tab_cap + DS4_STAGE_RAM_KEEP)
     return true; /* tight VRAM or host RAM: gracefully inactive, 0 leaks */
 
   uint64_t sb = (avail - reserve) / 2ull;
@@ -73,6 +111,27 @@ bool ds4_stage_ring_create(Ds4StageRing *r, OsmosLedger *ledger, const PoolUnit 
   r->ledger = ledger;
   r->max_expert_bytes = max_ex;
   r->tab_cap = tab_cap;
+#ifndef __HIP_PLATFORM_AMD__
+  for (int s = 0; s < 2; s++)
+  {
+    if (ledger_malloc(ledger, (void **)&r->slab[s], sb) != hipSuccess)
+    {
+      (void)hipGetLastError();
+      ds4_stage_ring_destroy(r);
+      return true; /* optional accelerator: degrade cleanly without aborting model load */
+    }
+  }
+  for (uint32_t t = 0; t < DS4_STAGE_TABS; t++)
+  {
+    if (ledger_malloc(ledger, (void **)&r->tab_d[t], tab_cap) != hipSuccess ||
+        ledger_host_malloc(ledger, (void **)&r->tab_h[t], tab_cap, hipHostMallocPortable) != hipSuccess)
+    {
+      (void)hipGetLastError();
+      ds4_stage_ring_destroy(r);
+      return true; /* optional accelerator: degrade cleanly without aborting model load */
+    }
+  }
+#else
   for (int s = 0; s < 2; s++)
   {
     if (ledger_malloc(ledger, (void **)&r->slab[s], sb) != hipSuccess ||
@@ -84,6 +143,7 @@ bool ds4_stage_ring_create(Ds4StageRing *r, OsmosLedger *ledger, const PoolUnit 
       return true; /* optional accelerator: degrade cleanly without aborting model load */
     }
   }
+#endif
   if (hipStreamCreateWithFlags(&r->copy_st, hipStreamNonBlocking) != hipSuccess ||
       hipEventCreateWithFlags(&r->copied[0], hipEventDisableTiming) != hipSuccess ||
       hipEventCreateWithFlags(&r->copied[1], hipEventDisableTiming) != hipSuccess ||
@@ -93,6 +153,14 @@ bool ds4_stage_ring_create(Ds4StageRing *r, OsmosLedger *ledger, const PoolUnit 
     ds4_stage_ring_destroy(r);
     return osmos_fail(err, "ds4 stage ring: stream/event creation failed");
   }
+#ifndef __HIP_PLATFORM_AMD__
+  for (uint32_t t = 0; t < DS4_STAGE_TABS; t++)
+    if (hipEventCreateWithFlags(&r->tab_used[t], hipEventDisableTiming) != hipSuccess)
+    {
+      ds4_stage_ring_destroy(r);
+      return osmos_fail(err, "ds4 stage ring: tab event creation failed");
+    }
+#endif
   if (!(r->lane_dev = malloc(3ull * LANE_PAIRS * sizeof(void *))))
   {
     ds4_stage_ring_destroy(r);
@@ -108,7 +176,12 @@ void ds4_stage_ring_destroy(Ds4StageRing *r)
     return;
   if (r->copy_st)
     (void)hipStreamSynchronize(r->copy_st);
-  if (r->armed[0] || r->armed[1])
+  bool any_armed = r->armed[0] || r->armed[1];
+#ifndef __HIP_PLATFORM_AMD__
+  for (uint32_t t = 0; t < DS4_STAGE_TABS; t++)
+    any_armed |= r->tab_armed[t];
+#endif
+  if (any_armed)
     (void)hipStreamSynchronize(NULL);
   for (int s = 0; s < 2; s++)
   {
@@ -117,10 +190,27 @@ void ds4_stage_ring_destroy(Ds4StageRing *r)
     if (r->used[s])
       (void)hipEventDestroy(r->used[s]);
   }
+#ifndef __HIP_PLATFORM_AMD__
+  for (uint32_t t = 0; t < DS4_STAGE_TABS; t++)
+    if (r->tab_used[t])
+      (void)hipEventDestroy(r->tab_used[t]);
+#endif
   if (r->copy_st)
     (void)hipStreamDestroy(r->copy_st);
   if (r->ledger)
   {
+#ifndef __HIP_PLATFORM_AMD__
+    for (int s = 0; s < 2; s++)
+      if (r->slab[s])
+        (void)ledger_free(r->ledger, r->slab[s]);
+    for (uint32_t t = 0; t < DS4_STAGE_TABS; t++)
+    {
+      if (r->tab_d[t])
+        (void)ledger_free(r->ledger, r->tab_d[t]);
+      if (r->tab_h[t])
+        (void)ledger_host_free(r->ledger, r->tab_h[t]);
+    }
+#else
     for (int s = 0; s < 2; s++)
     {
       if (r->slab[s])
@@ -130,6 +220,7 @@ void ds4_stage_ring_destroy(Ds4StageRing *r)
       if (r->tab_h[s])
         (void)ledger_host_free(r->ledger, r->tab_h[s]);
     }
+#endif
   }
   free(r->lane_dev);
   memset(r, 0, sizeof *r);
@@ -181,6 +272,60 @@ bool ds4_stage_ring_run(Ds4StageRing *r, const Ds4StageJob *job, const uint32_t 
 
     const uint32_t sub_n = i1 - i0;
     const uint32_t s = (*slot_p) & 1u;
+#ifndef __HIP_PLATFORM_AMD__
+    const uint32_t ts = r->tab_slot & (DS4_STAGE_TABS - 1u);
+    /* Wait only on descriptor slot from DS4_STAGE_TABS slabs ago (almost always already done); slab reuse waits on GPU
+       via hipStreamWaitEvent(copy_st, used[s]) so the host never stalls waiting on slab compute to enqueue H2D DMA. */
+    if (r->tab_armed[ts] && hipEventSynchronize(r->tab_used[ts]) != hipSuccess)
+      return osmos_fail(err, "ds4 stage ring: tab event sync failed");
+    if (stage_h2d)
+    {
+      if (r->armed[s] && hipStreamWaitEvent(r->copy_st, r->used[s], 0) != hipSuccess)
+        return osmos_fail(err, "ds4 stage ring: copy stream wait failed");
+      uint8_t *run_dst = NULL;
+      const uint8_t *run_src = NULL;
+      size_t run_len = 0;
+      uint64_t off = 0;
+      for (uint32_t k = 0; k < sub_n; k++)
+      {
+        uint8_t *dg = r->slab[s] + off;
+        uint8_t *du = dg + ga_b;
+        uint8_t *dd = du + ua_b;
+        off += ex_b;
+        dev_g[k] = dg, dev_u[k] = du, dev_d[k] = dd;
+        uint8_t *dsts[3] = {dg, du, dd};
+        const uint8_t *srcs[3] = {(const uint8_t *)wg[i0 + k], (const uint8_t *)wu[i0 + k],
+                                  (const uint8_t *)wd[i0 + k]};
+        const size_t lens[3] = {(size_t)job->g_bytes, (size_t)job->u_bytes, (size_t)job->d_bytes};
+        for (int p = 0; p < 3; p++)
+        {
+          if (run_len && dsts[p] == run_dst + run_len && srcs[p] == run_src + run_len)
+            run_len += lens[p];
+          else
+          {
+            if (run_len && hipMemcpyAsync(run_dst, run_src, run_len, hipMemcpyHostToDevice, r->copy_st) != hipSuccess)
+            {
+              (void)hipStreamSynchronize(r->copy_st);
+              return osmos_fail(err, "ds4 stage ring: H2D async copy failed");
+            }
+            run_dst = dsts[p], run_src = srcs[p], run_len = lens[p];
+          }
+        }
+      }
+      if (run_len && hipMemcpyAsync(run_dst, run_src, run_len, hipMemcpyHostToDevice, r->copy_st) != hipSuccess)
+      {
+        (void)hipStreamSynchronize(r->copy_st);
+        return osmos_fail(err, "ds4 stage ring: H2D async copy failed");
+      }
+    }
+    else
+    {
+      for (uint32_t k = 0; k < sub_n; k++)
+        dev_g[k] = wg[i0 + k], dev_u[k] = wu[i0 + k], dev_d[k] = wd[i0 + k];
+    }
+
+    MoeStage c = {r->tab_h[ts], r->tab_d[ts], 0, r->tab_cap};
+#else
     /* Synchronize only the slot being reused (2 slabs ago): slab s^1 stays fully in flight on GPU/DMA,
        guaranteeing zero race on both tab_h[s] and slab[s] while saturating PCIe H2D overlap. */
     if (r->armed[s] && hipEventSynchronize(r->used[s]) != hipSuccess)
@@ -211,6 +356,7 @@ bool ds4_stage_ring_run(Ds4StageRing *r, const Ds4StageJob *job, const uint32_t 
     }
 
     MoeStage c = {r->tab_h[s], r->tab_d[s], 0, r->tab_cap};
+#endif
     const void **tab, **dtab;
     int32_t *cnt, *dcnt, *gidx, *dgidx, *hidx, *dhidx;
     uint32_t *xg, *yg, *xd, *yd, *dxg, *dyg, *dxd, *dyd;
@@ -256,6 +402,43 @@ bool ds4_stage_ring_run(Ds4StageRing *r, const Ds4StageJob *job, const uint32_t 
       xg[p] = s0 * D, yg[p] = r0 * FF, xd[p] = s0 * FF, yd[p] = r0 * D;
     }
 
+#ifndef __HIP_PLATFORM_AMD__
+    bool ok = true;
+    if (stage_h2d)
+      ok = hipMemcpyAsync(r->tab_d[ts], r->tab_h[ts], (size_t)c.used, hipMemcpyHostToDevice, r->copy_st) ==
+               hipSuccess &&
+           hipEventRecord(r->copied[s], r->copy_st) == hipSuccess &&
+           hipStreamWaitEvent(NULL, r->copied[s], 0) == hipSuccess;
+    else
+      ok = hipMemcpyAsync(r->tab_d[ts], r->tab_h[ts], (size_t)c.used, hipMemcpyHostToDevice, NULL) == hipSuccess;
+    const bool fused_gu = job->x16 != NULL && job->q_gate == job->q_up && mm_group_swiglu_ok(job->q_gate, FF, D);
+    if (ok && fused_gu)
+      ok = ds4_mm_group_runs_swiglu_vram(job->q_gate, dtab, dtab + np, cnt, dcnt, np, FF, D, job->x16, dxg, dgidx,
+                                         job->rwp, dyg, job->clamp, job->xe16, job->ovf, NULL);
+    else if (ok)
+      ok = mm_x16_rows(job->xf, D, dgidx, sub_slots, D, job->xe16, job->ovf, NULL) &&
+           ds4_mm_group_runs_vram(job->q_gate, dtab, cnt, dcnt, np, FF, D, job->xe16, dxg, job->ga, dyg, FF, NULL) &&
+           ds4_mm_group_runs_vram(job->q_up, dtab + np, cnt, dcnt, np, FF, D, job->xe16, dxg, job->upr, dyg, FF,
+                                  NULL) &&
+           ops_swiglu_x16_rows(job->ga, job->upr, FF, job->clamp, job->rwp, dhidx, sub_slots, job->xe16, job->ovf,
+                               NULL);
+    ok = ok &&
+         ds4_mm_group_runs_vram(job->q_down, dtab + 2u * np, cnt, dcnt, np, D, FF, job->xe16, dxd, job->ye, dyd, D,
+                                NULL) &&
+         (!stage_h2d || hipEventRecord(r->used[s], NULL) == hipSuccess) &&
+         hipEventRecord(r->tab_used[ts], NULL) == hipSuccess;
+    if (!ok)
+    {
+      if (stage_h2d)
+        (void)hipStreamSynchronize(r->copy_st);
+      return osmos_fail(err, "ds4 stage ring: GPU compute launch failed");
+    }
+    if (stage_h2d)
+      r->armed[s] = true, (*slot_p)++;
+    r->tab_armed[ts] = true;
+    r->tab_slot++;
+    i0 = i1;
+#else
     const bool ok =
         (!stage_h2d || hipStreamWaitEvent(NULL, r->copied[s], 0) == hipSuccess) &&
         hipMemcpyAsync(r->tab_d[s], r->tab_h[s], (size_t)c.used, hipMemcpyHostToDevice, NULL) == hipSuccess &&
@@ -270,6 +453,7 @@ bool ds4_stage_ring_run(Ds4StageRing *r, const Ds4StageJob *job, const uint32_t 
     r->armed[s] = true;
     (*slot_p)++;
     i0 = i1;
+#endif
   }
   return true;
 }
@@ -333,6 +517,70 @@ bool ds4_stage_ring_lane(Ds4StageRing *r, const Ds4StageLaneJob *job, Ds4StageLa
 
     const uint32_t sub_n = i1 - i0;
     const uint32_t s = r->cur_slot & 1u;
+#ifndef __HIP_PLATFORM_AMD__
+    const uint32_t ts = r->tab_slot & (DS4_STAGE_TABS - 1u);
+    if (r->tab_armed[ts] && hipEventSynchronize(r->tab_used[ts]) != hipSuccess)
+      return osmos_fail(err, "ds4 stage lane: tab event sync failed");
+    if (r->armed[s] && hipStreamWaitEvent(r->copy_st, r->used[s], 0) != hipSuccess)
+      return osmos_fail(err, "ds4 stage lane: copy stream wait failed");
+
+    uint64_t off = 0;
+    uint8_t *run_dst = NULL;
+    const uint8_t *run_src = NULL;
+    size_t run_len = 0;
+    bool copy_ok = true;
+    for (uint32_t k = 0; copy_ok && k < sub_n; k++)
+    {
+      const uint32_t idx = i0 + k;
+      const bool dup = k > 0 && (!need_gu || (wg[idx] == wg[idx - 1] && wu[idx] == wu[idx - 1])) &&
+                       (!need_dn || wd[idx] == wd[idx - 1]);
+      if (dup)
+      {
+        dev_g[k] = dev_g[k - 1], dev_u[k] = dev_u[k - 1], dev_d[k] = dev_d[k - 1];
+        continue;
+      }
+      uint8_t *base = r->slab[s] + off;
+      off += ex_b;
+      uint8_t *dsts[3];
+      const uint8_t *srcs[3];
+      size_t lens[3];
+      int nseg = 0;
+      if (need_gu)
+      {
+        uint8_t *dg = base, *du = dg + ga_b;
+        dev_g[k] = dg, dev_u[k] = du;
+        dsts[nseg] = dg, srcs[nseg] = (const uint8_t *)wg[idx], lens[nseg] = (size_t)job->g_bytes, nseg++;
+        dsts[nseg] = du, srcs[nseg] = (const uint8_t *)wu[idx], lens[nseg] = (size_t)job->u_bytes, nseg++;
+        base = du + ua_b;
+      }
+      if (need_dn)
+      {
+        uint8_t *dd = base;
+        dev_d[k] = dd;
+        dsts[nseg] = dd, srcs[nseg] = (const uint8_t *)wd[idx], lens[nseg] = (size_t)job->d_bytes, nseg++;
+      }
+      for (int p = 0; copy_ok && p < nseg; p++)
+      {
+        if (run_len && dsts[p] == run_dst + run_len && srcs[p] == run_src + run_len)
+          run_len += lens[p];
+        else
+        {
+          if (run_len)
+            copy_ok = hipMemcpyAsync(run_dst, run_src, run_len, hipMemcpyHostToDevice, r->copy_st) == hipSuccess;
+          run_dst = dsts[p], run_src = srcs[p], run_len = lens[p];
+        }
+      }
+    }
+    if (copy_ok && run_len)
+      copy_ok = hipMemcpyAsync(run_dst, run_src, run_len, hipMemcpyHostToDevice, r->copy_st) == hipSuccess;
+    if (!copy_ok)
+    {
+      (void)hipStreamSynchronize(r->copy_st);
+      return osmos_fail(err, "ds4 stage lane: H2D async copy failed");
+    }
+
+    MoeStage c = {r->tab_h[ts], r->tab_d[ts], 0, r->tab_cap};
+#else
     if (r->armed[s] && hipEventSynchronize(r->used[s]) != hipSuccess)
       return osmos_fail(err, "ds4 stage lane: event sync failed");
 
@@ -373,6 +621,7 @@ bool ds4_stage_ring_lane(Ds4StageRing *r, const Ds4StageLaneJob *job, Ds4StageLa
     }
 
     MoeStage c = {r->tab_h[s], r->tab_d[s], 0, r->tab_cap};
+#endif
     const void **tab, **dtab;
     int32_t *hcnt, *dcnt, *hxrow, *dxrow;
     tab = moe_stage_carve(&c, (uint64_t)n_ptrs * sub_n * sizeof *tab, (void **)&dtab);
@@ -407,8 +656,15 @@ bool ds4_stage_ring_lane(Ds4StageRing *r, const Ds4StageLaneJob *job, Ds4StageLa
       if ((uint32_t)cnt[i0 + k] > max_c)
         max_c = (uint32_t)cnt[i0 + k];
 
+#ifndef __HIP_PLATFORM_AMD__
+    bool ok = hipMemcpyAsync(r->tab_d[ts], r->tab_h[ts], (size_t)c.used, hipMemcpyHostToDevice, r->copy_st) ==
+                  hipSuccess &&
+              hipEventRecord(r->copied[s], r->copy_st) == hipSuccess &&
+              hipStreamWaitEvent(NULL, r->copied[s], 0) == hipSuccess;
+#else
     bool ok = hipStreamWaitEvent(NULL, r->copied[s], 0) == hipSuccess &&
               hipMemcpyAsync(r->tab_d[s], r->tab_h[s], (size_t)c.used, hipMemcpyHostToDevice, NULL) == hipSuccess;
+#endif
     if (ok)
     {
       if (job->q8)
@@ -468,7 +724,11 @@ bool ds4_stage_ring_lane(Ds4StageRing *r, const Ds4StageLaneJob *job, Ds4StageLa
         }
       }
     }
-    ok = ok && hipEventRecord(r->used[s], NULL) == hipSuccess;
+    ok = ok && hipEventRecord(r->used[s], NULL) == hipSuccess
+#ifndef __HIP_PLATFORM_AMD__
+         && hipEventRecord(r->tab_used[ts], NULL) == hipSuccess
+#endif
+        ;
     if (!ok)
     {
       (void)hipStreamSynchronize(r->copy_st);
@@ -476,6 +736,10 @@ bool ds4_stage_ring_lane(Ds4StageRing *r, const Ds4StageLaneJob *job, Ds4StageLa
     }
     r->armed[s] = true;
     r->cur_slot++;
+#ifndef __HIP_PLATFORM_AMD__
+    r->tab_armed[ts] = true;
+    r->tab_slot++;
+#endif
     i0 = i1;
   }
   return true;

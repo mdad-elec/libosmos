@@ -411,7 +411,11 @@ static bool build_mtp_head(M5Forward *f, char *err)
   const uint32_t dqt = m5_dq_type(f, f->w->output);
   if (dqt != QUANT_Q5_KR && !quant_known(dqt ? dqt : f->w->output->type))
     return true;
+#ifdef __HIP_PLATFORM_AMD__
   const uint32_t bands = m5_merges(f) ? bands_count(V, M5_MTP_PREFIX) : 0u;
+#else
+  const uint32_t bands = 0u; /* discrete CUDA keeps shortlist-only MTP head to preserve VRAM headroom */
+#endif
   const bool want_bands = bands && (bands % (uint32_t)M5_F == 0u);
   const uint32_t dv = want_bands ? V : f->mtp_prefix;
   if (dqt == QUANT_Q5_KR)

@@ -117,7 +117,6 @@ struct MlaSmem {
   int64_t rows[kMlaKeys];
 };
 constexpr uint32_t kMlaKRow = kMlaRow + 8, kMlaVRow = kMlaKeys + 8;  // CUDA kernels' strides
-#if !defined(__CUDACC__)
 // Wave-uniform coalesced Q8_0 loader for latent=512 (16 blocks x 34B) + rope=64 (16 float4s):
 // all 32 lanes of a wave read one contiguous 800B key row (5 cache lines vs 80 scattered requests, 0-ULP exact).
 struct MlaQ8Wave {
@@ -132,6 +131,24 @@ __device__ __forceinline__ void mla_load_q8_wave(const uint8_t* base, uint32_t l
   if (!base) return;
   const uint32_t b = lane >> 1, half = lane & 1u;
   const uint8_t* blk = base + b * 34u;
+#if defined(__CUDACC__)
+  out.d = __ldg((const uint16_t*) blk);
+  const uintptr_t addr = (uintptr_t) (blk + 2u + half * 16u);
+  const uint32_t* p = (const uint32_t*) (addr & ~(uintptr_t) 3u);
+  if (addr & 2u) {
+    const uint32_t w0 = __ldg(p), w1 = __ldg(p + 1), w2 = __ldg(p + 2), w3 = __ldg(p + 3), w4 = __ldg(p + 4);
+    out.cq[0] = (w0 >> 16) | (w1 << 16);
+    out.cq[1] = (w1 >> 16) | (w2 << 16);
+    out.cq[2] = (w2 >> 16) | (w3 << 16);
+    out.cq[3] = (w3 >> 16) | (w4 << 16);
+  } else {
+    out.cq[0] = __ldg(p);
+    out.cq[1] = __ldg(p + 1);
+    out.cq[2] = __ldg(p + 2);
+    out.cq[3] = __ldg(p + 3);
+  }
+  if (lane < 16u) out.rp = __ldg((const float4*) (base + 544u + lane * 16u));
+#else
   out.d = *(const uint16_t*) blk;
   const uintptr_t addr = (uintptr_t) (blk + 2u + half * 16u);
   const uint32_t* p = (const uint32_t*) (addr & ~(uintptr_t) 3u);
@@ -148,7 +165,9 @@ __device__ __forceinline__ void mla_load_q8_wave(const uint8_t* base, uint32_t l
     out.cq[3] = p[3];
   }
   if (lane < 16u) out.rp = *(const float4*) (base + 544u + lane * 16u);
+#endif
 }
+#if !defined(__CUDACC__)
 template <uint32_t KRow>
 __device__ __forceinline__ void mla_store_q8_wave_ks(const MlaQ8Wave& in, uint32_t k, uint32_t lane, _Float16* ks) {
   const uint32_t b = lane >> 1, half = lane & 1u, d0 = b * 32u + half * 16u;
@@ -1043,19 +1062,19 @@ __global__ __launch_bounds__(WAVES * 32) void mla_split_many_kernel(MlaBatch<N> 
   const uint32_t lb = latent / 32, r4 = rope_dim / 4;
   constexpr uint32_t kQ8Tot = kTileKeys * (HY4_MLA_MAX_LATENT / 32) * 8;
   constexpr uint32_t kQ8It = (kQ8Tot + kT - 1) / kT;
-  constexpr bool kWaveQ8 = !osmos_cuda && WaveQ8 && WAVES >= kTileKeys;
+  constexpr bool kWaveQ8 = WaveQ8 && WAVES >= kTileKeys;
   uint32_t pq[kWaveQ8 ? 1 : kQ8It];
   _Float16 pd[kWaveQ8 ? 1 : kQ8It];
   float4 pr;
-#if !defined(__CUDACC__)
   MlaQ8Wave wq;
+  auto fetch_q8 = [&](uint32_t kt, uint32_t nt)
+#if defined(__CUDACC__)
+      __attribute__((always_inline))
 #endif
-  auto fetch_q8 = [&](uint32_t kt, uint32_t nt) {
+  {
     const uint32_t kbase = kt - k0;
     if constexpr (kWaveQ8) {
-#if !defined(__CUDACC__)
       if (wave < nt) mla_load_q8_wave(tk.cache + (uint64_t) srows[kbase + wave] * rb, lane, wq);
-#endif
       return;
     } else {
 #pragma unroll
@@ -1092,7 +1111,6 @@ __global__ __launch_bounds__(WAVES * 32) void mla_split_many_kernel(MlaBatch<N> 
         *(float4*) &tile[kk][4 * d] = *(const float4*) (tk.cache + (uint64_t) srows[kbase + kk] * rb + 16 * d);
       }
     } else if constexpr (kWaveQ8) {
-#if !defined(__CUDACC__)
       if (wave < nt) {
         const uint32_t bl = lane >> 1, half = lane & 1u, d0 = bl * 32u + half * 16u;
         const float dd = (float) __ushort_as_half(wq.d);
@@ -1105,7 +1123,6 @@ __global__ __launch_bounds__(WAVES * 32) void mla_split_many_kernel(MlaBatch<N> 
         }
         if (lane < 16u) *(float4*) &tile[wave][512u + 4u * lane] = wq.rp;
       }
-#endif
     } else {
 #pragma unroll
       for (uint32_t it = 0; it < kQ8It; it++) {
@@ -1159,6 +1176,30 @@ __global__ __launch_bounds__(WAVES * 32) void mla_split_many_kernel(MlaBatch<N> 
     float p_lane[HPW];
 #pragma unroll
     for (uint32_t hi = 0; hi < HPW; hi++) {
+#if defined(__CUDACC__)
+      static_assert(kLanes == 32 && kTileKeys == 8, "unrolled butterfly assumes 32 lanes and 8 tile keys");
+      {
+        const bool upper = (lane & 16u) != 0u;
+#pragma unroll
+        for (uint32_t i = 0; i < 4; i++) {
+          const float send = upper ? a[hi][i] : a[hi][i + 4], keep = upper ? a[hi][i + 4] : a[hi][i];
+          a[hi][i] = keep + __shfl_xor(send, 16, kLanes);
+        }
+      }
+      {
+        const bool upper = (lane & 8u) != 0u;
+#pragma unroll
+        for (uint32_t i = 0; i < 2; i++) {
+          const float send = upper ? a[hi][i] : a[hi][i + 2], keep = upper ? a[hi][i + 2] : a[hi][i];
+          a[hi][i] = keep + __shfl_xor(send, 8, kLanes);
+        }
+      }
+      {
+        const bool upper = (lane & 4u) != 0u;
+        const float send = upper ? a[hi][0] : a[hi][1], keep = upper ? a[hi][1] : a[hi][0];
+        a[hi][0] = keep + __shfl_xor(send, 4, kLanes);
+      }
+#else
       uint32_t live_n = kTileKeys;
 #pragma unroll
       for (uint32_t off = kLanes / 2; off >= kLanes / kTileKeys; off >>= 1) {
@@ -1171,6 +1212,7 @@ __global__ __launch_bounds__(WAVES * 32) void mla_split_many_kernel(MlaBatch<N> 
           a[hi][i] = keep + __shfl_xor(send, off, kLanes);
         }
       }
+#endif
 #pragma unroll
       for (uint32_t off = kLanes / kTileKeys / 2; off > 0; off >>= 1) a[hi][0] += __shfl_xor(a[hi][0], off, kLanes);
       float mt = m[hi], sc_lane = -INFINITY;
@@ -1362,19 +1404,14 @@ inline bool launch_many_n(const MlaTok* toks, uint32_t nt, uint32_t splits, uint
     else
       mla_split_many_kernel<N, kRowMax, 8, 1><<<dim3(splits, (heads + 7) / 8, nt), 256, 0, s>>>(
           b, slots, page_shift, q8, heads, latent, rope_dim, window, pool, scale, splits, part_o, part_ml);
-  } else if constexpr (N == 1) {
-    if (narrow && heads >= 16)
-      mla_split_many_kernel<N, kMlaRow, 16, 1><<<dim3(splits, (heads + 15) / 16, nt), 512, 0, s>>>(
-          b, slots, page_shift, q8, heads, latent, rope_dim, window, pool, scale, splits, part_o, part_ml);
-    else if (narrow)
-      mla_split_many_kernel<N, kMlaRow, 8, 1><<<dim3(splits, (heads + 7) / 8, nt), 256, 0, s>>>(
+  } else if (narrow) {
+    const bool wq8 = q8 && latent == 512u && rope_dim == 64u;
+    if (wq8)
+      mla_split_many_kernel<N, kMlaRow, 8, 1, true><<<dim3(splits, (heads + 7) / 8, nt), 256, 0, s>>>(
           b, slots, page_shift, q8, heads, latent, rope_dim, window, pool, scale, splits, part_o, part_ml);
     else
-      mla_split_many_kernel<N, kRowMax, 8, 1><<<dim3(splits, (heads + 7) / 8, nt), 256, 0, s>>>(
+      mla_split_many_kernel<N, kMlaRow, 8, 1, false><<<dim3(splits, (heads + 7) / 8, nt), 256, 0, s>>>(
           b, slots, page_shift, q8, heads, latent, rope_dim, window, pool, scale, splits, part_o, part_ml);
-  } else if (narrow) {
-    mla_split_many_kernel<N, kMlaRow, 8, 1><<<dim3(splits, (heads + 7) / 8, nt), 256, 0, s>>>(
-        b, slots, page_shift, q8, heads, latent, rope_dim, window, pool, scale, splits, part_o, part_ml);
   } else {
     mla_split_many_kernel<N, kRowMax, 8, 1><<<dim3(splits, (heads + 7) / 8, nt), 256, 0, s>>>(
         b, slots, page_shift, q8, heads, latent, rope_dim, window, pool, scale, splits, part_o, part_ml);

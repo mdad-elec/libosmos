@@ -239,7 +239,9 @@ __device__ __attribute__((always_inline)) inline void group_gemm_body(
   constexpr int NR = !kRuns<T> ? 1 : CPR % 4 == 0 && (BM * SP * CPR / 4) % 256 == 0 && T != quant::kQ4_K ? 4
                     : CPR % 2 == 0 && (BM * SP * CPR / 2) % 256 == 0 ? 2 : 1;
   constexpr int RUNS = BM * SP * CPR / NR / 256;  // a thread's runs a stage
-  constexpr bool kRawSplit = (NR > 1) && (ONE_BUF ? quant::RawRun<T, NR>::kSplitOneBuf : quant::RawRun<T, NR>::kSplit);
+  constexpr bool kRawSplit =
+      (NR > 1) && ((osmos_cuda && !std::is_void_v<Plane>) ||
+                   (ONE_BUF ? quant::RawRun<T, NR>::kSplitOneBuf : quant::RawRun<T, NR>::kSplit));
   using Raw = std::conditional_t<std::is_void_v<Plane>, quant::RawRun<T, NR>, Plane>;
   auto load_raw_runs = [&](int p, int q, int ns, Raw* out) osmos_cuda_inline {
 #pragma unroll

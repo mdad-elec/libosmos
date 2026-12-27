@@ -31,7 +31,16 @@ static_assert(kRouteThreads == ROUTE_MAX_EXPERTS, "the prefix sums: a thread an 
 static_assert(kBuckets % 4 == 0, "four 16-bit counters a word");
 
 __device__ inline uint32_t field(const uint64_t* w, int v) {  // bucket v's counter (1 .. kBuckets)
+#if defined(__CUDACC__)
+  const int wi = (v - 1) >> 2;
+  uint64_t word = 0;
+#pragma unroll
+  for (int i = 0; i < kWords; i++)
+    if (i == wi) word = w[i];
+  return (uint32_t) ((word >> (((v - 1) & 3) * 16)) & 0xffff);
+#else
   return (uint32_t) ((w[(v - 1) / 4] >> (((v - 1) % 4) * 16)) & 0xffff);
+#endif
 }
 
 __device__ inline __attribute__((always_inline)) void route_body(
@@ -74,13 +83,23 @@ __device__ inline __attribute__((always_inline)) void route_body(
   // an expert's entries: c / chunk full ones (count chunk), then one of the rest (c % chunk) if any - their counts'
   // counters, and the rows, prefix-summed together (intra-wave shuffle scan + 32-wave scan: fits 48 KB static LDS)
   const int32_t c_own = tid < E ? count[tid] : 0, full = c_own / (int32_t) chunk, rest = c_own % (int32_t) chunk;
+#if defined(__CUDACC__)
+  const int32_t rest_w = rest ? (rest - 1) >> 2 : -1;
+  const uint64_t rest_bit = rest ? ((uint64_t) 1 << (((rest - 1) & 3) * 16)) : 0ull;
+  uint64_t p_inc[kWords];
+#pragma unroll
+  for (int w = 0; w < kWords; w++) p_inc[w] = (w == rest_w) ? rest_bit : 0ull;
+#else
   uint64_t own[kWords];
   for (int w = 0; w < kWords; w++) own[w] = 0;
   if (rest) own[(rest - 1) / 4] += (uint64_t) 1 << (((rest - 1) % 4) * 16);
+#endif
   const uint32_t lane = tid & 31u, wave = tid >> 5;
   int32_t s_inc = c_own, f_inc = full;
+#if !defined(__CUDACC__)
   uint64_t p_inc[kWords];
   for (int w = 0; w < kWords; w++) p_inc[w] = own[w];
+#endif
   for (uint32_t d = 1; d < 32; d <<= 1) {
     const int32_t sa = __shfl_up(s_inc, d, 32), fa = __shfl_up(f_inc, d, 32);
     if (lane >= d) s_inc += sa, f_inc += fa;
@@ -122,7 +141,13 @@ __device__ inline __attribute__((always_inline)) void route_body(
   const int32_t wf_pre = wave ? w_fp[wave - 1] : 0;
   start[tid] = s_inc + ws_pre - c_own;
   uint64_t before[kWords];  // the entries of each count under chunk before this expert's, and its full chunks' first
+#if defined(__CUDACC__)
+#pragma unroll
+  for (int w = 0; w < kWords; w++)
+    before[w] = p_inc[w] + (wave ? w_pk[w][wave - 1] : 0) - ((w == rest_w) ? rest_bit : 0ull);
+#else
   for (int w = 0; w < kWords; w++) before[w] = p_inc[w] + (wave ? w_pk[w][wave - 1] : 0) - own[w];
+#endif
   const int32_t full_at = f_inc + wf_pre - full;
   __syncthreads();
   constexpr uint32_t kMaskTok = 32;  // 32-bit per-expert presence mask: O(1) rank via __popc (unique expert per token)

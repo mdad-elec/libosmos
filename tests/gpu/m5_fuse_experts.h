@@ -42,7 +42,11 @@ static void test_experts() {
         CHECK(hipMemcpy(hcnt.data(), r.cnt.p, nk * 4, hipMemcpyDeviceToHost) == hipSuccess);
         CHECK(hcnt[0] >= 5);
       }
+#if defined(__CUDACC__)
+      const bool takes = nt <= 4u;
+#else
       const bool takes = v & 2 ? nt >= 2 && nt <= 4 : nt <= 6;
+#endif
       CHECK(m5_experts_up_slab_ok(&eu, &slab, nt) == takes);
       CHECK(m5_experts_up_slab(&eu, 1.7f, r.wsel.p, hqb.p, hdb.p, &slab, nt, nullptr) == takes);
       CHECK(hipDeviceSynchronize() == hipSuccess);
@@ -74,7 +78,11 @@ static void test_experts() {
       M5Experts bad = eu;
       bad.type = QTYPE_Q4_K;
       CHECK(!m5_experts_up_slab_ok(&bad, &slab, nt) && !m5_experts_down_wide_ok(&bad, &w, nt));
+#if defined(__CUDACC__)
+      CHECK(!m5_crelu2_gather_ok(QTYPE_Q4_K, D, &g, nt) && !m5_experts_up_slab_ok(&eu, &slab, 9));
+#else
       CHECK(!m5_crelu2_gather_ok(QTYPE_BF16, D, &g, nt) && !m5_experts_up_slab_ok(&eu, &slab, 9));
+#endif
     }
   // also verify IQ1_M and IQ2_XS expert types (nemochonk-nano-liberated-q1)
   for (uint32_t ety : {QTYPE_IQ1_M, QTYPE_IQ2_XS}) {

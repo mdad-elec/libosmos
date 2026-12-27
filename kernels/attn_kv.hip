@@ -40,6 +40,35 @@ __device__ inline void compress_tok(const float* kvc, const float* sc, uint32_t 
   auto at = [&](const float* x, uint32_t j) {
     return x[(uint64_t) (((uint64_t) p + 1u - ratio + j) % slots) * dim + d];
   };
+#if defined(__CUDACC__)
+  if (ratio == 2u) {
+    const float s0 = at(sc, 0), s1 = at(sc, 1);
+    const float m = fmaxf(s0, s1);
+    const float e0 = expf(s0 - m), e1 = expf(s1 - m);
+    const float s = e0 + e1;
+    *o = at(kvc, 0) * (e0 / s) + at(kvc, 1) * (e1 / s);
+    return;
+  }
+  if (ratio == 4u) {
+    const float s0 = at(sc, 0), s1 = at(sc, 1), s2 = at(sc, 2), s3 = at(sc, 3);
+    const float m = fmaxf(fmaxf(fmaxf(s0, s1), s2), s3);
+    const float e0 = expf(s0 - m), e1 = expf(s1 - m), e2 = expf(s2 - m), e3 = expf(s3 - m);
+    const float s = ((e0 + e1) + e2) + e3;
+    float v = at(kvc, 0) * (e0 / s);
+    v += at(kvc, 1) * (e1 / s);
+    v += at(kvc, 2) * (e2 / s);
+    v += at(kvc, 3) * (e3 / s);
+    *o = v;
+    return;
+  }
+  float m = -INFINITY;
+  for (uint32_t j = 0; j < ratio; j++) m = fmaxf(m, at(sc, j));
+  float s = 0;
+  for (uint32_t j = 0; j < ratio; j++) s += expf(at(sc, j) - m);
+  float v = 0;
+  for (uint32_t j = 0; j < ratio; j++) v += at(kvc, j) * (expf(at(sc, j) - m) / s);
+  *o = v;
+#else
   float m = -INFINITY;
   for (uint32_t j = 0; j < ratio; j++) m = fmaxf(m, at(sc, j));
   float e[OPS_MAX_RATIO], s = 0;
@@ -47,6 +76,7 @@ __device__ inline void compress_tok(const float* kvc, const float* sc, uint32_t 
   float v = 0;
   for (uint32_t j = 0; j < ratio; j++) v += at(kvc, j) * (e[j] / s);
   *o = v;
+#endif
 }
 
 __global__ void compress_kernel(const float* kvc, const float* sc, uint32_t slots, const int32_t* pos, uint32_t ratio,

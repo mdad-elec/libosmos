@@ -133,7 +133,13 @@ __global__ __launch_bounds__(kT) void b_kernel(const float* parts, uint32_t chun
     for (uint32_t t = 0; t < kTile; t++)
       if (t < nt) acc[t] = fmaf(m[t * rank + r], w, acc[t]);
   }
+#if defined(__CUDACC__)
+#pragma unroll
+  for (uint32_t t = 0; t < kTile; t++)
+    if (t < nt) delta[(uint64_t) (t0 + t) * out + o] = acc[t];
+#else
   for (uint32_t t = 0; t < nt; t++) delta[(uint64_t) (t0 + t) * out + o] = acc[t];
+#endif
 }
 
 // a row-stream's sum of squares (thread runs, then the tree)

@@ -8,9 +8,14 @@
 bool m5_takes_planes(const M5Forward *f, const ExpertTensors *t)
 {
   const M5Geometry *g = &f->w->geo;
+#ifdef __HIP_PLATFORM_AMD__
   /* m5_merges: AMD, unified memory, so no CPU offload either. 768 x 4096: the kernels' shape */
   if (!m5_merges(f) || f->n_stages != 1u || !f->q8 || f->int4 || g->latent_dim != 768 || g->ff_exp != 4096)
     return false;
+#else
+  /* On discrete CUDA (high HBM bandwidth + 170 SMs), dp4a q8_group_by_count / m5_experts_down_wide beats plane decode */
+  return (void)f, (void)t, (void)g, false;
+#endif
   for (uint32_t l = 0; l < f->n_moe_slots; l++)
     if (!q8_takes(t[l].up->type) || t[l].down->type != QTYPE_MXFP4)
       return false; /* (a float up takes its down through mv_group_tok too) */

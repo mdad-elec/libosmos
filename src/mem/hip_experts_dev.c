@@ -96,11 +96,260 @@ static bool load_vram_slabs(OsmosLedger *ledger, const PoolUnit *units, uint32_t
     }
     n_slabs++;
   }
-  uint8_t *stage = malloc(DEV_STAGE_MAX);
+  uint8_t *stage = NULL;
+#ifndef __HIP_PLATFORM_AMD__
+  /* Double-buffered 32 MiB pinned host slabs on a non-blocking H2D stream: packs aligned expert parts sequentially
+     so disk/page-cache pread overlaps PCIe DMA and collapses thousands of small synchronous H2D copies (~2-3x load). */
+  enum { DEV_PIN_STAGE = 32u << 20 };
+  uint8_t *pin[2] = {NULL, NULL};
+  hipStream_t copy_st = NULL;
+  hipEvent_t ev[2] = {NULL, NULL};
+  bool use_pin = false;
+  if (hipHostMalloc((void **)&pin[0], DEV_PIN_STAGE, hipHostMallocPortable) == hipSuccess &&
+      hipHostMalloc((void **)&pin[1], DEV_PIN_STAGE, hipHostMallocPortable) == hipSuccess &&
+      hipStreamCreateWithFlags(&copy_st, hipStreamNonBlocking) == hipSuccess &&
+      hipEventCreateWithFlags(&ev[0], hipEventDisableTiming) == hipSuccess &&
+      hipEventCreateWithFlags(&ev[1], hipEventDisableTiming) == hipSuccess)
+  {
+    use_pin = true;
+  }
+  else
+  {
+    (void)hipGetLastError();
+    for (int k = 0; k < 2; k++)
+    {
+      if (ev[k])
+        (void)hipEventDestroy(ev[k]), ev[k] = NULL;
+      if (pin[k])
+        (void)hipHostFree(pin[k]), pin[k] = NULL;
+    }
+    if (copy_st)
+      (void)hipStreamDestroy(copy_st), copy_st = NULL;
+  }
+  if (!use_pin)
+    stage = malloc(DEV_STAGE_MAX);
+#else
+  stage = malloc(DEV_STAGE_MAX);
+#endif
   de->slabs = calloc(n_slabs, sizeof *de->slabs);
-  if (!stage || !de->slabs)
+  if ((!stage
+#ifndef __HIP_PLATFORM_AMD__
+       && !use_pin
+#endif
+       ) ||
+      !de->slabs)
+  {
+#ifndef __HIP_PLATFORM_AMD__
+    for (int k = 0; k < 2; k++)
+    {
+      if (ev[k])
+        (void)hipEventDestroy(ev[k]);
+      if (pin[k])
+        (void)hipHostFree(pin[k]);
+    }
+    if (copy_st)
+      (void)hipStreamDestroy(copy_st);
+#endif
     return free(stage), dev_experts_destroy(de), osmos_fail(err, "out of memory (VRAM expert staging)"), false;
+  }
   de->n_slabs = n_slabs;
+
+#ifndef __HIP_PLATFORM_AMD__
+  if (use_pin)
+  {
+    uint32_t si = 0, cur = 0;
+    bool ev_armed[2] = {false, false};
+    for (size_t i = 0; i < cnt;)
+    {
+      const size_t i0 = i;
+      uint64_t sb = 0;
+      while (i < cnt)
+      {
+        const uint64_t ub = dev_unit_bytes(&units[list[i]]);
+        if (sb && sb + ub > DEV_SLAB_MAX)
+          break;
+        sb += ub, i++;
+      }
+      void *slab = NULL;
+      const hipError_t he = ledger_malloc(ledger, &slab, sb);
+      if (he != hipSuccess)
+      {
+        (void)hipStreamSynchronize(copy_st);
+        for (int k = 0; k < 2; k++)
+          (void)hipEventDestroy(ev[k]), (void)hipHostFree(pin[k]);
+        (void)hipStreamDestroy(copy_st);
+        dev_experts_destroy(de);
+        return ledger_check(ledger, he, err, "VRAM expert slab");
+      }
+      de->slabs[si++] = slab;
+      de->bytes += sb;
+      uint64_t off = 0, flush_off = 0, buf_used = 0;
+      bool io_ok = true, h2d_ok = true;
+      uint32_t fail_u = 0;
+      for (size_t j = i0; io_ok && h2d_ok && j < i; j++)
+      {
+        const uint32_t u = list[j];
+        const PoolUnit *pu = &units[u];
+        const void *ptrs[POOL_PARTS] = {NULL, NULL, NULL};
+        for (int p = 0; io_ok && h2d_ok && p < pu->n_parts; p++)
+        {
+          uint8_t *dst = (uint8_t *)slab + off;
+          ptrs[p] = dst;
+          const uint64_t pb = pu->part[p].bytes;
+          const uint64_t pab = align_up(pb, DEV_PART_ALIGN);
+          if (pab <= DEV_PIN_STAGE)
+          {
+            if (buf_used + pab > DEV_PIN_STAGE)
+            {
+              h2d_ok = hipMemcpyAsync((uint8_t *)slab + flush_off, pin[cur], (size_t)buf_used, hipMemcpyHostToDevice,
+                                      copy_st) == hipSuccess &&
+                       hipEventRecord(ev[cur], copy_st) == hipSuccess;
+              if (!h2d_ok)
+              {
+                fail_u = u;
+                break;
+              }
+              ev_armed[cur] = true;
+              flush_off += buf_used;
+              buf_used = 0;
+              cur ^= 1u;
+              if (ev_armed[cur])
+              {
+                if (hipEventSynchronize(ev[cur]) != hipSuccess)
+                {
+                  h2d_ok = false, fail_u = u;
+                  break;
+                }
+                ev_armed[cur] = false;
+              }
+            }
+            if (!fd_pread_full(pu->part[p].fd, pin[cur] + buf_used, pb, pu->part[p].offset))
+            {
+              io_ok = false, fail_u = u;
+              break;
+            }
+            if (pab > pb)
+              memset(pin[cur] + buf_used + pb, 0, (size_t)(pab - pb));
+            buf_used += pab;
+          }
+          else
+          {
+            if (buf_used > 0)
+            {
+              h2d_ok = hipMemcpyAsync((uint8_t *)slab + flush_off, pin[cur], (size_t)buf_used, hipMemcpyHostToDevice,
+                                      copy_st) == hipSuccess &&
+                       hipEventRecord(ev[cur], copy_st) == hipSuccess;
+              if (!h2d_ok)
+              {
+                fail_u = u;
+                break;
+              }
+              ev_armed[cur] = true;
+              flush_off += buf_used;
+              buf_used = 0;
+              cur ^= 1u;
+              if (ev_armed[cur])
+              {
+                if (hipEventSynchronize(ev[cur]) != hipSuccess)
+                {
+                  h2d_ok = false, fail_u = u;
+                  break;
+                }
+                ev_armed[cur] = false;
+              }
+            }
+            uint64_t done = 0;
+            while (done < pb)
+            {
+              const uint64_t chunk = pb - done < DEV_PIN_STAGE ? pb - done : DEV_PIN_STAGE;
+              if (!fd_pread_full(pu->part[p].fd, pin[cur], chunk, pu->part[p].offset + done))
+              {
+                io_ok = false, fail_u = u;
+                break;
+              }
+              h2d_ok = hipMemcpyAsync(dst + done, pin[cur], (size_t)chunk, hipMemcpyHostToDevice, copy_st) ==
+                           hipSuccess &&
+                       hipEventRecord(ev[cur], copy_st) == hipSuccess;
+              if (!h2d_ok)
+              {
+                fail_u = u;
+                break;
+              }
+              ev_armed[cur] = true;
+              done += chunk;
+              cur ^= 1u;
+              if (ev_armed[cur])
+              {
+                if (hipEventSynchronize(ev[cur]) != hipSuccess)
+                {
+                  h2d_ok = false, fail_u = u;
+                  break;
+                }
+                ev_armed[cur] = false;
+              }
+            }
+            flush_off = off + pab;
+          }
+          off += pab;
+        }
+        if (!io_ok || !h2d_ok)
+          break;
+        if (tensors)
+          record_parts(h_tab, tensors, E, u, ptrs, pu->n_parts);
+        else
+        {
+          const uint32_t l = u / E, e = u % E;
+          const size_t base = (size_t)l * 3u * E + e;
+          for (int p = 0; p < pu->n_parts && p < POOL_PARTS; p++)
+            h_tab[base + (size_t)p * E] = ptrs[p];
+          if (pu->n_parts == 2)
+            h_tab[base + 2u * E] = ptrs[1];
+        }
+        if (in_vram)
+          in_vram[u] = true;
+      }
+      if (io_ok && h2d_ok && buf_used > 0)
+      {
+        h2d_ok = hipMemcpyAsync((uint8_t *)slab + flush_off, pin[cur], (size_t)buf_used, hipMemcpyHostToDevice,
+                                copy_st) == hipSuccess &&
+                 hipEventRecord(ev[cur], copy_st) == hipSuccess;
+        if (h2d_ok)
+        {
+          ev_armed[cur] = true;
+          cur ^= 1u;
+          if (ev_armed[cur])
+          {
+            if (hipEventSynchronize(ev[cur]) != hipSuccess)
+              h2d_ok = false;
+            else
+              ev_armed[cur] = false;
+          }
+        }
+      }
+      if (!io_ok || !h2d_ok)
+      {
+        (void)hipStreamSynchronize(copy_st);
+        for (int k = 0; k < 2; k++)
+          (void)hipEventDestroy(ev[k]), (void)hipHostFree(pin[k]);
+        (void)hipStreamDestroy(copy_st);
+        dev_experts_destroy(de);
+        return io_ok ? (osmos_fail(err, "VRAM experts: H2D upload failed on unit %u", fail_u), false)
+                     : (osmos_fail(err, "VRAM experts: failed reading expert unit %u", fail_u), false);
+      }
+    }
+    const bool sync_ok = hipStreamSynchronize(copy_st) == hipSuccess;
+    for (int k = 0; k < 2; k++)
+      (void)hipEventDestroy(ev[k]), (void)hipHostFree(pin[k]);
+    (void)hipStreamDestroy(copy_st);
+    if (!sync_ok)
+    {
+      dev_experts_destroy(de);
+      return osmos_fail(err, "VRAM experts: H2D upload stream sync failed"), false;
+    }
+    de->n_units = cnt;
+    return true;
+  }
+#endif
 
   uint32_t si = 0;
   for (size_t i = 0; i < cnt;)

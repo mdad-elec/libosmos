@@ -1,5 +1,8 @@
 /* DeepSeek-V4.1 multi-GPU topology-aware pipeline layer split (ds4_impl.h) */
 #include <hip/hip_runtime_api.h>
+#ifndef __HIP_PLATFORM_AMD__
+#include <ctype.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -85,6 +88,41 @@ static bool valid_split(const Geometry *g, int n_layers, int s)
   return true;
 }
 
+#ifndef __HIP_PLATFORM_AMD__
+/* Query relative PCIe H2D bandwidth weight (current_link_width * max_link_speed) via Linux sysfs.
+   Uses max_link_speed rather than current_link_speed because idle GPUs downclock to 2.5 GT/s (P8). */
+static double ds4_cuda_pcie_weight(int dev_id)
+{
+  char bdf[32] = "";
+  if (cudaDeviceGetPCIBusId(bdf, (int)sizeof bdf, dev_id) != cudaSuccess || !bdf[0])
+    return 0.0;
+  for (char *p = bdf; *p; p++)
+    *p = (char)tolower((unsigned char)*p);
+  char path[96];
+  snprintf(path, sizeof path, "/sys/bus/pci/devices/%s/current_link_width", bdf);
+  FILE *fp = fopen(path, "r");
+  if (!fp)
+    return 0.0;
+  double width = 0.0;
+  if (fscanf(fp, "%lf", &width) != 1 || width <= 0.0)
+    width = 0.0;
+  fclose(fp);
+  if (width <= 0.0)
+    return 0.0;
+  snprintf(path, sizeof path, "/sys/bus/pci/devices/%s/max_link_speed", bdf);
+  double speed = 1.0;
+  fp = fopen(path, "r");
+  if (fp)
+  {
+    double s = 0.0;
+    if (fscanf(fp, "%lf", &s) == 1 && s > 0.0)
+      speed = s;
+    fclose(fp);
+  }
+  return width * speed;
+}
+#endif
+
 bool ds4_mgpu_plan(const Weights *w, int n_layers, const ForwardOptions *o, uint32_t kv_pages,
                    uint32_t layer_lo[OSMOS_MAX_GPUS], uint32_t layer_hi[OSMOS_MAX_GPUS], char err[OSMOS_ERR])
 {
@@ -118,6 +156,12 @@ bool ds4_mgpu_plan(const Weights *w, int n_layers, const ForwardOptions *o, uint
   const uint64_t stage_scr = DS4_MGPU_STAGE_SCR + FIT_HEADROOM;
 
   double cap[OSMOS_MAX_GPUS];
+#ifndef __HIP_PLATFORM_AMD__
+  uint64_t avail_arr[OSMOS_MAX_GPUS], total_avail = 0;
+  double bw_arr[OSMOS_MAX_GPUS], pcie[OSMOS_MAX_GPUS];
+  double pcie_sum = 0.0, pcie_min = 0.0, pcie_max = 0.0;
+  bool use_pcie = true;
+#endif
   for (uint32_t d = 0; d < ng; d++)
   {
     GpuDeviceInfo info;
@@ -129,7 +173,33 @@ bool ds4_mgpu_plan(const Weights *w, int n_layers, const ForwardOptions *o, uint
     const uint64_t avail = info.free_bytes > fixed ? info.free_bytes - fixed : 1ull;
     const double bw = info.bw_gbps > 0.0 ? info.bw_gbps : 1.0;
     cap[d] = (double)avail * bw;
+#ifndef __HIP_PLATFORM_AMD__
+    avail_arr[d] = avail;
+    bw_arr[d] = bw;
+    total_avail += avail;
+    pcie[d] = ds4_cuda_pcie_weight(o->devices[d]);
+    if (!(pcie[d] > 0.0))
+      use_pcie = false;
+    else
+    {
+      pcie_sum += pcie[d];
+      if (d == 0u || pcie[d] < pcie_min)
+        pcie_min = pcie[d];
+      if (d == 0u || pcie[d] > pcie_max)
+        pcie_max = pcie[d];
+    }
+#endif
   }
+#ifndef __HIP_PLATFORM_AMD__
+  /* When model weights spill past total VRAM into pinned host RAM, weight overflow capacity by PCIe link speed so
+     wider links (e.g. Gen5 x16) carry more RAM-spilled layers while narrower links (e.g. Gen5 x8) stay more VRAM-hot. */
+  if (use_pcie && prefix[n_layers] > total_avail && pcie_max > pcie_min * 1.1)
+  {
+    const uint64_t deficit = prefix[n_layers] - total_avail;
+    for (uint32_t d = 0; d < ng; d++)
+      cap[d] = ((double)avail_arr[d] + (double)deficit * (pcie[d] / pcie_sum)) * bw_arr[d];
+  }
+#endif
 
   /* DP over valid boundary points minimizing peak VRAM-pressure ratio max_d (stage_bytes[d] / cap[d]). */
   double dp[OSMOS_MAX_GPUS + 1][WEIGHTS_MAX_LAYERS + 2];
@@ -614,6 +684,13 @@ static bool copy_stage_taps_back(Forward *root, Forward *st, char err[OSMOS_ERR]
         if (!st->tapped[l])
           continue;
         const int slot = st->tap_of[l];
+#ifndef __HIP_PLATFORM_AMD__
+        const float *src = root->h_bounce_taps + (uint64_t)slot * D;
+        float *dst = root->taps + ((uint64_t)off * (uint64_t)root->n_tap + (uint64_t)slot) * D;
+        if (hipMemcpy2DAsync(dst, (size_t)row_b, src, (size_t)row_b, (size_t)(D * F), (size_t)cnt,
+                             hipMemcpyHostToDevice, NULL) != hipSuccess)
+          return osmos_fail(err, "ds4: drafter tap slot H2D failed");
+#else
         for (uint32_t i = 0; i < cnt; i++)
         {
           const float *src = root->h_bounce_taps + ((uint64_t)i * (uint64_t)root->n_tap + (uint64_t)slot) * D;
@@ -621,7 +698,12 @@ static bool copy_stage_taps_back(Forward *root, Forward *st, char err[OSMOS_ERR]
           if (hipMemcpy(dst, src, (size_t)(D * F), hipMemcpyHostToDevice) != hipSuccess)
             return osmos_fail(err, "ds4: drafter tap slot H2D failed");
         }
+#endif
       }
+#ifndef __HIP_PLATFORM_AMD__
+      if (hipEventRecord(root->bounce_ev[0], NULL) != hipSuccess || !gpu_event_wait(root->bounce_ev[0], false))
+        return osmos_fail(err, "ds4: drafter tap slot H2D sync failed");
+#endif
     }
   }
   root->tap_n = st->tap_n;

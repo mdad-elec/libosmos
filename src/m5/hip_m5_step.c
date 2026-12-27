@@ -230,9 +230,15 @@ static bool step_impl(M5Forward *f, M5Seq *const *seqs, const uint32_t *lens, ui
   const uint32_t graph_pos =
       ix_bucket ? (ix_bucket - 1u) : (g->ix_topk > 0 ? (uint32_t)g->ix_topk - 1u : 0u);
   const uint32_t graph_max_len = n - n_seqs + 1u;
+#ifdef __HIP_PLATFORM_AMD__
   const bool use_graph = ok && !graphed && !f->graphs_off && !f->head.q4 && !g_osmos_calib_tap && f->whole && !read &&
                          !n_spans && !f->probe && !f->tap && !f->cpu && dense_kept;
   const bool graph_head = use_graph && f->n_stages == 1u;
+#else
+  const bool use_graph = ok && !graphed && !f->graphs_off && !g_osmos_calib_tap && f->whole && !read && !n_spans &&
+                         !f->probe && !f->tap && !f->cpu && dense_kept;
+  const bool graph_head = use_graph && f->n_stages == 1u && !f->head.q4;
+#endif
   if (use_graph)
   {
     M5StepCapCtx cap = {f, n_seqs, n, kept, graph_pos, graph_max_len, V, D, graph_head, &on_x, err};
@@ -250,6 +256,7 @@ static bool step_impl(M5Forward *f, M5Seq *const *seqs, const uint32_t *lens, ui
         err[0] = 0;
       on_x = false;
     }
+#ifdef __HIP_PLATFORM_AMD__
     if (graphed && ok && f->n_stages > 1u)
     {
       ok = m5_mgpu_step(f, run, n_seqs, n, min_pos, max_pos, max_len, false, &on_x, err);
@@ -259,6 +266,15 @@ static bool step_impl(M5Forward *f, M5Seq *const *seqs, const uint32_t *lens, ui
         ok = m5_mat(f, f->w->output, V, D, f->h_out, kept, f->logits, false);
       }
     }
+#else
+    if (graphed && ok && f->n_stages > 1u)
+      ok = m5_mgpu_step(f, run, n_seqs, n, min_pos, max_pos, max_len, false, &on_x, err);
+    if (graphed && ok && kept && !graph_head && !f->pin_flags[0] && !f->pin_flags[1] && !m5_head_defer(f, kept, false))
+    {
+      f->x16 = f->x16_head;
+      ok = m5_mat(f, f->w->output, V, D, f->h_out, kept, f->logits, false);
+    }
+#endif
   }
 #endif
   if (!graphed)

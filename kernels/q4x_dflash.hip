@@ -393,7 +393,11 @@ __global__ __launch_bounds__(kHalf) void k_rms_rope_ring_f16_kernel(RingRuns rr,
 // vocabulary row, matching mv::rows_of<T> + ops_add_strided + ops_argmax bit for bit without writing mlog or logits.
 constexpr int kMarkovThreads = 256;
 constexpr int kMarkovTile = 64;    // 64 rows per coalesced logits tile
+#if defined(__CUDACC__)
+constexpr int kMarkovSplit = 170;  // 1 block/SM across 170-SM RTX 5090 (<= kMarkovMerge=256)
+#else
 constexpr int kMarkovSplit = 160;  // 4 blocks/CU on 40-CU gfx1151
+#endif
 constexpr int kMarkovMerge = 256;  // power of 2 >= kMarkovSplit for block_argmax
 constexpr int kMarkovNone = INT32_MAX;
 
@@ -478,7 +482,13 @@ __global__ __launch_bounds__(kMarkovThreads) void markov_part_kernel(
         const uint8_t* b = quant::chunk_at<T>(base, r, ll, &k);
         quant::decode<T>(b, k, vv);
       }
+#if defined(__CUDACC__)
+#pragma unroll
+      for (uint32_t t = 0; t < (uint32_t) MAX_T; t++) {
+        if (t >= nt) break;
+#else
       for (uint32_t t = 0; t < nt; t++) {
+#endif
         if constexpr (MAX_T > 1) {
           if (live_mask && !(mask & (1u << t))) continue;
         }
@@ -516,7 +526,13 @@ __global__ __launch_bounds__(kMarkovThreads) void markov_part_kernel(
     }
     if constexpr (MAX_T > 1) __syncthreads();
   }
+#if defined(__CUDACC__)
+#pragma unroll
+  for (uint32_t t = 0; t < (uint32_t) MAX_T; t++) {
+    if (t >= nt) break;
+#else
   for (uint32_t t = 0; t < nt; t++) {
+#endif
     if constexpr (MAX_T > 1) {
       if (live_mask && !(mask & (1u << t))) continue;
     }

@@ -43,6 +43,9 @@ __global__ void embed_kernel(const uint8_t* table, uint32_t dim, const int32_t* 
   for (uint32_t c = threadIdx.x; c < dim / quant::kChunk; c += kThreads) {
     float v[quant::kChunk];
     quant::decode<T>(row + (c / per) * B::bytes, (int) (c % per), v);
+#if defined(__CUDACC__)
+#pragma unroll
+#endif
     for (int j = 0; j < quant::kChunk; j++)
       for (uint32_t k = 0; k < hc; k++)
         h[((uint64_t) t * hc + k) * dim + c * quant::kChunk + j] = rnd::bf16_round(v[j]);
@@ -658,28 +661,45 @@ __global__ __launch_bounds__(kThreads) void rms_add_rms_kernel(float* __restrict
   float* yr = y + (uint64_t) blockIdx.x * n;
   float* hr = h + (uint64_t) blockIdx.x * n;
   float* tr = tap_dst ? tap_dst + (uint64_t) blockIdx.x * tap_stride : nullptr;
-  float hv[REGS];
+  constexpr bool kCacheHv = !(osmos_cuda && REGS > kRmsAddNarrow);
+  float hv[kCacheHv ? REGS : 1];
   float ss2 = 0.0f;
   if constexpr (POST) {
-    float v[REGS];
+    float v[kCacheHv ? REGS : 1];
     float ss = 0.0f;
+    if constexpr (kCacheHv) {
 #pragma unroll
-    for (uint32_t j = 0; j < REGS; j++) {
-      const uint32_t i = threadIdx.x + j * kThreads;
-      v[j] = i < n ? yr[i] : 0.0f, hv[j] = i < n ? hr[i] : 0.0f;
-      if (i < n) ss += v[j] * v[j];
-    }
-    const float r = 1.0f / sqrtf(block_sum<kThreads>(ss, lds) / (float) n + eps);
+      for (uint32_t j = 0; j < REGS; j++) {
+        const uint32_t i = threadIdx.x + j * kThreads;
+        v[j] = i < n ? yr[i] : 0.0f, hv[j] = i < n ? hr[i] : 0.0f;
+        if (i < n) ss += v[j] * v[j];
+      }
+      const float r = 1.0f / sqrtf(block_sum<kThreads>(ss, lds) / (float) n + eps);
 #pragma unroll
-    for (uint32_t j = 0; j < REGS; j++) {
-      const uint32_t i = threadIdx.x + j * kThreads;
-      if (i >= n) continue;
-      const float o = (v[j] * r) * w_post[i];
-      hv[j] += o;
-      yr[i] = o;
-      hr[i] = hv[j];
-      if (tr) tr[i] = hv[j];
-      ss2 += hv[j] * hv[j];
+      for (uint32_t j = 0; j < REGS; j++) {
+        const uint32_t i = threadIdx.x + j * kThreads;
+        if (i >= n) continue;
+        const float o = (v[j] * r) * w_post[i];
+        hv[j] += o;
+        yr[i] = o;
+        hr[i] = hv[j];
+        if (tr) tr[i] = hv[j];
+        ss2 += hv[j] * hv[j];
+      }
+    } else {
+      for (uint32_t i = threadIdx.x; i < n; i += kThreads) {
+        const float vi = yr[i];
+        ss += vi * vi;
+      }
+      const float r = 1.0f / sqrtf(block_sum<kThreads>(ss, lds) / (float) n + eps);
+      for (uint32_t i = threadIdx.x; i < n; i += kThreads) {
+        const float o = (yr[i] * r) * w_post[i];
+        const float nv = hr[i] + o;
+        yr[i] = o;
+        hr[i] = nv;
+        if (tr) tr[i] = nv;
+        ss2 += nv * nv;
+      }
     }
   } else {
     if constexpr (REGS <= kRmsAddNarrow) {
@@ -701,7 +721,7 @@ __global__ __launch_bounds__(kThreads) void rms_add_rms_kernel(float* __restrict
           ss2 += nv * nv;
         }
       }
-    } else {
+    } else if constexpr (kCacheHv) {
 #pragma unroll
       for (uint32_t j = 0; j < REGS; j++) {
         const uint32_t i = threadIdx.x + j * kThreads;
@@ -712,6 +732,13 @@ __global__ __launch_bounds__(kThreads) void rms_add_rms_kernel(float* __restrict
           if (tr) tr[i] = nv;
           ss2 += nv * nv;
         }
+      }
+    } else {
+      for (uint32_t i = threadIdx.x; i < n; i += kThreads) {
+        const float nv = hr[i] + yr[i];
+        hr[i] = nv;
+        if (tr) tr[i] = nv;
+        ss2 += nv * nv;
       }
     }
   }
@@ -737,7 +764,7 @@ __global__ __launch_bounds__(kThreads) void rms_add_rms_kernel(float* __restrict
                           xqd + (uint64_t) blockIdx.x * (n / LANE_Q8_VALUES) + (i / LANE_Q8_VALUES));
       }
     }
-  } else {
+  } else if constexpr (kCacheHv) {
 #pragma unroll
     for (uint32_t j = 0; j < REGS; j++) {
       const uint32_t i = threadIdx.x + j * kThreads;
@@ -749,6 +776,15 @@ __global__ __launch_bounds__(kThreads) void rms_add_rms_kernel(float* __restrict
           q8r::wave_round(nv, (int) (threadIdx.x & 31u), xq + (uint64_t) blockIdx.x * n + (i & ~31u),
                           xqd + (uint64_t) blockIdx.x * (n / LANE_Q8_VALUES) + (i / LANE_Q8_VALUES));
       }
+    }
+  } else {
+    for (uint32_t i = threadIdx.x; i < n; i += kThreads) {
+      const float nv = (hr[i] * r2) * w_next[i];
+      if (xr) xr[i] = nv;
+      if constexpr (X16) mm::x16_put(x16, blockIdx.x, i, n, nv, overflow);
+      if constexpr (Q8)
+        q8r::wave_round(nv, (int) (threadIdx.x & 31u), xq + (uint64_t) blockIdx.x * n + (i & ~31u),
+                        xqd + (uint64_t) blockIdx.x * (n / LANE_Q8_VALUES) + (i / LANE_Q8_VALUES));
     }
   }
 }

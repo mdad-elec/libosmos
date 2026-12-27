@@ -218,7 +218,12 @@ __global__ __launch_bounds__(kWave) void row_kernel(const float* __restrict__ x,
 
 // Single-row rescore (rows == 1): lean fast path, zero LDS overhead.
 template <quant::Type T>
-__global__ __launch_bounds__(kThreads) void rescore_kernel(const uint8_t* __restrict__ w, uint32_t V, uint32_t cols,
+#if defined(__CUDACC__)
+__global__ __launch_bounds__(kThreads, 4) void rescore_kernel(
+#else
+__global__ __launch_bounds__(kThreads) void rescore_kernel(
+#endif
+    const uint8_t* __restrict__ w, uint32_t V, uint32_t cols,
                                                            const float* __restrict__ x, Bounds b,
                                                            const Row* __restrict__ side, float* __restrict__ y,
                                                            uint32_t* __restrict__ kept, uint8_t* __restrict__ best) {

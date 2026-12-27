@@ -116,6 +116,32 @@ static bool whole_exp_mm(M5Forward *f, const M5MoeTensors *mt, const Q4xExpertBo
 {
   const M5Geometry *g = &f->w->geo;
   const uint32_t lat = (uint32_t)g->latent_dim, ffe = (uint32_t)g->ff_exp;
+#ifndef __HIP_PLATFORM_AMD__
+  const bool vram_exp = f->ex.slots == NULL;
+  const bool up_ok =
+      fused_up
+          ? (vram_exp ? mm_group_tile_runs_clamped_relu2_vram(mt->exp_up->type, et->ptr[0], et->cnt, bd->first, counts,
+                                                              Q4X_TILE_RUNS, nk, ffe, lat, f->x16_moe, et->xg, et->gidx,
+                                                              f->wsel, et->yg, g->clamp_scale, f->xe16, f->overflow,
+                                                              f->st)
+                      : mm_group_tile_runs_clamped_relu2(mt->exp_up->type, et->ptr[0], et->cnt, bd->first, counts,
+                                                         Q4X_TILE_RUNS, nk, ffe, lat, f->x16_moe, et->xg, et->gidx,
+                                                         f->wsel, et->yg, g->clamp_scale, f->xe16, f->overflow, f->st))
+          : (mm_x16_rows(rin, lat, et->gidx, bd->slots, lat, f->xe16, f->overflow, f->st) &&
+             (vram_exp ? mm_group_tile_runs_vram(mt->exp_up->type, et->ptr[0], et->cnt, bd->first, counts, Q4X_TILE_RUNS,
+                                                 nk, ffe, lat, f->xe16, et->xg, f->eg_u, et->yg, f->st)
+                       : mm_group_tile_runs(mt->exp_up->type, et->ptr[0], et->cnt, bd->first, counts, Q4X_TILE_RUNS, nk,
+                                            ffe, lat, f->xe16, et->xg, f->eg_u, et->yg, f->st)) &&
+             m5_clamped_relu2_x16_rows(f->eg_u, ffe, g->clamp_scale, f->wsel, et->hidx, bd->slots, f->xe16, f->overflow,
+                                       f->st));
+  return up_ok &&
+         (f->down_planes ? m5_down_mm(et->ptr[1], et->cnt, bd->first, counts, Q4X_TILE_RUNS, nk, lat, ffe, f->xe16,
+                                      et->xd, f->eg_y, et->yd, f->st)
+          : vram_exp     ? mm_group_tile_runs_vram(mt->exp_down->type, et->ptr[1], et->cnt, bd->first, counts,
+                                                   Q4X_TILE_RUNS, nk, lat, ffe, f->xe16, et->xd, f->eg_y, et->yd, f->st)
+                         : mm_group_tile_runs(mt->exp_down->type, et->ptr[1], et->cnt, bd->first, counts, Q4X_TILE_RUNS,
+                                              nk, lat, ffe, f->xe16, et->xd, f->eg_y, et->yd, f->st));
+#else
   return (fused_up ? mm_group_tile_runs_clamped_relu2(mt->exp_up->type, et->ptr[0], et->cnt, bd->first, counts,
                                                       Q4X_TILE_RUNS, nk, ffe, lat, f->x16_moe, et->xg, et->gidx,
                                                       f->wsel, et->yg, g->clamp_scale, f->xe16, f->overflow, f->st)
@@ -129,6 +155,7 @@ static bool whole_exp_mm(M5Forward *f, const M5MoeTensors *mt, const Q4xExpertBo
                            f->xe16, et->xd, f->eg_y, et->yd, f->st)
               : mm_group_tile_runs(mt->exp_down->type, et->ptr[1], et->cnt, bd->first, counts, Q4X_TILE_RUNS, nk,
                                    lat, ffe, f->xe16, et->xd, f->eg_y, et->yd, f->st));
+#endif
 }
 
 static bool routed_run(M5Forward *f, const M5MoeTensors *mt, const float *router_bias, uint32_t moe_slot, int layer_id,

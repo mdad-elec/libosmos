@@ -16,6 +16,18 @@
 #define DRAFTER_ROWS (DRAFTER_LANES * DRAFTER_BLOCK)  /* a pass's rows: its lanes' blocks, lane i's from i * BLOCK */
 #define DRAFTER_LANE_PAIRS (DRAFTER_LANES * DRAFTER_PAIRS)
 
+#ifndef __HIP_PLATFORM_AMD__
+#define DRAFTER_GRAPH_SLOTS 8u
+typedef struct DrafterGraphEntry
+{
+  hipGraphExec_t exec;
+  uint64_t lru;
+  uint32_t lanes;
+  bool use_q8;
+  const uint8_t *dring[DRAFTER_LANES];
+} DrafterGraphEntry;
+#endif
+
 /* a block's weights in the drafter's GPU memory: the matrices (Q8_0, the gate BF16) where they lie; its F32 vectors
    where they lie; its BF16 vectors widened to F32; its experts' w1 (gate), w3 (up), w2 (down) each a table of
    DRAFTER_EXPERTS device pointers on the device (the router's picks gather a round's from it) */
@@ -73,6 +85,13 @@ struct Drafter
   bool tap_busy[DRAFTER_LANES];
   bool seed_inflight;               /* true after async drafter_seed until NULL stream settles/drains */
   uint32_t tap_slot;
+#ifndef __HIP_PLATFORM_AMD__
+  hipStream_t g_st;
+  hipEvent_t g_in_ev, g_out_ev;
+  DrafterGraphEntry g_cache[DRAFTER_GRAPH_SLOTS];
+  uint64_t g_clock;
+  bool g_disabled;
+#endif
 };
 
 static inline void drafter_note_settled(Drafter *d)

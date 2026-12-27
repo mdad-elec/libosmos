@@ -421,6 +421,42 @@ bool fwd_moe(Forward *f, int l, char *err)
   enum { DS4_GPU_RAM_PCT = 20u };
   if (fwd_small(f, P) && f->cpu && host_staged && n_ram >= 2u)
   {
+#ifndef __HIP_PLATFORM_AMD__
+    /* Deterministic descending rt.count[j] sort (tie-break ascending j == ascending expert id) for max PCIe reuse */
+    for (uint32_t a = 1; a < n_ram; a++)
+    {
+      const uint32_t vj = ram_cand[a], vc = rt.count[vj];
+      uint32_t c = a;
+      while (c > 0 && (rt.count[ram_cand[c - 1]] < vc ||
+                       (rt.count[ram_cand[c - 1]] == vc && ram_cand[c - 1] > vj)))
+        ram_cand[c] = ram_cand[c - 1], c--;
+      ram_cand[c] = vj;
+    }
+    /* PCIe-bandwidth & token-reuse work-balanced GPU/CPU co-scheduling (strictly deterministic, 0-ULP):
+       GPU PCIe DMA cost is ~O(1) per expert while CPU AVX-512 cost scales with rt.count[j], so assign highest-reuse
+       experts to Ds4StageRing until GPU PCIe time balances remaining CPU AVX-512 work. */
+    const double pcie_gbps = f->pcie_gbps > 4.0 ? f->pcie_gbps : 28.0;
+    const double cpu_gbps = (f->lane_threads > 0 ? (double)f->lane_threads : 16.0) * 3.5;
+    double suf_cpu[OPS_MAX_EXPERTS + 1];
+    suf_cpu[n_ram] = 0.0;
+    for (int k = (int)n_ram - 1; k >= 0; k--)
+    {
+      const uint32_t c = rt.count[ram_cand[k]];
+      suf_cpu[k] = suf_cpu[k + 1] + (1.0 + 0.55 * (double)(c > 1u ? c - 1u : 0u)) / cpu_gbps;
+    }
+    int n_gpu = 0;
+    double best = 1e300;
+    for (int k = 0; k < (int)n_ram; k++)
+    {
+      const double t_gpu = (double)((uint32_t)k + n_cold) / pcie_gbps;
+      const double t_cpu = suf_cpu[k];
+      const double cost = t_gpu > t_cpu ? t_gpu : t_cpu;
+      if (cost < best)
+        best = cost, n_gpu = k;
+    }
+    for (int k = 0; k < n_gpu; k++)
+      gpu_ram[ram_cand[k]] = true;
+#else
     int n_gpu = (int)((n_ram * DS4_GPU_RAM_PCT + 50u) / 100u) - (int)n_cold;
     if (n_gpu > 0)
     {
@@ -439,6 +475,7 @@ bool fwd_moe(Forward *f, int l, char *err)
       for (int k = 0; k < n_gpu; k++)
         gpu_ram[ram_cand[k]] = true;
     }
+#endif
   }
   for (uint32_t j = 0; j < nd; j++)
   {
@@ -534,6 +571,17 @@ bool fwd_moe(Forward *f, int l, char *err)
     ok = fwd_put_async(b->up, f->r_up, sc.used) && ops_gather_rows(b->rwp, b->rw, sd_pidx, P, 1, NULL);
 
     const PoolUnit *u0 = &f->units[unit_of[0]];
+#ifndef __HIP_PLATFORM_AMD__
+    const uint32_t E_live = f->keep ? f->keep : E;
+    const bool use_x16 = !f->probe && P >= E_live * (2u * MM_TILE) && xf_x16_fits(f, n) &&
+                         L->exp_gate->type == L->exp_up->type && mm_group_swiglu_ok(L->exp_gate->type, FF, D);
+    if (ok && use_x16 && !f->xf_x16)
+    {
+      ok = mm_x16_whole(b->xf, D, n, D, b->x16, f->ovf_dev, NULL);
+      if (ok)
+        f->xf_x16 = true;
+    }
+#endif
     const Ds4StageJob job = {
         .q_gate = L->exp_gate->type,
         .q_up = L->exp_up->type,
@@ -547,6 +595,9 @@ bool fwd_moe(Forward *f, int l, char *err)
         .xf = b->xf,
         .rwp = b->rwp,
         .xe16 = b->xe16,
+#ifndef __HIP_PLATFORM_AMD__
+        .x16 = use_x16 ? b->x16 : NULL,
+#endif
         .ga = b->ga,
         .upr = b->upr,
         .ye = b->ye,

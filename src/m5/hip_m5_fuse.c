@@ -14,7 +14,7 @@ bool m5_merges(const M5Forward *f)
 #ifdef __HIP_PLATFORM_AMD__
   return !f->is_discrete;
 #else
-  return (void)f, false;
+  return (void)f, true;
 #endif
 }
 
@@ -105,6 +105,11 @@ bool m5_ride_make(M5Forward *f, int l, uint32_t n, bool read, M5Ride *r)
   if (read || !f->few.base || !n || n > MV_MAX_TOKENS || f->cpu || f->probe || f->tap || f->ad.dev_rows ||
       g->ffn_kind[l] != M5_FFN_MOE || !f->j_moe[g->moe_idx[l]] || !joined(f, l))
     return false;
+#ifndef __HIP_PLATFORM_AMD__
+  /* On CUDA (sm_120), standalone mv_joint uses split-NT / R=4 kernels for Q8_0 at n > 4 that beat R=1/U=1 merged slabs. */
+  if (n > 4u && m5_type(f, mt->sh_up) == QTYPE_Q8_0)
+    return false;
+#endif
   const uint32_t D = (uint32_t)g->n_embd, E = (uint32_t)g->n_experts, K = (uint32_t)g->n_used;
   const uint32_t lat = (uint32_t)g->latent_dim, slot = (uint32_t)g->moe_idx[l] - f->moe_slot_base;
   const M5FewBufs *b = &f->few;
@@ -146,7 +151,12 @@ bool m5_inputs(M5Forward *f, const MvSlab *a, const MvSlab *b, uint32_t n)
     s[k++] = *b;
   if (f->ride)
     s[k++] = f->ride->in;
-  if (m5_merges(f) && mv_slabs_ok(s, k, n))
+  bool take_slabs = m5_merges(f) && mv_slabs_ok(s, k, n);
+#ifndef __HIP_PLATFORM_AMD__
+  if (n > 4u && s[0].type == QTYPE_Q8_0)
+    take_slabs = false;
+#endif
+  if (take_slabs)
     return mv_slabs(s, k, n, f->st);
   for (uint32_t i = 0; i < k; i++)
     if (!apart(&s[i], n, f->st))

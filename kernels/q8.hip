@@ -341,30 +341,30 @@ bool by_tokens(const void* const* w, const int32_t* cnt, const int32_t* xrow, co
                          });
 }
 
-template <quant::Type T, int NT, int L>
+template <quant::Type T, int NT, int L, int ACT = -1>
 bool launch_gate_up(const q8::GateUp& g, int32_t lo, int32_t hi, hipStream_t s) {
   const uint32_t per_block = q8::kWavesPerBlock * (q8::kWave / L);
-  q8::gate_up_kernel<T, NT, L><<<dim3((g.rows + per_block - 1) / per_block, g.n),
-                                 q8::kWave * q8::kWavesPerBlock, 0, s>>>(
+  q8::gate_up_kernel<T, NT, L, ACT><<<dim3((g.rows + per_block - 1) / per_block, g.n),
+                                      q8::kWave * q8::kWavesPerBlock, 0, s>>>(
       (const uint8_t* const*) g.wg, (const uint8_t* const*) g.wu, g.cnt, g.xrow, g.xin, g.rows, g.cols, g.q, g.d,
       g.act, g.args, g.h, g.hs, lo, hi);
   return hipGetLastError() == hipSuccess;
 }
 
-template <quant::Type T, int NT>
+template <quant::Type T, int NT, int ACT = -1>
 bool gate_up_lanes(const q8::GateUp& g, int32_t lo, int32_t hi, hipStream_t s) {
-  return LANE_Q8_LANES(g.cols) == 32 ? launch_gate_up<T, NT, 32>(g, lo, hi, s)
-                                     : launch_gate_up<T, NT, 16>(g, lo, hi, s);
+  return LANE_Q8_LANES(g.cols) == 32 ? launch_gate_up<T, NT, 32, ACT>(g, lo, hi, s)
+                                     : launch_gate_up<T, NT, 16, ACT>(g, lo, hi, s);
 }
 
-template <quant::Type T>
+template <quant::Type T, int ACT = -1>
 bool launch_gate_up_fused_16(const q8::GateUp& g, uint32_t max_cnt, uint32_t cap, int32_t hi, bool split,
                              hipStream_t s) {
   const uint32_t gx = g.rows / LANE_Q8_VALUES;
   constexpr uint32_t threads = q8::kWave * q8::kFusedWaves;
-  constexpr uint32_t threads4 = q8::kWave * q8::kMultiFusedWaves<4, T>;
-  constexpr uint32_t threads8 = q8::kWave * q8::kMultiFusedWaves<8, T>;
-  constexpr uint32_t threads16 = q8::kWave * q8::kMultiFusedWaves<16, T>;
+  constexpr uint32_t threads4 = q8::kWave * q8::kMultiFusedWaves<4, T, ACT>;
+  constexpr uint32_t threads8 = q8::kWave * q8::kMultiFusedWaves<8, T, ACT>;
+  constexpr uint32_t threads16 = q8::kWave * q8::kMultiFusedWaves<16, T, ACT>;
   constexpr int w4 =
       (T == quant::kQ8_0 || T == quant::kQ4_128) ? 16 : (T == quant::kQ4_K ? 12 : (q8::kQuarters<T> ? 8 : 12));
   constexpr int w8 = q8::kQuarters<T> ? 8 : 12;
@@ -384,61 +384,61 @@ bool launch_gate_up_fused_16(const q8::GateUp& g, uint32_t max_cnt, uint32_t cap
       }
     }
 #endif
-    q8::gate_up_fused_16_kernel<T><<<dim3(gx, cap), threads, 0, s>>>(
+    q8::gate_up_fused_16_kernel<T, ACT><<<dim3(gx, cap), threads, 0, s>>>(
         (const uint8_t* const*) g.wg, (const uint8_t* const*) g.wu, g.cnt, g.xrow, g.xin, g.rows, g.cols, g.q, g.d,
         g.act, g.args, g.hq, g.hqd, 0, hi);
   } else if (split && (max_cnt > 4 || q8::kQuarters<T>)) {
     if constexpr (q8::kQuarters<T>) {
-      q8::gate_up_fused_16_kernel<T><<<dim3(gx, cap), threads, 0, s>>>(
+      q8::gate_up_fused_16_kernel<T, ACT><<<dim3(gx, cap), threads, 0, s>>>(
           (const uint8_t* const*) g.wg, (const uint8_t* const*) g.wu, g.cnt, g.xrow, g.xin, g.rows, g.cols, g.q, g.d,
           g.act, g.args, g.hq, g.hqd, 0, 1);
       if (hipGetLastError() != hipSuccess) return false;
       if (g.n >= 2) {
-        q8::gate_up_multi_16_kernel<T, 4, w4, 2><<<dim3(gx, lim(2)), threads4, 0, s>>>(
+        q8::gate_up_multi_16_kernel<T, 4, w4, 2, ACT><<<dim3(gx, lim(2)), threads4, 0, s>>>(
             (const uint8_t* const*) g.wg, (const uint8_t* const*) g.wu, g.cnt, g.xrow, g.xin, g.rows, g.cols, g.q, g.d,
             g.act, g.args, g.hq, g.hqd, 1, hi < 4 ? hi : 4);
         if (hipGetLastError() != hipSuccess) return false;
       }
     } else {
-      q8::gate_up_multi_16_kernel<T, 4, w4, 1><<<dim3(gx, cap), threads4, 0, s>>>(
+      q8::gate_up_multi_16_kernel<T, 4, w4, 1, ACT><<<dim3(gx, cap), threads4, 0, s>>>(
           (const uint8_t* const*) g.wg, (const uint8_t* const*) g.wu, g.cnt, g.xrow, g.xin, g.rows, g.cols, g.q, g.d,
           g.act, g.args, g.hq, g.hqd, 0, 4);
       if (hipGetLastError() != hipSuccess) return false;
     }
     if (max_cnt > 4 && g.n >= 5) {
-      q8::gate_up_multi_16_kernel<T, 8, w8, 5><<<dim3(gx, lim(5)), threads8, 0, s>>>(
+      q8::gate_up_multi_16_kernel<T, 8, w8, 5, ACT><<<dim3(gx, lim(5)), threads8, 0, s>>>(
           (const uint8_t* const*) g.wg, (const uint8_t* const*) g.wu, g.cnt, g.xrow, g.xin, g.rows, g.cols, g.q, g.d,
           g.act, g.args, g.hq, g.hqd, 4, hi < 8 ? hi : 8);
       if (hipGetLastError() != hipSuccess) return false;
     }
     if (max_cnt > 8 && g.n >= 9)
-      q8::gate_up_multi_16_kernel<T, 16, w16, 9><<<dim3(gx, lim(9)), threads16, 0, s>>>(
+      q8::gate_up_multi_16_kernel<T, 16, w16, 9, ACT><<<dim3(gx, lim(9)), threads16, 0, s>>>(
           (const uint8_t* const*) g.wg, (const uint8_t* const*) g.wu, g.cnt, g.xrow, g.xin, g.rows, g.cols, g.q, g.d,
           g.act, g.args, g.hq, g.hqd, 8, hi);
   } else if (max_cnt <= 4) {
-    q8::gate_up_multi_16_kernel<T, 4, w4><<<dim3(gx, cap), threads4, 0, s>>>(
+    q8::gate_up_multi_16_kernel<T, 4, w4, 1, ACT><<<dim3(gx, cap), threads4, 0, s>>>(
         (const uint8_t* const*) g.wg, (const uint8_t* const*) g.wu, g.cnt, g.xrow, g.xin, g.rows, g.cols, g.q, g.d,
         g.act, g.args, g.hq, g.hqd, 0, hi);
   } else if (max_cnt <= 8) {
-    q8::gate_up_multi_16_kernel<T, 8, w8><<<dim3(gx, cap), threads8, 0, s>>>(
+    q8::gate_up_multi_16_kernel<T, 8, w8, 1, ACT><<<dim3(gx, cap), threads8, 0, s>>>(
         (const uint8_t* const*) g.wg, (const uint8_t* const*) g.wu, g.cnt, g.xrow, g.xin, g.rows, g.cols, g.q, g.d,
         g.act, g.args, g.hq, g.hqd, 0, hi);
   } else {
-    q8::gate_up_multi_16_kernel<T, 16, w16><<<dim3(gx, cap), threads16, 0, s>>>(
+    q8::gate_up_multi_16_kernel<T, 16, w16, 1, ACT><<<dim3(gx, cap), threads16, 0, s>>>(
         (const uint8_t* const*) g.wg, (const uint8_t* const*) g.wu, g.cnt, g.xrow, g.xin, g.rows, g.cols, g.q, g.d,
         g.act, g.args, g.hq, g.hqd, 0, hi);
   }
   return hipGetLastError() == hipSuccess;
 }
 
-template <quant::Type T>
+template <quant::Type T, int ACT = -1>
 bool launch_gate_up_fused_32(const q8::GateUp& g, uint32_t max_cnt, uint32_t cap, int32_t hi, bool split,
                              hipStream_t s) {
   const uint32_t gx = g.rows / LANE_Q8_VALUES;
   constexpr uint32_t threads = q8::kWave * q8::kFusedWaves;
-  constexpr uint32_t threads4 = q8::kWave * q8::kMultiFusedWaves<4, T>;
-  constexpr uint32_t threads8 = q8::kWave * q8::kMultiFusedWaves<8, T>;
-  constexpr uint32_t threads16 = q8::kWave * q8::kMultiFusedWaves<16, T>;
+  constexpr uint32_t threads4 = q8::kWave * q8::kMultiFusedWaves<4, T, ACT>;
+  constexpr uint32_t threads8 = q8::kWave * q8::kMultiFusedWaves<8, T, ACT>;
+  constexpr uint32_t threads16 = q8::kWave * q8::kMultiFusedWaves<16, T, ACT>;
   constexpr int w4 = T == quant::kQ8_0 ? 16 : (q8::kQuarters<T> ? 8 : 12);
   constexpr int w8 = q8::kQuarters<T> ? 6 : 12;
   constexpr int w16 = q8::kQuarters<T> ? 6 : 8;
@@ -447,66 +447,66 @@ bool launch_gate_up_fused_32(const q8::GateUp& g, uint32_t max_cnt, uint32_t cap
     return m < cap ? m : cap;
   };
   if (max_cnt == 1) {
-    q8::gate_up_fused_32_kernel<T><<<dim3(gx, cap), threads, 0, s>>>(
+    q8::gate_up_fused_32_kernel<T, ACT><<<dim3(gx, cap), threads, 0, s>>>(
         (const uint8_t* const*) g.wg, (const uint8_t* const*) g.wu, g.cnt, g.xrow, g.xin, g.rows, g.cols, g.q, g.d,
         g.act, g.args, g.hq, g.hqd, 0, hi);
   } else if (max_cnt == 2) {
-    q8::gate_up_multi2_32_kernel<T><<<dim3(gx, cap), threads, 0, s>>>(
+    q8::gate_up_multi2_32_kernel<T, ACT><<<dim3(gx, cap), threads, 0, s>>>(
         (const uint8_t* const*) g.wg, (const uint8_t* const*) g.wu, g.cnt, g.xrow, g.xin, g.rows, g.cols, g.q, g.d,
         g.act, g.args, g.hq, g.hqd, 0, hi);
   } else if (split) {
     // Keep cm == 1 (and cm <= 2 for !kQuarters) on the 95-VGPR 16-wave kernels (the vast majority of decode/verify
     // experts on large-E MoE packs like DS4 E=252/384), dispatching heavier multi_32_kernel only onto narrow lim() grids.
     if constexpr (q8::kQuarters<T>) {
-      q8::gate_up_fused_32_kernel<T><<<dim3(gx, cap), threads, 0, s>>>(
+      q8::gate_up_fused_32_kernel<T, ACT><<<dim3(gx, cap), threads, 0, s>>>(
           (const uint8_t* const*) g.wg, (const uint8_t* const*) g.wu, g.cnt, g.xrow, g.xin, g.rows, g.cols, g.q, g.d,
           g.act, g.args, g.hq, g.hqd, 0, 1);
       if (hipGetLastError() != hipSuccess) return false;
       if (g.n >= 2) {
-        q8::gate_up_multi2_32_kernel<T><<<dim3(gx, lim(2)), threads, 0, s>>>(
+        q8::gate_up_multi2_32_kernel<T, ACT><<<dim3(gx, lim(2)), threads, 0, s>>>(
             (const uint8_t* const*) g.wg, (const uint8_t* const*) g.wu, g.cnt, g.xrow, g.xin, g.rows, g.cols, g.q, g.d,
             g.act, g.args, g.hq, g.hqd, 1, 2);
         if (hipGetLastError() != hipSuccess) return false;
       }
     } else {
-      q8::gate_up_multi2_32_kernel<T><<<dim3(gx, cap), threads, 0, s>>>(
+      q8::gate_up_multi2_32_kernel<T, ACT><<<dim3(gx, cap), threads, 0, s>>>(
           (const uint8_t* const*) g.wg, (const uint8_t* const*) g.wu, g.cnt, g.xrow, g.xin, g.rows, g.cols, g.q, g.d,
           g.act, g.args, g.hq, g.hqd, 0, 2);
       if (hipGetLastError() != hipSuccess) return false;
     }
     if (g.n >= 3) {
-      q8::gate_up_multi_32_kernel<T, 4, w4><<<dim3(gx, lim(3)), threads4, 0, s>>>(
+      q8::gate_up_multi_32_kernel<T, 4, w4, ACT><<<dim3(gx, lim(3)), threads4, 0, s>>>(
           (const uint8_t* const*) g.wg, (const uint8_t* const*) g.wu, g.cnt, g.xrow, g.xin, g.rows, g.cols, g.q, g.d,
           g.act, g.args, g.hq, g.hqd, 2, hi < 4 ? hi : 4);
       if (hipGetLastError() != hipSuccess) return false;
     }
     if (max_cnt > 4 && g.n >= 5) {
-      q8::gate_up_multi_32_kernel<T, 8, w8><<<dim3(gx, lim(5)), threads8, 0, s>>>(
+      q8::gate_up_multi_32_kernel<T, 8, w8, ACT><<<dim3(gx, lim(5)), threads8, 0, s>>>(
           (const uint8_t* const*) g.wg, (const uint8_t* const*) g.wu, g.cnt, g.xrow, g.xin, g.rows, g.cols, g.q, g.d,
           g.act, g.args, g.hq, g.hqd, 4, hi < 8 ? hi : 8);
       if (hipGetLastError() != hipSuccess) return false;
     }
     if (max_cnt > 8 && g.n >= 9)
-      q8::gate_up_multi_32_kernel<T, 16, w16><<<dim3(gx, lim(9)), threads16, 0, s>>>(
+      q8::gate_up_multi_32_kernel<T, 16, w16, ACT><<<dim3(gx, lim(9)), threads16, 0, s>>>(
           (const uint8_t* const*) g.wg, (const uint8_t* const*) g.wu, g.cnt, g.xrow, g.xin, g.rows, g.cols, g.q, g.d,
           g.act, g.args, g.hq, g.hqd, 8, hi);
   } else if (max_cnt <= 4) {
-    q8::gate_up_multi_32_kernel<T, 4, w4><<<dim3(gx, cap), threads4, 0, s>>>(
+    q8::gate_up_multi_32_kernel<T, 4, w4, ACT><<<dim3(gx, cap), threads4, 0, s>>>(
         (const uint8_t* const*) g.wg, (const uint8_t* const*) g.wu, g.cnt, g.xrow, g.xin, g.rows, g.cols, g.q, g.d,
         g.act, g.args, g.hq, g.hqd, 0, hi);
   } else if (max_cnt <= 8) {
-    q8::gate_up_multi_32_kernel<T, 8, w8><<<dim3(gx, cap), threads8, 0, s>>>(
+    q8::gate_up_multi_32_kernel<T, 8, w8, ACT><<<dim3(gx, cap), threads8, 0, s>>>(
         (const uint8_t* const*) g.wg, (const uint8_t* const*) g.wu, g.cnt, g.xrow, g.xin, g.rows, g.cols, g.q, g.d,
         g.act, g.args, g.hq, g.hqd, 0, hi);
   } else {
-    q8::gate_up_multi_32_kernel<T, 16, w16><<<dim3(gx, cap), threads16, 0, s>>>(
+    q8::gate_up_multi_32_kernel<T, 16, w16, ACT><<<dim3(gx, cap), threads16, 0, s>>>(
         (const uint8_t* const*) g.wg, (const uint8_t* const*) g.wu, g.cnt, g.xrow, g.xin, g.rows, g.cols, g.q, g.d,
         g.act, g.args, g.hq, g.hqd, 0, hi);
   }
   return hipGetLastError() == hipSuccess;
 }
 
-template <quant::Type T>
+template <quant::Type T, int ACT = -1>
 bool gate_up_tokens(const q8::GateUp& g, uint32_t max_cnt, bool exact, bool by_count, uint32_t max_entries,
                     hipStream_t s) {
   if (g.cols % quant::Block<T>::values) return false;
@@ -514,14 +514,14 @@ bool gate_up_tokens(const q8::GateUp& g, uint32_t max_cnt, bool exact, bool by_c
     if (g.hq && g.hqd && LANE_Q8_LANES(g.cols) == 16 && !(g.rows % LANE_Q8_VALUES) &&
         (g.act == q8::kActLane || g.act == q8::kActInk2)) {
       const uint32_t cap = exact && by_count && max_entries && max_entries < g.n ? max_entries : g.n;
-      return launch_gate_up_fused_16<T>(g, max_cnt, cap, (int32_t) max_cnt, exact && by_count, s);
+      return launch_gate_up_fused_16<T, ACT>(g, max_cnt, cap, (int32_t) max_cnt, exact && by_count, s);
     }
   }
   if constexpr (q8::kFused32<T>) {
     if (g.hq && g.hqd && LANE_Q8_LANES(g.cols) == 32 && !(g.rows % LANE_Q8_VALUES) &&
         (g.act == q8::kActLane || g.act == q8::kActInk2)) {
       const uint32_t cap = exact && by_count && max_entries && max_entries < g.n ? max_entries : g.n;
-      return launch_gate_up_fused_32<T>(g, max_cnt, cap, (int32_t) max_cnt, exact && by_count, s);
+      return launch_gate_up_fused_32<T, ACT>(g, max_cnt, cap, (int32_t) max_cnt, exact && by_count, s);
     }
   }
   if (!g.h) return false;
@@ -531,7 +531,7 @@ bool gate_up_tokens(const q8::GateUp& g, uint32_t max_cnt, bool exact, bool by_c
                            r.n = cap;
                            switch (nt) {
 #define TOK(k) \
-  case k: return gate_up_lanes<T, k>(r, lo, hi, s);
+  case k: return gate_up_lanes<T, k, ACT>(r, lo, hi, s);
                              TOK(1) TOK(2) TOK(4) TOK(8) TOK(12) TOK(16)
 #undef TOK
                              default: return false;
@@ -570,6 +570,24 @@ bool q8::gate_up(uint32_t type, const GateUp& g, uint32_t max_cnt, bool exact, b
       (g.act == kActInk2 && (!g.args.sg || !g.args.su || !std::isfinite(g.args.gcap) || !(g.args.gcap > 0.0f) ||
                              !std::isfinite(g.args.ucap) || !(g.args.ucap > 0.0f))))
     return false;
+#if defined(__CUDACC__)
+  if (g.act == kActInk2) {
+    switch (type) {
+#define CASE(t) \
+  case quant::t: return gate_up_tokens<quant::t, kActInk2>(g, max_cnt, exact, by_count, max_entries, s);
+      Q8_TYPES(CASE)
+#undef CASE
+      default: return false;
+    }
+  }
+  switch (type) {
+#define CASE(t) \
+  case quant::t: return gate_up_tokens<quant::t, kActLane>(g, max_cnt, exact, by_count, max_entries, s);
+    Q8_TYPES(CASE)
+#undef CASE
+    default: return false;
+  }
+#else
   switch (type) {
 #define CASE(t) \
   case quant::t: return gate_up_tokens<quant::t>(g, max_cnt, exact, by_count, max_entries, s);
@@ -577,6 +595,7 @@ bool q8::gate_up(uint32_t type, const GateUp& g, uint32_t max_cnt, bool exact, b
 #undef CASE
     default: return false;
   }
+#endif
 }
 
 bool q8::round_entries(const float* x, const int32_t* xrow, const int32_t* cnt, uint32_t n_ent, uint32_t max_cnt,

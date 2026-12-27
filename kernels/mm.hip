@@ -371,7 +371,7 @@ bool group_launch_shape(const void* const* w, const int32_t* cnt, uint32_t n_mat
     // Q4_128 on sm_120: on VRAM-resident/staged weights, <2,1,2,4> (122 regs, 2 CTAs/SM) beats <2,2,2,4> (+49% at
     // cnt=128); on PCIe zero-copy, keep <2,2,2,4> (BN=128) at max_cnt > 64 to read weights 1x instead of 2x.
     // <2,1,4,2,ONE_BUF> adds +11% at cnt=17..32; <1,1,8,1,ONE_BUF> activates all 8 warps at cnt<=16 (+21%).
-    if constexpr (T == quant::kQ4_128) {
+    if constexpr (T == quant::kQ4_128 || T == quant::kMXFP4) {
       if (gemm && max_cnt > 4 * mm::kTile) {
         if (vram_weights)
           return group_gemm<T, S, 2, 1, 2, 4>(w, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y, yoff, ys, s);
@@ -380,7 +380,7 @@ bool group_launch_shape(const void* const* w, const int32_t* cnt, uint32_t n_mat
       if (gemm && max_cnt > 2 * mm::kTile)
         return group_gemm<T, S, 2, 1, 2, 4>(w, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y, yoff, ys, s);
       if (gemm && max_cnt > mm::kTile) {
-        if (rows % (mm::kTile * 8) == 0)
+        if (T == quant::kQ4_128 && rows % (mm::kTile * 8) == 0)
           return group_gemm<T, S, 2, 1, 4, 2, true>(w, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y, yoff, ys, s);
         return group_gemm<T, S, 1, 1, 4, 2>(w, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y, yoff, ys, s);
       }
@@ -518,6 +518,7 @@ template <quant::Type T> struct GemmPlan { static constexpr int Rm = kGemmRm, Rn
 // (+26% to +47% across 1024..13824-col dense Hy4.1/Ink2/M5 shapes, 0-ULP identical).
 template <> struct GemmPlan<quant::kBF16> { static constexpr int Rm = 2, Rn = 1, Wr = 2, Wc = 4; static constexpr bool Pipe = true; };
 template <> struct GemmPlan<quant::kBF16R> { static constexpr int Rm = 2, Rn = 1, Wr = 2, Wc = 4; static constexpr bool Pipe = true; };
+template <> struct GemmPlan<quant::kFP8_128> { static constexpr int Rm = 2, Rn = 1, Wr = 2, Wc = 4; static constexpr bool Pipe = true; };
 template <> struct GemmPlan<quant::kQ4_0> { static constexpr int Rm = 2, Rn = 1, Wr = 2, Wc = 4; static constexpr bool Pipe = false; };
 #endif
 #if !defined(__CUDACC__)
@@ -1520,9 +1521,24 @@ template <quant::Type T, class S>
 bool group_crelu2_launch_shape(const void* const* wu, const int32_t* cnt, uint32_t n_mat, uint32_t max_cnt,
                                uint32_t rows, uint32_t cols, const void* x16, const uint32_t* xoff, const int32_t* gidx,
                                const float* scale, const uint32_t* yoff, float clamp_scale, void* xe16,
-                               int32_t* overflow, hipStream_t s) {
+                               int32_t* overflow, hipStream_t s
+#if defined(__CUDACC__)
+                               , bool vram_weights = false
+#endif
+) {
   const float inv_clamp = 1.0f / clamp_scale;
   if (max_cnt > 4 * mm::kTile) {
+#if defined(__CUDACC__)
+    if (vram_weights && T == quant::kMXFP4) {
+      constexpr uint32_t BM = mm::kTile * 2 * 2, BN = mm::kTile * 1 * 4;
+      mm::group_gemm_crelu2_kernel<T, S, 2, 1, 2, 4, false>
+          <<<dim3(rows / BM, n_mat, (max_cnt + BN - 1) / BN), 256, 0, s>>>(
+              (const uint8_t* const*) wu, cnt, rows, cols, (const _Float16*) x16, xoff, gidx, scale, yoff, clamp_scale,
+              inv_clamp, (_Float16*) xe16, overflow);
+      return hipGetLastError() == hipSuccess;
+    }
+    (void) vram_weights;
+#endif
     constexpr uint32_t BM = mm::kTile * 2 * 2, BN = mm::kTile * 2 * 4;
     mm::group_gemm_crelu2_kernel<T, S, 2, 2, 2, 4, false>
         <<<dim3(rows / BM, n_mat, (max_cnt + BN - 1) / BN), 256, 0, s>>>(
@@ -1547,7 +1563,16 @@ bool group_crelu2_launch_shape(const void* const* wu, const int32_t* cnt, uint32
     return hipGetLastError() == hipSuccess;
   }
   if (n_mat >= 16u) {
-#if !defined(__CUDACC__)
+#if defined(__CUDACC__)
+    if (T == quant::kMXFP4 && rows % (mm::kTile * 8) == 0) {
+      constexpr uint32_t BM = mm::kTile * 1 * 8, BN = mm::kTile * 1 * 1;
+      mm::group_gemm_crelu2_kernel<T, S, 1, 1, 8, 1, (S::kSlab > 64)>
+          <<<dim3(rows / BM, n_mat, (max_cnt + BN - 1) / BN), 256, 0, s>>>(
+              (const uint8_t* const*) wu, cnt, rows, cols, (const _Float16*) x16, xoff, gidx, scale, yoff, clamp_scale,
+              inv_clamp, (_Float16*) xe16, overflow);
+      return hipGetLastError() == hipSuccess;
+    }
+#else
     if (rows % (mm::kTile * 8) == 0) {
       constexpr uint32_t BM = mm::kTile * 1 * 8, BN = mm::kTile * 1 * 1;
       mm::group_gemm_crelu2_kernel<T, S, 1, 1, 8, 1, (S::kSlab > 64)>
@@ -1785,6 +1810,47 @@ extern "C" bool mm_group_clamped_relu2_ok(uint32_t type, uint32_t rows, uint32_t
   }
 }
 
+#if defined(__CUDACC__)
+static bool group_crelu2_dispatch(uint32_t type, const void* const* wu, const int32_t* cnt, uint32_t n_mat,
+                                  uint32_t max_cnt, uint32_t rows, uint32_t cols, const void* x16,
+                                  const uint32_t* xoff, const int32_t* gidx, const float* scale,
+                                  const uint32_t* yoff, float clamp_scale, void* xe16, int32_t* overflow,
+                                  void* stream, bool vram_weights) {
+  if (!wu || !cnt || !n_mat || n_mat > MM_MAX_GROUP || !max_cnt || max_cnt > MM_MAX_TOKENS || !x16 || !xoff ||
+      !gidx || !yoff || !xe16 || !overflow || !std::isfinite(clamp_scale) || !(clamp_scale > 0.0f))
+    return false;
+  const hipStream_t s = (hipStream_t) stream;
+  switch (type) {
+#define CRRUN(t)                                                                                                      \
+  case quant::t:                                                                                                      \
+    return group_swiglu_type_ok<quant::t>(rows, cols) &&                                                              \
+           group_crelu2_launch_shape<quant::t, typename Tuned<quant::t>::S>(                                          \
+               wu, cnt, n_mat, max_cnt, rows, cols, x16, xoff, gidx, scale, yoff, clamp_scale, xe16, overflow, s,     \
+               vram_weights);
+    MM_GROUP_CRELU2_TYPES(CRRUN)
+#undef CRRUN
+    default: return false;
+  }
+}
+
+extern "C" bool mm_group_clamped_relu2(uint32_t type, const void* const* wu, const int32_t* cnt, uint32_t n_mat,
+                                       uint32_t max_cnt, uint32_t rows, uint32_t cols, const void* x16,
+                                       const uint32_t* xoff, const int32_t* gidx, const float* scale,
+                                       const uint32_t* yoff, float clamp_scale, void* xe16, int32_t* overflow,
+                                       void* stream) {
+  return group_crelu2_dispatch(type, wu, cnt, n_mat, max_cnt, rows, cols, x16, xoff, gidx, scale, yoff, clamp_scale,
+                               xe16, overflow, stream, false);
+}
+
+extern "C" bool mm_group_clamped_relu2_vram(uint32_t type, const void* const* wu, const int32_t* cnt, uint32_t n_mat,
+                                            uint32_t max_cnt, uint32_t rows, uint32_t cols, const void* x16,
+                                            const uint32_t* xoff, const int32_t* gidx, const float* scale,
+                                            const uint32_t* yoff, float clamp_scale, void* xe16, int32_t* overflow,
+                                            void* stream) {
+  return group_crelu2_dispatch(type, wu, cnt, n_mat, max_cnt, rows, cols, x16, xoff, gidx, scale, yoff, clamp_scale,
+                               xe16, overflow, stream, true);
+}
+#else
 extern "C" bool mm_group_clamped_relu2(uint32_t type, const void* const* wu, const int32_t* cnt, uint32_t n_mat,
                                        uint32_t max_cnt, uint32_t rows, uint32_t cols, const void* x16,
                                        const uint32_t* xoff, const int32_t* gidx, const float* scale,
@@ -1805,3 +1871,4 @@ extern "C" bool mm_group_clamped_relu2(uint32_t type, const void* const* wu, con
     default: return false;
   }
 }
+#endif

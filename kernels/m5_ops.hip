@@ -61,7 +61,7 @@ __global__ __launch_bounds__(kThreads) void wide_norm_kernel(
 
   float* Rt = R + (uint64_t) t * S * D;
   const uint64_t ubase = (uint64_t) t * D;
-  const bool cached = D <= RegCols * kThreads;
+  const bool cached = !osmos_cuda && (D <= RegCols * kThreads);
   float ss1 = 0.0f, ss2 = 0.0f;
   if (cached) {
     float reg1[RegCols], reg2[RegCols];
@@ -342,6 +342,51 @@ __global__ __launch_bounds__(kThreads) void layernorm_kernel(const float* x, con
 
 // ---- Normalized-Sigmoid Top-K Router (exact moe.py:sigmoid_bias_routing, tie-break lowest expert id) ----
 
+#if defined(__CUDACC__)
+__global__ __launch_bounds__(kThreads) void route_sigmoid_small_kernel(const float* logits, const float* bias,
+                                                                       uint32_t E, uint32_t K, float scale,
+                                                                       int32_t* out_ids, float* out_w) {
+  __shared__ float ldv[kThreads];
+  __shared__ int ldi[kThreads];
+  __shared__ float top_scores[64];
+  __shared__ int32_t top_ids[64];
+  const uint32_t t = blockIdx.x, tid = threadIdx.x;
+  const float* row = logits + (uint64_t) t * E;
+  const bool v0 = tid < E, v1 = tid + kThreads < E;
+  const float s0 = v0 ? sigmoid(row[tid]) : 0.0f;
+  const float k0 = v0 ? pick_key(s0 + bias[tid]) : -INFINITY;
+  const float s1 = v1 ? sigmoid(row[tid + kThreads]) : 0.0f;
+  const float k1 = v1 ? pick_key(s1 + bias[tid + kThreads]) : -INFINITY;
+  uint32_t taken = 0u;
+  for (uint32_t k = 0; k < K; k++) {
+    float bv = -INFINITY;
+    int bi = INT32_MAX;
+    if (v0 && !(taken & 1u)) {
+      const int eid = (int) tid;
+      if (k0 > bv || (k0 == bv && eid < bi)) bv = k0, bi = eid;
+    }
+    if (v1 && !(taken & 2u)) {
+      const int eid = (int) (tid + kThreads);
+      if (k1 > bv || (k1 == bv && eid < bi)) bv = k1, bi = eid;
+    }
+    const int best = block_argmax<kThreads>(&bv, bi, ldv, ldi);
+    if (tid == 0) top_ids[k] = best;
+    if (v0 && (int) tid == best) top_scores[k] = s0, taken |= 1u;
+    if (v1 && (int) (tid + kThreads) == best) top_scores[k] = s1, taken |= 2u;
+    __syncthreads();
+  }
+  if (tid == 0) {
+    float sum = 0.0f;
+    for (uint32_t k = 0; k < K; k++) sum += top_scores[k];
+    const float inv = sum > 0.0f ? scale / sum : 0.0f;
+    for (uint32_t k = 0; k < K; k++) {
+      out_ids[(uint64_t) t * K + k] = top_ids[k];
+      out_w[(uint64_t) t * K + k] = top_scores[k] * inv;
+    }
+  }
+}
+#endif
+
 __global__ __launch_bounds__(kThreads) void route_sigmoid_kernel(const float* logits, const float* bias, uint32_t E,
                                                                  uint32_t K, float scale, int32_t* out_ids,
                                                                  float* out_w) {
@@ -352,6 +397,32 @@ __global__ __launch_bounds__(kThreads) void route_sigmoid_kernel(const float* lo
   const uint32_t t = blockIdx.x, tid = threadIdx.x;
   const float* row = logits + (uint64_t) t * E;
 
+#if defined(__CUDACC__)
+  __shared__ float sh_key[4096];
+  __shared__ float sh_score[4096];
+  for (uint32_t e = tid; e < E; e += kThreads) {
+    const float sc = sigmoid(row[e]);
+    sh_score[e] = sc;
+    sh_key[e] = pick_key(sc + bias[e]);
+  }
+  __syncthreads();
+  uint16_t taken = 0u;
+  for (uint32_t k = 0; k < K; k++) {
+    float bv = -INFINITY;
+    int bi = INT32_MAX;
+    for (uint32_t j = 0; j < 16u; j++) {
+      const uint32_t e = tid + j * kThreads;
+      if (e >= E) break;
+      if ((taken >> j) & 1u) continue;
+      const float kv = sh_key[e];
+      if (kv > bv || (kv == bv && (int) e < bi)) bv = kv, bi = (int) e;
+    }
+    const int best = block_argmax<kThreads>(&bv, bi, ldv, ldi);
+    if (tid == 0) top_ids[k] = best, top_scores[k] = sh_score[best];
+    if ((uint32_t) best % kThreads == tid) taken |= (uint16_t) (1u << ((uint32_t) best / kThreads));
+    __syncthreads();
+  }
+#else
   // Iterative argmax K times (K=10, E=512: only 2 elements per thread -> tiny registers, exact lowest-id tie-break)
   // Cache each thread's local keys/scores in registers (supports up to E <= 256 * 16 = 4096)
   float lkey[16], lscore[16];
@@ -382,6 +453,7 @@ __global__ __launch_bounds__(kThreads) void route_sigmoid_kernel(const float* lo
     }
     __syncthreads();
   }
+#endif
   if (tid == 0) {
     float sum = 0.0f;
     for (uint32_t k = 0; k < K; k++) sum += top_scores[k];
@@ -625,7 +697,13 @@ extern "C" bool m5_route_sigmoid(const float* logits, const float* bias, uint32_
   if (!logits || !bias || !out_ids || !out_w || !n || !n_experts || n_experts > 4096 || !topk || topk > 64 ||
       topk > n_experts)
     return false;
-  route_sigmoid_kernel<<<n, kThreads, 0, st(stream)>>>(logits, bias, n_experts, topk, routed_scale, out_ids, out_w);
+#if defined(__CUDACC__)
+  if (n_experts <= 2u * kThreads)
+    route_sigmoid_small_kernel<<<n, kThreads, 0, st(stream)>>>(logits, bias, n_experts, topk, routed_scale, out_ids,
+                                                               out_w);
+  else
+#endif
+    route_sigmoid_kernel<<<n, kThreads, 0, st(stream)>>>(logits, bias, n_experts, topk, routed_scale, out_ids, out_w);
   return ok();
 }
 

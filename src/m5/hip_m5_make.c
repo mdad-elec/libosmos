@@ -172,7 +172,11 @@ bool m5_stage_setup_experts(M5Forward *f, uint64_t budget, const uint64_t *picks
     const ExpertsSetup s = {w->model, t, ml, E, budget, f->fixed_bytes, OSMOS_EXPERT_READERS, f->ledger, &f->bufs,
                             &f->xfds, &f->ex, &f->pinned_bytes, &f->whole, &f->exp_tab, &f->h_tab, &f->h_ex,
                             stage_picks, false, vres, planes};
+#ifdef __HIP_PLATFORM_AMD__
     ok = experts_setup_tensors(&s, err) && (!planes || !f->whole || m5_pack_down(f, err));
+#else
+    ok = experts_setup_tensors(&s, err);
+#endif
   }
   free(stage_picks_own);
   if (!ok)
@@ -246,6 +250,10 @@ bool m5_stage_setup_experts(M5Forward *f, uint64_t budget, const uint64_t *picks
       *f->cpu_seq = 0u, f->cpu_value = 0u;
     }
   }
+#ifndef __HIP_PLATFORM_AMD__
+  if (!f->w4a4_experts && f->whole && !f->cpu && m5_takes_planes(f, t) && !m5_pack_down(f, err))
+    return false;
+#endif
   return true;
 }
 

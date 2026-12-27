@@ -18,7 +18,7 @@ struct Tune {
 
 constexpr Tune tune(quant::Type t, int nt) {
   switch (t) {
-    case quant::kQ5_K:
+    case quant::kQ5_K: return (osmos_cuda && nt == 8) ? Tune{1, 1} : Tune{2, 1};
     case quant::kQ5_KR: return {2, 1};
     case quant::kQ8_0: return nt > 4 ? Tune{2, 1} : Tune{1, 1};
     case quant::kBF16: return nt == 1 ? Tune{1, 4} : nt <= 4 ? Tune{1, 2} : Tune{1, 1};
@@ -117,7 +117,8 @@ bool launch(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_
       return mv::crelu2_launch<T, NT, 2, 2>(w, rows, cols, x, xs, out, s);
     } else if constexpr (NT <= 4) {
       if (rows <= kCudaRowsWide) return mv::crelu2_launch<T, NT, 1, 4, 4>(w, rows, cols, x, xs, out, s);
-      if (cols >= kWideCols) return mv::crelu2_launch<T, NT, 2, 4>(w, rows, cols, x, xs, out, s);
+      if constexpr (NT < 4)
+        if (cols >= kWideCols) return mv::crelu2_launch<T, NT, 2, 4>(w, rows, cols, x, xs, out, s);
       return mv::crelu2_launch<T, NT, 2, 2>(w, rows, cols, x, xs, out, s);
     }
   }
@@ -145,7 +146,9 @@ bool launch(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_
     }
   }
   if constexpr (T == quant::kMXFP8) {
-    if constexpr (NT == 1 || NT == 3 || (NT >= 5 && NT <= 7))
+    if constexpr (osmos_cuda && NT == 3)
+      return mv::crelu2_launch<T, NT, 1, 1>(w, rows, cols, x, xs, out, s);
+    else if constexpr (NT == 1 || NT == 3 || (NT >= 5 && NT <= 7))
       return mv::crelu2_launch<T, NT, 1, 2>(w, rows, cols, x, xs, out, s);
     if constexpr (NT == 2) return mv::crelu2_launch<T, NT, 1, 4>(w, rows, cols, x, xs, out, s);
     if constexpr (NT == 8)

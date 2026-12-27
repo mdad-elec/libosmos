@@ -205,7 +205,11 @@ __global__ __launch_bounds__(128) void dsa_ix_q_prep_kernel(const float* iq_raw,
 // ---- Indexer Score (Tiled WMMA Prefill + Register-Resident Persistent Decode) + select.h Top-K ----
 
 constexpr uint32_t kIxDecThreads = 256u;  // 8 warps = 8 keys per tile step
+#if defined(__CUDACC__)
+constexpr uint32_t kIxDecMaxBlks = 170u;  // RTX 5090 (170 SMs): saturate all SMs without redundant Q reload
+#else
 constexpr uint32_t kIxDecMaxBlks = 160u;  // saturates GPU DRAM without redundant Q reload
+#endif
 constexpr uint32_t kIxDecGrp = 4u;        // grouped same-seq decode verify tokens sharing 1 key pass
 constexpr uint32_t kIxMaxChunkK = 2048u;
 
@@ -916,6 +920,7 @@ __device__ inline bool dsa_dense2_pair(uint32_t t0, uint32_t n_tokens, const uin
   return t0 + 1u < n_tokens && seq_of[t0] == seq_of[t0 + 1u] && (!npick || (npick[t0] == 0 && npick[t0 + 1u] == 0));
 }
 
+#if !defined(__CUDACC__)
 // w[idx] at a runtime index: on CUDA an 8-way mux in registers (indexing spills w to the stack); AMD indexes registers
 __device__ inline uint32_t pick_u32_8(const uint32_t (&w)[8], uint32_t idx) {
   if constexpr (!osmos_cuda) return w[idx];
@@ -927,6 +932,7 @@ __device__ inline uint32_t pick_u32_8(const uint32_t (&w)[8], uint32_t idx) {
   const uint32_t cd = (idx & 2u) ? d : c;
   return (idx & 4u) ? cd : ab;
 }
+#endif
 
 // Unified WMMA Flash-Attention for DSA: kTokPair=1 (HQ=16 or HQ=32, dense or sparse) and kTokPair=2 (HQ=16 dense
 // 2-token pair sharing K/V tiles, 2x fewer KV loads/decodes, 0-ULP identical to kTokPair=1).
@@ -1192,6 +1198,65 @@ __global__ __launch_bounds__(kHQ * kTokPair * 8u, 2) void dsa_attn_wmma_kernel(
         const uint32_t ki = kb + wave * 4u + k_loc;
         const uint32_t ki_even = ki & ~1u;
         const uint64_t off = (kTokPair == 1u || ki < vlim) ? sh_off[ki] : ~0ull;
+#if defined(__CUDACC__)
+        // Hold 8 words in scalar registers + 3-stage XOR butterfly (jr = j ^ d16: same bank-conflict-free bijection on
+        // 0..7, zero stack alloca / STL / LDL in the inner V-transpose loop across all 12 dsa_attn_wmma_kernel variants).
+        uint32_t w0 = 0u, w1 = 0u, w2 = 0u, w3 = 0u, w4 = 0u, w5 = 0u, w6 = 0u, w7 = 0u;
+        if (off != ~0ull) {
+          if constexpr (KV_FMT == M5_KV_FP8) {
+            const uint4 v16 = *(const uint4*) (kv_base + off + 256u + vh * 128u + d16 * 16u);
+            const uint32_t s2 = sh_scale.fp8.s2[2u + vh][ki];
+            if (__builtin_expect(s2 != 0xFFFFFFFFu, 1)) {
+              const uint2 a0 = decode_fp8_x4_f16_fast(v16.x, s2);
+              const uint2 a1 = decode_fp8_x4_f16_fast(v16.y, s2);
+              const uint2 a2 = decode_fp8_x4_f16_fast(v16.z, s2);
+              const uint2 a3 = decode_fp8_x4_f16_fast(v16.w, s2);
+              w0 = a0.x, w1 = a0.y, w2 = a1.x, w3 = a1.y;
+              w4 = a2.x, w5 = a2.y, w6 = a3.x, w7 = a3.y;
+            } else {
+              const float sv = sh_scale.fp8.sc[2u + vh][ki];
+              const uint2 a0 = decode_fp8_x4_f16_slow(v16.x, sv);
+              const uint2 a1 = decode_fp8_x4_f16_slow(v16.y, sv);
+              const uint2 a2 = decode_fp8_x4_f16_slow(v16.z, sv);
+              const uint2 a3 = decode_fp8_x4_f16_slow(v16.w, sv);
+              w0 = a0.x, w1 = a0.y, w2 = a1.x, w3 = a1.y;
+              w4 = a2.x, w5 = a2.y, w6 = a3.x, w7 = a3.y;
+              if (q_ovf) kv_over |= f16x16_nonfinite(w0, w1, w2, w3, w4, w5, w6, w7);
+            }
+          } else if constexpr (KV_FMT == M5_KV_Q4_0) {
+            const uint2 v8 = *(const uint2*) (kv_base + off + 128u + vh * 64u + d16 * 8u);
+            const float dv = (float) sh_scale.q4d[8u + vh * 4u + (d16 >> 1)][ki];
+            if (q_ovf) kv_over |= !(fabsf(dv) <= 8188.0f);
+            const uint4 lo = decode_q4_x8_f16(v8.x, dv), hi = decode_q4_x8_f16(v8.y, dv);
+            w0 = lo.x, w1 = lo.y, w2 = lo.z, w3 = lo.w;
+            w4 = hi.x, w5 = hi.y, w6 = hi.z, w7 = hi.w;
+          } else {
+            const uint4 b0 = *(const uint4*) (kv_base + off + 512u + vh * 256u + d16 * 32u);
+            const uint4 b1 = *(const uint4*) (kv_base + off + 512u + vh * 256u + d16 * 32u + 16u);
+            w0 = bf16_x2_to_f16_x2(b0.x), w1 = bf16_x2_to_f16_x2(b0.y);
+            w2 = bf16_x2_to_f16_x2(b0.z), w3 = bf16_x2_to_f16_x2(b0.w);
+            w4 = bf16_x2_to_f16_x2(b1.x), w5 = bf16_x2_to_f16_x2(b1.y);
+            w6 = bf16_x2_to_f16_x2(b1.z), w7 = bf16_x2_to_f16_x2(b1.w);
+            if (q_ovf) kv_over |= f16x16_nonfinite(w0, w1, w2, w3, w4, w5, w6, w7);
+          }
+        }
+        auto swap_if = [](uint32_t& a, uint32_t& b, bool cond) __attribute__((always_inline)) {
+          const uint32_t na = cond ? b : a, nb = cond ? a : b;
+          a = na, b = nb;
+        };
+        const bool b0s = (d16 & 1u) != 0u, b1s = (d16 & 2u) != 0u, b2s = (d16 & 4u) != 0u;
+        swap_if(w0, w1, b0s); swap_if(w2, w3, b0s); swap_if(w4, w5, b0s); swap_if(w6, w7, b0s);
+        swap_if(w0, w2, b1s); swap_if(w1, w3, b1s); swap_if(w4, w6, b1s); swap_if(w5, w7, b1s);
+        swap_if(w0, w4, b2s); swap_if(w1, w5, b2s); swap_if(w2, w6, b2s); swap_if(w3, w7, b2s);
+        auto put_vt = [&](uint32_t j, uint32_t mine) __attribute__((always_inline)) {
+          const uint32_t jr = j ^ (d16 & 7u);
+          const uint32_t other = osmos_shfl_xor_u32(mine, 8);
+          const uint32_t packed = k_odd ? osmos_perm(mine, other, 0x07060302u) : osmos_perm(other, mine, 0x05040100u);
+          *(uint32_t*) (sh_kv.vt + (d16 * 16u + jr * 2u + k_odd) * kWmAttnVTRow + ki_even) = packed;
+        };
+        put_vt(0u, w0); put_vt(1u, w1); put_vt(2u, w2); put_vt(3u, w3);
+        put_vt(4u, w4); put_vt(5u, w5); put_vt(6u, w6); put_vt(7u, w7);
+#else
         uint32_t w[8] = {};
         if (off != ~0ull) {
           if constexpr (KV_FMT == M5_KV_FP8) {
@@ -1241,6 +1306,7 @@ __global__ __launch_bounds__(kHQ * kTokPair * 8u, 2) void dsa_attn_wmma_kernel(
           const uint32_t packed = k_odd ? osmos_perm(mine, other, 0x07060302u) : osmos_perm(other, mine, 0x05040100u);
           *(uint32_t*) (sh_kv.vt + (d16 * 16u + jr * 2u + k_odd) * kWmAttnVTRow + ki_even) = packed;
         }
+#endif
       }
       __syncthreads();
 

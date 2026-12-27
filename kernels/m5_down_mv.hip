@@ -9,7 +9,6 @@ extern "C" {
 #include "osmos/gpu/q8.h"
 }
 
-#if !defined(__CUDACC__)
 namespace {
 using namespace m5down;
 
@@ -20,7 +19,11 @@ constexpr unsigned V = 4, tile = V * q8::kWave;  // one word of scales per lane
 static_assert(waves == 8 && kValues == q8::kWave && R % tile == 0);
 
 template <unsigned NT>
+#if defined(__CUDACC__)
+__device__ inline __attribute__((always_inline)) void chain(const uint8_t* w, const int8_t* q, const float* d, unsigned row, unsigned l, float* acc) {
+#else
 __device__ inline void chain(const uint8_t* w, const int8_t* q, const float* d, unsigned row, unsigned l, float* acc) {
+#endif
   constexpr unsigned preload = NT == 1 ? B / q8::kWave : 1;
 #pragma unroll 1
   for (unsigned base = l; base < B; base += preload * q8::kWave) {
@@ -30,7 +33,11 @@ __device__ inline void chain(const uint8_t* w, const int8_t* q, const float* d, 
 #pragma unroll
     for (unsigned k = 0; k < preload; k++) {
       const unsigned b = base + k * q8::kWave;
+#if defined(__CUDACC__)
+      exponent[k] = __ldg((const unsigned*) (w + scale_at(R, F, b) + row));
+#else
       exponent[k] = *(const unsigned*) (w + scale_at(R, F, b) + row);
+#endif
 #pragma unroll
       for (unsigned t = 0; t < NT; t++) {
         inputs[k][t] = q[t * F + b * kValues + threadIdx.x % q8::kWave];
@@ -54,7 +61,11 @@ __device__ inline void chain(const uint8_t* w, const int8_t* q, const float* d, 
         for (unsigned j = 0; j < U; j++) {
           index[j] = mask ? __builtin_ctz(mask) : kValues;
           mask &= mask - 1;
+#if defined(__CUDACC__)
+          if (index[j] < kValues) words[j] = __ldg((const uint16_t*) (w + plane_at(R, b, index[j]) + row / 2));
+#else
           if (index[j] < kValues) words[j] = *(const uint16_t*) (w + plane_at(R, b, index[j]) + row / 2);
+#endif
         }
 #pragma unroll
         for (unsigned j = 0; j < U; j++) {
@@ -63,7 +74,11 @@ __device__ inline void chain(const uint8_t* w, const int8_t* q, const float* d, 
           const int codes = q8::table4(words[j] | words[j] << 12, 0, q8::kMxfp4Tab);
 #pragma unroll
           for (unsigned t = 0; t < NT; t++) {
+#if defined(__CUDACC__)
+            const int a = __shfl_sync(0xFFFFFFFFu, input[t], (int) index[j]);
+#else
             const int a = __builtin_amdgcn_readlane(input[t], index[j]);
+#endif
 #pragma unroll
             for (unsigned r = 0; r < V; r++) sum[t][r] += (int8_t) (codes >> (r % 2 * 16 + r / 2 * 8)) * a;
           }
@@ -81,9 +96,19 @@ __device__ inline void chain(const uint8_t* w, const int8_t* q, const float* d, 
 
 // Each wave owns four of the old lanes. Fold xor 16 and 8 locally, then xor 4, 2 and 1 across waves.
 template <unsigned NT>
+#if defined(__CUDACC__)
+__device__ inline __attribute__((always_inline)) void project(const M5Experts& e, const uint8_t* w, unsigned i, unsigned row0, float* y, unsigned ys,
+                               float part[waves][tile], bool reuse) {
+#else
 __device__ inline void project(const M5Experts& e, const uint8_t* w, unsigned i, unsigned row0, float* y, unsigned ys,
                                float part[waves][tile], bool reuse) {
-  const unsigned tid = threadIdx.x, wave = __builtin_amdgcn_readfirstlane(tid / q8::kWave), lane = tid % q8::kWave;
+#endif
+  const unsigned tid = threadIdx.x, lane = tid % q8::kWave;
+#if defined(__CUDACC__)
+  const unsigned wave = (unsigned) osmos_readfirstlane((int) (tid / q8::kWave));
+#else
+  const unsigned wave = __builtin_amdgcn_readfirstlane(tid / q8::kWave);
+#endif
   float reduced[NT * V] = {};
 #pragma unroll 1
   for (unsigned j = 0; j < 2; j++) {
@@ -96,6 +121,9 @@ __device__ inline void project(const M5Experts& e, const uint8_t* w, unsigned i,
       reduced[r] = j ? reduced[r] + v : v;
     }
   }
+#if defined(__CUDACC__)
+#pragma unroll
+#endif
   for (unsigned z = 0; z < NT; z++) {
     if (reuse || z) __syncthreads();
 #pragma unroll
@@ -113,7 +141,11 @@ __device__ inline void project(const M5Experts& e, const uint8_t* w, unsigned i,
   }
 }
 
+#if defined(__CUDACC__)
+__global__ __launch_bounds__(m5norm::kThreads, 2)
+#else
 __global__ __launch_bounds__(m5norm::kThreads) osmos_waves_per_eu(16)
+#endif
 void sparse_kernel(M5Experts e, float* y, unsigned ys, M5Wide a, unsigned n) {
   if (blockIdx.x < n) {
     __shared__ float lds[m5norm::kThreads], ws[m5norm::kMaxStreams], rhos[m5norm::kMaxStreams];
@@ -141,13 +173,9 @@ bool wide_ok(const M5Experts* e, const M5Wide* a, unsigned n) {
                            a16(a->out) && launches::eps_ok(a->eps);
 }
 }  // namespace
-#endif
 
 extern "C" bool m5_down_mv(const M5Experts* e, float* y, uint32_t ys, const M5Wide* wide, uint32_t n_tok,
                            void* stream) {
-#if defined(__CUDACC__)
-  return (void) e, (void) y, (void) ys, (void) wide, (void) n_tok, (void) stream, false;
-#else
   if (!e || !y || e->xin || e->rows != R || e->cols != F || ys < R || e->type != QTYPE_MXFP4 || !e->n ||
       e->n > MV_MAX_GROUP || !e->w || !e->cnt || !e->xrow || !e->q || !e->d || !e->max_cnt ||
       e->max_cnt > Q8_MAX_TOKENS || !wide_ok(e, wide, n_tok))
@@ -157,5 +185,4 @@ extern "C" bool m5_down_mv(const M5Experts* e, float* y, uint32_t ys, const M5Wi
   const auto grid = n_tok + entries * (R / tile);
   sparse_kernel<<<grid, m5norm::kThreads, 0, launches::st(stream)>>>(*e, y, ys, a, n_tok);
   return launches::ok();
-#endif
 }
