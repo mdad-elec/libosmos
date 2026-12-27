@@ -1,5 +1,6 @@
 /* the hy4 forward's step (osmos/hy4/forward.h) */
 #include <hip/hip_runtime_api.h>
+#include <math.h>
 #include <string.h>
 
 #include "hy4_impl.h"
@@ -33,7 +34,7 @@ static bool hy4_use_pipe(const Hy4Forward *f, uint32_t n, bool read)
 }
 
 static bool launches(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t n, uint32_t kept, const int32_t *tokens,
-                     bool read, bool use_pipe, char *err)
+                     bool read, bool use_pipe, bool defer_head, char *err)
 {
   _Static_assert(HY4_DFLY_KEEP <= HY4_DFLY_SNAP_MAX, "DFly2 snapshot rows fit Hy4DflySnapHidRun");
   const Hy4Geometry *g = &f->w->geo;
@@ -151,9 +152,9 @@ static bool launches(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t n
   }
   ok = ok && (!kept || hy4_seen(f, "head_x", -1, f->xn, (uint64_t)kept * D, false));
   t0 = f->pf.on > 1 ? osmos_now_s() : 0;
-  ok = ok && (!kept || (head_mm ? mm_tokens_x16(out_type, out_w, V, f->logits, V, NULL, 0, NULL, 0, D, f->x16_head,
-                                                kept, f->st)
-                                : hy4_mat_raw(f, out_type, out_w, V, D, f->xn, kept, f->logits, read)));
+  if (ok && kept && !(defer_head && hy4_head_defer(f, kept, read)))
+    ok = head_mm ? mm_tokens_x16(out_type, out_w, V, f->logits, V, NULL, 0, NULL, 0, D, f->x16_head, kept, f->st)
+                 : hy4_mat_raw(f, out_type, out_w, V, D, f->xn, kept, f->logits, read);
   if (ok && f->pf.on > 1 && read == (f->pf.on > 2))
     ok = gpu_stream_drain((void *)f->st), f->pf.part_s[7] += osmos_now_s() - t0;
   return ok;
@@ -179,11 +180,11 @@ static bool hy4_step_extra(void *ctx, uint32_t n, uint32_t kept, char err[OSMOS_
 }
 
 static bool step(Hy4Forward *f, Hy4Seq *const *seqs, const uint32_t *lens, uint32_t runs, const int32_t *tokens,
-                 bool read, uint32_t keep_from, char *err)
+                 bool read, uint32_t keep_from, bool defer_head, char *err)
 {
   osmos_clear(err);
   if (f)
-    f->kv_full = false, f->rows = 0;
+    f->kv_full = false, f->rows = 0, f->head.rows = 0;
   if (!f || !seqs || !lens || !tokens || !runs || runs > HY4_MAX_RUNS)
     return osmos_fail(err, "no forward, sequences or tokens, or past HY4_MAX_RUNS runs");
   if (!overflow_settle(&f->ovf, err))
@@ -214,7 +215,7 @@ static bool step(Hy4Forward *f, Hy4Seq *const *seqs, const uint32_t *lens, uint3
   f->pf.read = read;
   const bool use_pipe = hy4_use_pipe(f, n, read);
   bool ok = hy4_engram_offsets(f, run, runs, n, tokens, !use_pipe);
-  ok = ok && launches(f, run, runs, n, kept, tokens, read, use_pipe, err);
+  ok = ok && launches(f, run, runs, n, kept, tokens, read, use_pipe, defer_head, err);
   bool drained = gpu_stream_wait(f->wait_ev, f->st, !read);
   if (!drained)
     drained = gpu_stream_drain(f->st);
@@ -227,6 +228,7 @@ static bool step(Hy4Forward *f, Hy4Seq *const *seqs, const uint32_t *lens, uint3
   f->rows = ok && !over && !fault ? n : 0;
   if (!ok || over || fault)
   {
+    f->head.rows = 0;
     (void)rowstream_wait(&f->eg_rs);
     if (f->n_stages > 1u)
     {
@@ -288,20 +290,20 @@ static bool step(Hy4Forward *f, Hy4Seq *const *seqs, const uint32_t *lens, uint3
 bool hy4_step_runs(Hy4Forward *f, Hy4Seq *const *seqs, const uint32_t *lens, uint32_t runs, const int32_t *tokens,
                    char err[OSMOS_ERR])
 {
-  return step(f, seqs, lens, runs, tokens, false, 0, err);
+  return step(f, seqs, lens, runs, tokens, false, 0, true, err);
 }
 
 bool hy4_step_read(Hy4Forward *f, Hy4Seq *const *seqs, const uint32_t *lens, uint32_t runs, const int32_t *tokens,
                    char err[OSMOS_ERR])
 {
-  return step(f, seqs, lens, runs, tokens, true, 0, err);
+  return step(f, seqs, lens, runs, tokens, true, 0, false, err);
 }
 
 bool hy4_step(Hy4Forward *f, Hy4Seq *s, const int32_t *tokens, uint32_t n, uint32_t rows, char err[OSMOS_ERR])
 {
   osmos_clear(err);
   if (f)
-    f->kv_full = false, f->rows = 0;
+    f->kv_full = false, f->rows = 0, f->head.rows = 0;
   if (!f || !s || !n || !rows || rows > n || rows > f->logit_rows)
     return osmos_fail(err, "a step of no tokens, or more rows than tokens or the logits'");
   if (s->prompt_end && (uint64_t)s->pos + (n - rows) + 1 < s->prompt_end)
@@ -309,7 +311,7 @@ bool hy4_step(Hy4Forward *f, Hy4Seq *s, const int32_t *tokens, uint32_t n, uint3
   const uint32_t V = (uint32_t)f->w->geo.n_vocab;
   if (!kept_ensure_pin_logits(&f->bufs, f->ledger, &f->pin_logits, &f->fixed_bytes, f->logit_rows, V, err))
     return false;
-  if (!step(f, &s, &n, 1, tokens, n > HY4_MV_TOKENS, n - rows, err))
+  if (!step(f, &s, &n, 1, tokens, n > HY4_MV_TOKENS, n - rows, false, err))
     return false;
   return kept_copy_host_logits(f->pin_logits, f->logits, rows, V, err);
 }
@@ -327,13 +329,17 @@ void hy4_kept(const Hy4Forward *f, KeptView *k)
   *k = (KeptView){0};
   if (f)
     *k = (KeptView){f->slot, f->rows, f->logits, (uint32_t)f->w->geo.n_vocab, f->ids, f->argmax, f->st, f->pin_ids,
-                    kept_settle, (void *)f, NULL};
+                    kept_settle, (void *)f, hy4_head_need};
 }
 
 const float *hy4_row_logits(const Hy4Forward *f, uint32_t row)
 {
+  if (!f || row >= f->rows || f->slot[row] < 0)
+    return NULL;
   KeptView k;
   hy4_kept(f, &k);
+  if (!kept_need(&k, row, 1u, INFINITY) || !kept_settle((void *)f))
+    return NULL;
   return kept_row(&k, row);
 }
 

@@ -120,8 +120,41 @@ __global__ __launch_bounds__(kThreads) void hc_pre_kernel(const float* __restric
             magnitude * sigmoid(a * inv * scale[1] + base[threadIdx.x]) + hc_eps;
     }
   }
-  __syncthreads();
   float* xt = x ? x + (uint64_t) t * dim : nullptr;
+  // Fast 0-ULP path for Hy4 D == 3072 (12 * kThreads), hc == 4, F32 output: overlap 4-stream ht + norm_w
+  // loads across all 8 waves with wave 0's partial reduction before __syncthreads(), and cache pre[0..3] in regs.
+  if constexpr (hc == 4u) {
+    if (dim == 12u * kThreads && xt && !x16) {
+      float h0[12], h1[12], h2[12], h3[12], nw[12];
+#pragma unroll
+      for (uint32_t j = 0; j < 12; j++) {
+        const uint32_t d = threadIdx.x + j * kThreads;
+        h0[j] = ht[d];
+        h1[j] = ht[dim + d];
+        h2[j] = ht[2u * dim + d];
+        h3[j] = ht[3u * dim + d];
+        nw[j] = norm_w[d];
+      }
+      __syncthreads();
+      const float p0 = pre[0], p1 = pre[1], p2 = pre[2], p3 = pre[3];
+      float xs = 0.0f, reg[12];
+#pragma unroll
+      for (uint32_t j = 0; j < 12; j++) {
+        float v = p0 * h0[j];
+        v += p1 * h1[j];
+        v += p2 * h2[j];
+        v += p3 * h3[j];
+        reg[j] = v;
+        xs = fmaf(v, v, xs);
+      }
+      xs = block_sum<kThreads>(xs, lds);
+      const float rn = 1.0f / sqrtf(xs / (float) dim + eps);
+#pragma unroll
+      for (uint32_t j = 0; j < 12; j++) xt[threadIdx.x + j * kThreads] = nw[j] * (reg[j] * rn);
+      return;
+    }
+  }
+  __syncthreads();
   float xs = 0;
   bool over = false;
   constexpr uint32_t kPreRegs = 16;
@@ -250,6 +283,74 @@ __global__ __launch_bounds__(kThreads) void rms_hc_post_kernel(float* __restrict
 
 // Fused hy4_rms_hc_post + next hc_dot_kernel<rows>: exact bits of both launches (each slice p = 0..31 updates
 // its non-overlapping 1/32 slice of h[t] and accumulates the exact kHcParts=32 dot & sq partials without re-reading h).
+template <uint32_t rows>
+__global__ __launch_bounds__(kThreads) void rms_hc_post_dot_1tok_kernel(
+    float* __restrict__ h, const float* __restrict__ x, const float* __restrict__ add, const float* __restrict__ norm_w,
+    float eps, const float* __restrict__ post, uint32_t dim, const float* __restrict__ fn, float* __restrict__ partial) {
+  __shared__ float rlds[rows + 1][kThreads];
+  __shared__ float rms_lds[kThreads];
+  constexpr uint32_t hc = HY4_HC_MAX;
+  const uint32_t len = hc * dim, seg = len / kHcParts, p = blockIdx.x, i0 = p * seg;
+  const uint32_t k = p / (kHcParts / hc), d0 = (p % (kHcParts / hc)) * seg;
+  const uint32_t wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  // Prefetch cold fn[r] directly into registers before the x RMS reduction (zero 12 KB LDS staging, zero initial barrier)
+  float f0[rows], f1[rows];
+  const bool has0 = threadIdx.x < seg, has1 = threadIdx.x + kThreads < seg;
+  if (has0) {
+#pragma unroll
+    for (uint32_t r = 0; r < rows; r++) f0[r] = fn[(uint64_t) r * len + i0 + threadIdx.x];
+  }
+  if (has1) {
+#pragma unroll
+    for (uint32_t r = 0; r < rows; r++) f1[r] = fn[(uint64_t) r * len + i0 + threadIdx.x + kThreads];
+  }
+  float ss = 0.0f;
+  for (uint32_t i = threadIdx.x; i < dim; i += kThreads) {
+    const float v = add ? x[i] + add[i] : x[i];
+    ss += v * v;
+  }
+  const float rms_r = 1.0f / sqrtf(block_sum<kThreads>(ss, rms_lds) / (float) dim + eps);
+  const float pk = post[k];
+  float* ht = h + i0;
+  float dot[rows] = {}, sq = 0.0f;
+  if (has0) {
+    const uint32_t i = threadIdx.x, d = d0 + i;
+    const float v = add ? x[d] + add[d] : x[d];
+    const float hv = pk * ((v * rms_r) * norm_w[d]) + ht[i];
+    ht[i] = hv;
+    sq = fmaf(hv, hv, sq);
+#pragma unroll
+    for (uint32_t r = 0; r < rows; r++) dot[r] = fmaf(f0[r], hv, dot[r]);
+  }
+  if (has1) {
+    const uint32_t i = threadIdx.x + kThreads, d = d0 + i;
+    const float v = add ? x[d] + add[d] : x[d];
+    const float hv = pk * ((v * rms_r) * norm_w[d]) + ht[i];
+    ht[i] = hv;
+    sq = fmaf(hv, hv, sq);
+#pragma unroll
+    for (uint32_t r = 0; r < rows; r++) dot[r] = fmaf(f1[r], hv, dot[r]);
+  }
+#pragma unroll
+  for (uint32_t r = 0; r < rows; r++) rlds[r][threadIdx.x] = dot[r];
+  rlds[rows][threadIdx.x] = sq;
+  __syncthreads();
+  for (uint32_t r = wave; r <= rows; r += kThreads / 32) {
+    const float* row = rlds[r];
+    const float a0 = row[lane] + row[lane + 128];
+    const float a1 = row[lane + 32] + row[lane + 160];
+    const float a2 = row[lane + 64] + row[lane + 192];
+    const float a3 = row[lane + 96] + row[lane + 224];
+    float v = (a0 + a2) + (a1 + a3);
+    v += __shfl_down(v, 16, 32);
+    v += __shfl_down(v, 8, 32);
+    v += __shfl_down(v, 4, 32);
+    v += __shfl_down(v, 2, 32);
+    v += __shfl_down(v, 1, 32);
+    if (lane == 0) partial[r * kHcParts + p] = v;
+  }
+}
+
 template <uint32_t rows>
 __global__ __launch_bounds__(kThreads) void rms_hc_post_dot_kernel(
     float* __restrict__ h, const float* __restrict__ x, const float* __restrict__ add, const float* __restrict__ norm_w,
@@ -674,6 +775,73 @@ __global__ __launch_bounds__(mv::kWave* mv::kWavesPerBlock) void heads_mv_q_kern
   }
 }
 
+#if !defined(__CUDACC__)
+// 8-lane Q8_0 k_b kernel for nope == 192 (24 chunks = 6 blocks; 4 rows/wave/iter -> 100% lane utilization vs 24/32).
+// Exact 0-ULP butterfly of mv::rows_of's 32-lane XOR tree: (c0 + c2) + (c1 + 0.0f), then shfl_xor 4, 2, 1.
+template <int NT, int R>
+__global__ __launch_bounds__(mv::kWave* mv::kWavesPerBlock) void heads_mv_q_cols192_kernel(
+    const uint8_t* __restrict__ base, uint64_t head_bytes, uint32_t rows, const float* __restrict__ x, uint32_t xh,
+    uint32_t xs, float* __restrict__ y, uint32_t yh, uint32_t ys, uint32_t rope_dim, const float* __restrict__ freqs,
+    const int32_t* __restrict__ pos) {
+  const uint32_t h = blockIdx.y;
+  const uint32_t wave = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+  const uint32_t grp = lane >> 3, g = lane & 7u;
+  const uint32_t row0 = (blockIdx.x * mv::kWavesPerBlock + wave) * (4u * (uint32_t) R) + grp * (uint32_t) R;
+  const uint8_t* wh = base + (uint64_t) h * head_bytes;
+  const float* xbase = x + (uint64_t) h * xh;
+  float* ybase = y + (uint64_t) h * yh;
+  if (row0 < rows) {
+    float4 xa[3][NT], xb[3][NT];
+#pragma unroll
+    for (int t = 0; t < NT; t++) {
+      const float* xt = xbase + (uint64_t) t * xs;
+#pragma unroll
+      for (int k = 0; k < 3; k++) {
+        const float4* xp = (const float4*) (xt + (uint64_t) (g + (uint32_t) k * 8u) * quant::kChunk);
+        xa[k][t] = xp[0], xb[k][t] = xp[1];
+      }
+    }
+    constexpr uint64_t rbytes = 6u * kQ8Bytes;
+    const uint32_t b0 = g >> 2, sub = g & 3u;
+#pragma unroll
+    for (int r = 0; r < R; r++) {
+      const uint32_t row = row0 + (uint32_t) r;
+      const uint8_t* rb = wh + (uint64_t) (row < rows ? row : 0u) * rbytes;
+      float v0[quant::kChunk], v1[quant::kChunk], v2[quant::kChunk];
+      quant::decode<quant::kQ8_0>(rb + (uint64_t) (b0 + 0u) * kQ8Bytes, (int) sub, v0);
+      quant::decode<quant::kQ8_0>(rb + (uint64_t) (b0 + 2u) * kQ8Bytes, (int) sub, v1);
+      quant::decode<quant::kQ8_0>(rb + (uint64_t) (b0 + 4u) * kQ8Bytes, (int) sub, v2);
+#pragma unroll
+      for (int t = 0; t < NT; t++) {
+        auto dot8 = [](const float v[quant::kChunk], float4 a, float4 b) {
+          float s = 0.0f;
+          s = fmaf(v[0], a.x, s), s = fmaf(v[1], a.y, s), s = fmaf(v[2], a.z, s), s = fmaf(v[3], a.w, s);
+          s = fmaf(v[4], b.x, s), s = fmaf(v[5], b.y, s), s = fmaf(v[6], b.z, s), s = fmaf(v[7], b.w, s);
+          return s;
+        };
+        const float c0 = dot8(v0, xa[0][t], xb[0][t]);
+        const float c1 = dot8(v1, xa[1][t], xb[1][t]);
+        const float c2 = dot8(v2, xa[2][t], xb[2][t]);
+        float s = (c0 + c2) + (c1 + 0.0f);
+        s += __shfl_xor(s, 4, mv::kWave);
+        s += __shfl_xor(s, 2, mv::kWave);
+        s += __shfl_xor(s, 1, mv::kWave);
+        if (g == 0 && row < rows) ybase[(uint64_t) t * ys + row] = s;
+      }
+    }
+  }
+  if (blockIdx.x == 0) {
+    const uint32_t half_rd = rope_dim >> 1;
+    for (uint32_t idx = threadIdx.x; idx < (uint32_t) NT * half_rd; idx += mv::kWave * mv::kWavesPerBlock) {
+      const uint32_t t = idx / half_rd, i = idx % half_rd;
+      const float* in = x + (uint64_t) t * xs + (uint64_t) h * xh + 192u;
+      float* out = y + (uint64_t) t * ys + (uint64_t) h * yh + rows;
+      rope_pair(in, out, i, pos[t], freqs);
+    }
+  }
+}
+#endif
+
 template <int R, int NW>
 __global__ __launch_bounds__(mv::kWave* mv::kWavesPerBlock) void heads_mv_q_wide_kernel(
     const uint8_t* __restrict__ base, uint64_t head_bytes, uint32_t rows, uint32_t cols, const float* __restrict__ x,
@@ -814,6 +982,18 @@ template <int NT>
 bool launch_heads_q(const uint8_t* base, uint64_t head_bytes, uint32_t heads, uint32_t rows, uint32_t cols,
                     const float* x, uint32_t xh, uint32_t xs, float* y, uint32_t yh, uint32_t ys, uint32_t rope_dim,
                     const float* freqs, const int32_t* pos, hipStream_t s) {
+#if !defined(__CUDACC__)
+  if constexpr (NT <= 4) {
+    if (cols == 192u) {
+      constexpr int R = NT <= 2 ? 2 : 1;
+      constexpr uint32_t per_block = mv::kWavesPerBlock * 4u * (uint32_t) R;
+      heads_mv_q_cols192_kernel<NT, R><<<dim3((rows + per_block - 1u) / per_block, heads),
+                                         mv::kWave * mv::kWavesPerBlock, 0, s>>>(base, head_bytes, rows, x, xh, xs, y,
+                                                                                 yh, ys, rope_dim, freqs, pos);
+      return ok();
+    }
+  }
+#endif
   constexpr int R = (!osmos_cuda && NT == 1) ? 2 : (NT > 4 ? 2 : 1);
   constexpr uint32_t per_block = mv::kWavesPerBlock * R;
   heads_mv_q_kernel<NT, R, 1><<<dim3((rows + per_block - 1) / per_block, heads), mv::kWave * mv::kWavesPerBlock, 0, s>>>(
@@ -902,6 +1082,96 @@ bool launch_mla_kv_n(const Hy4KvRun* runs, uint32_t m, const float* norm_w, uint
   }
   mla_kv_runs_kernel<N><<<dim3(max_tok, m), kThreads, 0, s>>>(b, norm_w, latent, rope_dim, eps, freqs, slots, q8);
   return ok();
+}
+
+// Fused ops_rms(qr -> qres) on blockIdx.y == 0 + mla_kv_runs on blockIdx.y == 1..m (0-ULP bit-exact)
+template <uint32_t N>
+__global__ __launch_bounds__(kThreads) void mla_qnorm_kv_runs_kernel(
+    const float* __restrict__ qr, uint32_t ql, const float* __restrict__ q_norm_w, uint32_t n_q,
+    float* __restrict__ qres, KvBatch<N> b, const float* __restrict__ kv_norm_w, uint32_t latent, uint32_t rope_dim,
+    float eps, const float* __restrict__ freqs, uint32_t slots, bool q8) {
+  if (blockIdx.y == 0u) {
+    const uint32_t t = blockIdx.x;
+    if (t >= n_q) return;
+    __shared__ float lds[kThreads];
+    const float* xr = qr + (uint64_t) t * ql;
+    float* yr = qres + (uint64_t) t * ql;
+    float ss = 0.0f;
+    if (ql <= 8u * kThreads) {
+      float reg[8];
+#pragma unroll
+      for (uint32_t j = 0; j < 8u; j++) {
+        const uint32_t i = threadIdx.x + j * kThreads;
+        if (i < ql) {
+          const float v = xr[i];
+          reg[j] = v;
+          ss += v * v;
+        }
+      }
+      const float r = 1.0f / sqrtf(block_sum<kThreads>(ss, lds) / (float) ql + eps);
+#pragma unroll
+      for (uint32_t j = 0; j < 8u; j++) {
+        const uint32_t i = threadIdx.x + j * kThreads;
+        if (i < ql) yr[i] = (reg[j] * r) * q_norm_w[i];
+      }
+    } else {
+      for (uint32_t i = threadIdx.x; i < ql; i += kThreads) ss += xr[i] * xr[i];
+      const float r = 1.0f / sqrtf(block_sum<kThreads>(ss, lds) / (float) ql + eps);
+      for (uint32_t i = threadIdx.x; i < ql; i += kThreads) yr[i] = (xr[i] * r) * q_norm_w[i];
+    }
+    return;
+  }
+  const KvItem& item = b.r[blockIdx.y - 1u];
+  const Hy4KvRun& run = item.r;
+  const uint32_t t = blockIdx.x, row = latent + rope_dim;
+  if (t >= run.n_tok) return;
+  mla_kv_body(run.kva + (uint64_t) t * row, kv_norm_w, latent, rope_dim, eps, freqs, run.pos[t], (uint8_t*) run.cache,
+              slots, run.block_table, item.page_shift, q8);
+}
+
+template <uint32_t N>
+bool launch_mla_qnorm_kv_n(const float* qr, uint32_t ql, const float* q_norm_w, uint32_t n_q, float* qres,
+                           const Hy4KvRun* runs, uint32_t m, const float* kv_norm_w, uint32_t latent, uint32_t rope_dim,
+                           float eps, const float* freqs, uint32_t slots, bool q8, hipStream_t s) {
+  KvBatch<N> b{};
+  uint32_t max_tok = n_q;
+  for (uint32_t i = 0; i < m; i++) {
+    b.r[i] = {runs[i], runs[i].block_table ? ctz_u32(runs[i].page_size) : 0u};
+    if (runs[i].n_tok > max_tok) max_tok = runs[i].n_tok;
+  }
+  mla_qnorm_kv_runs_kernel<N><<<dim3(max_tok, m + 1u), kThreads, 0, s>>>(qr, ql, q_norm_w, n_q, qres, b, kv_norm_w,
+                                                                         latent, rope_dim, eps, freqs, slots, q8);
+  return ok();
+}
+
+// Fused gather_sum4 (m=16) + swiglu4 (lim=INFINITY, scale=NULL): exact 0-ULP bits of ops_gather_sum + ops_swiglu
+__global__ __launch_bounds__(kThreads) void gather_sum16_swiglu_kernel(
+    float4* __restrict__ rsum, const float4* __restrict__ src, const int32_t* __restrict__ idx,
+    const float4* __restrict__ ga, const float4* __restrict__ up, float4* __restrict__ act, uint32_t n, uint32_t dim4) {
+  __shared__ int32_t ord[16];
+  const uint32_t d = blockIdx.x * kThreads + threadIdx.x;
+  for (uint32_t t = blockIdx.y; t < n; t += gridDim.y) {
+    if (threadIdx.x < 16u) ord[threadIdx.x] = idx[(uint64_t) t * 16u + threadIdx.x];
+    __syncthreads();
+    if (d < dim4) {
+      float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      float4 v[8];
+#pragma unroll
+      for (uint32_t j = 0; j < 8u; j++) v[j] = src[(uint64_t) ord[j] * dim4 + d];
+#pragma unroll
+      for (uint32_t j = 0; j < 8u; j++) s.x += v[j].x, s.y += v[j].y, s.z += v[j].z, s.w += v[j].w;
+#pragma unroll
+      for (uint32_t j = 0; j < 8u; j++) v[j] = src[(uint64_t) ord[8u + j] * dim4 + d];
+#pragma unroll
+      for (uint32_t j = 0; j < 8u; j++) s.x += v[j].x, s.y += v[j].y, s.z += v[j].z, s.w += v[j].w;
+      const uint64_t oi = (uint64_t) t * dim4 + d;
+      rsum[oi] = s;
+      const float4 gv = ga[oi], uv = up[oi];
+      act[oi] = make_float4(swiglu_clamped(gv.x, uv.x, INFINITY), swiglu_clamped(gv.y, uv.y, INFINITY),
+                            swiglu_clamped(gv.z, uv.z, INFINITY), swiglu_clamped(gv.w, uv.w, INFINITY));
+    }
+    if (t + gridDim.y < n) __syncthreads();
+  }
 }
 
 // each head's rope part of q (its last rope_dim) roped at pos[t] into qa's: 1 block/token caches cos/sin across heads
@@ -1839,6 +2109,15 @@ extern "C" bool hy4_rms_hc_post_dot_r(float* h, const float* x, const float* add
   const uint32_t len = (uint32_t) len64, seg = len / kHcParts;
   if ((uint64_t) next_rows * seg * 4 + (uint64_t) (next_rows + 1) * kThreads * 4 > 48 * 1024) return false;
   const hipStream_t s = st(stream);
+  if (n_tok == 1u && seg <= 2u * kThreads) {
+    if (next_rows == 2 * hc)
+      rms_hc_post_dot_1tok_kernel<2 * HY4_HC_MAX><<<kHcParts, kThreads, 0, s>>>(h, x, add, norm_w, eps, post, dim,
+                                                                                next_fn, next_scratch);
+    else
+      rms_hc_post_dot_1tok_kernel<HY4_HC_MAX><<<kHcParts, kThreads, 0, s>>>(h, x, add, norm_w, eps, post, dim, next_fn,
+                                                                            next_scratch);
+    return ok();
+  }
   constexpr uint32_t kFusedMaxTok = osmos_cuda ? 8u : 2u;
   const bool fuse = n_tok <= kFusedMaxTok &&
                     (uint64_t) next_rows * seg * 4 + (uint64_t) (next_rows + 2) * kThreads * 4 <= 48 * 1024;
@@ -1987,6 +2266,41 @@ extern "C" bool hy4_mla_kv_runs(const Hy4KvRun* runs, uint32_t n_runs, const flo
     if (!ok_l) return false;
   }
   return true;
+}
+
+extern "C" bool hy4_mla_qnorm_kv_runs(const float* qr, uint32_t ql, const float* q_norm_w, uint32_t n_q, float* qres,
+                                      const Hy4KvRun* runs, uint32_t n_runs, const float* kv_norm_w, uint32_t latent,
+                                      uint32_t rope_dim, float eps, const float* freqs, uint32_t slots, bool q8,
+                                      void* stream) {
+  if (!qr || !ql || !q_norm_w || !n_q || n_q > (uint32_t) INT32_MAX || !qres || !runs || !n_runs ||
+      n_runs > HY4_RUNS_MAX || !kv_norm_w || !freqs || !mla_kv_args_ok(latent, rope_dim, eps, q8))
+    return false;
+  for (uint32_t i = 0; i < n_runs; i++)
+    if (!runs[i].kva || !runs[i].pos || !runs[i].cache || (uintptr_t) runs[i].cache % 4 || !runs[i].n_tok ||
+        runs[i].n_tok > (uint32_t) INT32_MAX || (runs[i].block_table && (slots || !pow2(runs[i].page_size))))
+      return false;
+  const hipStream_t s = st(stream);
+  if (n_runs == 1u)
+    return launch_mla_qnorm_kv_n<1>(qr, ql, q_norm_w, n_q, qres, runs, 1u, kv_norm_w, latent, rope_dim, eps, freqs,
+                                    slots, q8, s);
+  if (n_runs <= 8u)
+    return launch_mla_qnorm_kv_n<8>(qr, ql, q_norm_w, n_q, qres, runs, n_runs, kv_norm_w, latent, rope_dim, eps, freqs,
+                                    slots, q8, s);
+  return launch_mla_qnorm_kv_n<HY4_RUNS_MAX>(qr, ql, q_norm_w, n_q, qres, runs, n_runs, kv_norm_w, latent, rope_dim,
+                                             eps, freqs, slots, q8, s);
+}
+
+extern "C" bool hy4_gather_sum_swiglu(float* rsum, const float* src, const int32_t* idx, const float* ga,
+                                      const float* up, float* act, uint32_t n, uint32_t dim, void* stream) {
+  if (!rsum || !src || !idx || !ga || !up || !act || !n || !dim || (dim & 3u) ||
+      (((uintptr_t) rsum | (uintptr_t) src | (uintptr_t) ga | (uintptr_t) up | (uintptr_t) act) & 15u))
+    return false;
+  const uint32_t dim4 = dim >> 2;
+  const uint32_t gx = (dim4 + kThreads - 1u) / kThreads, gy = launches::grid_y(n);
+  gather_sum16_swiglu_kernel<<<dim3(gx, gy), kThreads, 0, st(stream)>>>((float4*) rsum, (const float4*) src, idx,
+                                                                        (const float4*) ga, (const float4*) up,
+                                                                        (float4*) act, n, dim4);
+  return ok();
 }
 
 extern "C" bool hy4_mla_q(const float* q, const void* k_b, uint32_t heads, uint32_t nope, uint32_t latent,

@@ -23,8 +23,8 @@ bool m5_head_screen(uint32_t type, const void *w, const void *bounds, uint32_t V
 
 /*
 m5_head_shape
-  whether a head of this type and shape is screened: Q8_0 or BF16, V ids in whole slices and blocks (a multiple of 8192),
-  cols whole waves of chunks (a multiple of 256) up to M5_HEAD_MAX_COLS.
+  whether a head of this type and shape is screened: Q8_0 or BF16, V ids in whole slices and blocks (a multiple of 256
+  with at least 32 ids per slice, i.e. V >= 8192), cols whole waves of chunks (a multiple of 256) up to M5_HEAD_MAX_COLS.
 
 m5_head_bound_bytes, m5_head_bounds
   the bounds of W's rows against q4's, W's Q4_0 copy of any rounding, row for row (gpu_q4_rows): how far a score

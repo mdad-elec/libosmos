@@ -374,10 +374,12 @@ bool launch(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_
   }
 #endif
   // FP8_128 matrices on gfx1151 (cold-DRAM sweep on Hy4.1-flash-INT4 shapes, 0-ULP exact):
-  // NT=1 U=2 (>=2048 cols), NT=2 U=4 (>=2048 cols), NT=3..4 U=2 tall >=2048 cols,
-  // NT=5..7 wide R=3 for wide cols >= 4096 else U=2, NT=8 wide R=3 for >=2048 cols else R=2 U=1.
+  // NT=1 U=8 tall (>=8192 rows, >=2048 cols) else U=4 (>=1024 cols), NT=2 U=4 (>=2048 cols),
+  // NT=3..4 U=2 tall >=2048 cols, NT=5..7 wide R=3 for >=1024 cols else U=2, NT=8 wide R=3 for >=1024 cols else R=2 U=1.
   if constexpr (!osmos_cuda && T == quant::kFP8_128) {
     if constexpr (NT == 1) {
+      if (rows >= 8192u && cols >= kWideCols) return call_nt<T, NT, 1, 8>(w, rows, cols, x, xs, out, s);
+      if (cols >= 1024u && cols <= 8192u) return call_nt<T, NT, 1, 4>(w, rows, cols, x, xs, out, s);
       if (cols >= kWideCols) return call_nt<T, NT, 1, 2>(w, rows, cols, x, xs, out, s);
     } else if constexpr (NT == 2) {
       if (cols >= kWideCols) return call_nt<T, NT, 1, 4>(w, rows, cols, x, xs, out, s);

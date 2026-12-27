@@ -374,8 +374,8 @@ bool run_screen(const void* w, const void* bounds, uint32_t V, uint32_t cols, co
 }  // namespace
 
 extern "C" bool m5_head_shape(uint32_t type, uint32_t V, uint32_t cols) {
-  return (type == QTYPE_Q8_0 || type == QTYPE_BF16) && V && V % (kSeeds * kWave) == 0 && V % kThreads == 0 && cols &&
-         cols % (kWave * quant::kChunk) == 0 && cols <= M5_HEAD_MAX_COLS;
+  return (type == QTYPE_Q8_0 || type == QTYPE_BF16) && V && V % kSeeds == 0 && V / kSeeds >= kWave && V % kThreads == 0 &&
+         cols && cols % (kWave * quant::kChunk) == 0 && cols <= M5_HEAD_MAX_COLS;
 }
 
 extern "C" uint64_t m5_head_scratch(uint32_t rows) {

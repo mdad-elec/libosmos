@@ -397,16 +397,21 @@ int main() {
   }
   margins();
   CHECK(m5_head_shape(QTYPE_Q8_0, 262144, 3072) && m5_head_shape(QTYPE_BF16, 262144, 3072) &&
+        m5_head_shape(QTYPE_Q8_0, 120832, 3072) && m5_head_shape(QTYPE_BF16, 120832, 3072) &&
+        m5_head_shape(QTYPE_Q8_0, 12032, 3072) && !m5_head_shape(QTYPE_Q8_0, 7936, 3072) &&
         !m5_head_shape(QTYPE_Q4_0, 262144, 3072) && !m5_head_shape(QTYPE_Q8_0, 262144 + 32, 3072) &&
         !m5_head_shape(QTYPE_Q8_0, 262144, 4096) && !m5_head_shape(QTYPE_Q8_0, 0, 3072) &&
         !m5_head_shape(QTYPE_Q8_0, 262144, 3072 - 32));
   edge(16384, 3072, 0.0);
+  edge(12032, 1024, 0.0);
   edge(8192, 1024, 0.0);
   edge(16384, 3072, kept_margin(1.0f, 0.005f));
   cancel(16384, 3072);
   plain(16384, 3072);
+  plain(12032, 1024);
   negative(8192, 2048);
   check_bf16_and_wide(16384, 3072);
+  check_bf16_and_wide(12032, 1024);
   std::printf("[test_m5_head_gpu] ok\n");
   return 0;
 }
