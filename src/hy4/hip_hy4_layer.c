@@ -406,7 +406,7 @@ bool hy4_layer(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t n, int 
            : hy4_mm_ok(f, L->routed_down, (uint32_t)g->latent, D) &&
                  hy4_mm_ok(f, L->sh_gate, (uint32_t)g->ff_exp * (uint32_t)g->n_shexp, D) &&
                  hy4_mm_ok(f, L->sh_up, (uint32_t)g->ff_exp * (uint32_t)g->n_shexp, D));
-  const bool ffn_xn = f->probe || (l >= g->n_dense && !hy4_mm_ok(f, L->router, (uint32_t)g->n_experts, D));
+  const bool ffn_xn = f->probe || l >= g->n_dense; /* the router reads F32 x */
   void *attn_x16_buf = attn_x16_in_xn ? (void *)f->xn : (sw ? f->x16_sw1 : f->x16_sp1);
   void *ffn_x16_buf = l < g->n_dense ? f->x16_dense : f->x16_moe;
   double t = f->pf.on > 1 ? osmos_now_s() : 0;

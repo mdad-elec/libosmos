@@ -476,7 +476,8 @@ bool hy4_moe(Hy4Forward *f, uint32_t n, int l, bool read, bool on_xn, const floa
   const bool on_x =
       joint1    ? hy4_joint(f, J, D, f->xn, f->jo_ffn)
       : joint_n ? hy4_joint_n(f, J, D, f->xn, n, dsts)
-                : hy4_mat_on(f, L->router, E, logit, f->xn, D, n, read, &on_xn) &&
+                : /* F32 x at every step size, whatever type the router is held in: a prompt's picks are a decode's */
+                hy4_mat_raw(f, hy4_type(f, L->router), hy4_dev(f, L->router), E, D, f->xn, n, logit, false) &&
                       hy4_mat_pair(f, L->routed_down, lat, rin, NULL, 0, NULL, f->xn, D, n, read, &on_xn) &&
                       (sh_fused ? mm_tokens_swiglu_x16(hy4_type(f, L->sh_gate), hy4_dev(f, L->sh_gate),
                                                        hy4_dev(f, L->sh_up), sh, D, f->x16, n, INFINITY, f->sh_ga,

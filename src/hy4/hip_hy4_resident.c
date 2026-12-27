@@ -471,13 +471,29 @@ static bool repack_dense_w4a4(Hy4Forward *f, char *err)
   return ok;
 }
 
+/* The routers are BF16 values the converter keeps F32: read as BF16 (exact, checked value by value) they are half the
+   bytes and one joint with the FFN's other BF16 projections of the same x. HIP's unified memory alone: CUDA's joints
+   stay as they were tuned */
+static bool narrow_routers(Hy4Forward *f, char *err)
+{
+  const Gguf *m = f->w->model;
+  if (!f->is_unified)
+    return true;
+  if (!f->dq_m && !(f->dq_m = calloc(m->n_tensors, sizeof *f->dq_m)))
+    return osmos_fail(err, "out of memory (the tensors' types)");
+  for (int l = f->layer_lo; l < f->layer_hi; l++)
+    if (l >= f->w->geo.n_dense && !gpu_narrow_bf16(f->ledger, m, f->dev, f->dq_m, f->w->layer[l].router))
+      return osmos_fail(err, "a router's BF16 copy not made");
+  return true;
+}
+
 bool hy4_upload(Hy4Forward *f, char *err)
 {
   const bool ok = gpu_upload_table_dq(f->ledger, f->w->model, GPU_READ_PIECE, not_resident, f,
                                       f->dq_mode != OSMOS_DQ_NONE ? hy4_dq_policy : NULL, f, f->dq_calib, f->st,
                                       &f->dev, &f->dq_m, &f->dq_stats, err);
   f->dq_calib = NULL;
-  return ok && repack_dense_w4a4(f, err);
+  return ok && repack_dense_w4a4(f, err) && narrow_routers(f, err);
 }
 
 bool hy4_joints_make(Hy4Forward *f, uint32_t *most)

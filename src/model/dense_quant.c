@@ -95,6 +95,8 @@ uint64_t osmos_dq_bytes(uint32_t target_type, uint64_t rows, uint64_t cols)
       return 0;
     rb = (cols / QTYPE_Q5_K_VALUES) * OSMOS_DQ_Q5_KR_BYTES_A_BLOCK;
   }
+  else if (target_type == QTYPE_BF16)
+    rb = cols * QTYPE_BF16_BYTES;
   else
     return 0;
   if (rows > UINT64_MAX / rb)

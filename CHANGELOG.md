@@ -31,6 +31,12 @@ Pushes **AMD Strix Halo (`gfx1151`)** `Hy4.1-flash-INT4` plain and multi-stream 
   - Overlapped `ht` (4 streams) + `norm_w` loads with wave-0 `partial` reduction in `hc_pre_kernel` (`D == 3072`, `hc == 4`, F32 out: `5.75 → 3.22 us/call`, `-44%`) and added direct-`fn` prefetched `rms_hc_post_dot_1tok_kernel` for `n_tok == 1` (`0` dynamic LDS, `0` initial barrier: `9.46 → 6.59 us/call`, `-30%`).
   - Added `hy4_mla_qnorm_kv_runs` (fusing `ops_rms(q_a_norm)` + `hy4_mla_kv_runs`, `-42` launches/step) and `hy4_gather_sum_swiglu` (fusing `ops_gather_sum(m=16)` + `ops_swiglu`, `-41` launches/step).
 
+### Routers Held BF16 (`src/hy4/hip_hy4_resident.c`, `src/mem/hip_upload.c`)
+
+- **Half the router bytes, the same values:** Hy4.1's 41 routers are BF16 values the converter keeps F32 (every low half zero). `gpu_narrow_bf16()` checks each one value by value at load and holds it BF16 only when nothing is lost, else leaves it F32: `-129 MB` read a token (`258 → 129 MB`) and resident, and the MoE's router, `routed_down` and shared gate / up are one BF16 joint at every decode token count. One router alone (`512 × 3072`): `35.4 → 20.6 us` at 1 token, `172.5 → 81.9 us` at 16, `2,254 → 2,211 us` at 4,096.
+- The router reads F32 `x` at every step size, a prompt's included, so picks and logits keep their bits. Unified memory only; CUDA's joints are untouched.
+- On top of the passes above (`ab.py`, two rounds each way): `S=1` plain / drafted `+0.8% / +1.2%`, `S=2` `+1.5% / +1.4%`, `S=4` `+1.2% / +1.1%`, `S=8` `+2.0% / +0.5%`, all hashes `v0.38.4`'s.
+
 ### Verification
 
 - **Hy4.1-Flash 0-ULP A/B (`v0.38.3 → v0.38.5`, AMD Strix Halo `gfx1151`, `calib16k.txt[:2048]`):**
