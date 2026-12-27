@@ -36,8 +36,10 @@ static void call_cache_free(CallCache *cc)
 static void compute_identity(const Json *call, size_t budget, JsonBuf *b)
 {
   const Json *f = fn_of(call), *a = json_get(f, "arguments");
-  const char *name = NULL;
-  size_t nlen = 0;
+  const char *ns = NULL, *name = NULL;
+  size_t nslen = 0, nlen = 0;
+  if (loop_str_field(call, "namespace", &ns, &nslen) || loop_str_field(f, "namespace", &ns, &nslen))
+    json_put(b, ns, nslen), json_puts(b, "::");
   if (loop_str_field(f, "name", &name, &nlen))
     json_put(b, name, nlen);
   json_puts(b, "\n");

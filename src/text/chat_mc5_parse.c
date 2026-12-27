@@ -23,14 +23,20 @@ const char *const mchat_refused[] = {"<|im_start|>", MCHAT_BOS, MCHAT_EOS2, "<to
                                      "<parameters>", "</parameters>", "<unk>", "<|thought_begin|>", "<|thought_end|>",
                                      "<|tool_call|>", "<|execute_start|>", "<|execute_end|>", NULL};
 
-/* name"> from rest: extract raw attribute span (name validity checked on real text after cspan_on) */
-static bool attr(Span *rest, Span *name)
+/* name" [ws] (> | />) from rest: extract raw attribute span (name validity checked on real text after cspan_on) */
+static bool attr(Span *rest, Span *name, bool *self_close)
 {
   const char *q = memchr(rest->p, '"', rest->n);
   if (!q)
     return false;
   *name = (Span){rest->p, (size_t)(q - rest->p)};
   *rest = cspan_past(*rest, name->n + 1);
+  while (rest->n && (*rest->p == ' ' || *rest->p == '\t'))
+    rest->p++, rest->n--;
+  if (self_close && cspan_take(rest, "/>"))
+    return *self_close = true, true;
+  if (self_close)
+    *self_close = false;
   return cspan_take(rest, ">");
 }
 
@@ -49,7 +55,8 @@ static bool call(Span *rest, const Json *tools, JsonBuf *calls, const char *shap
                  char *err)
 {
   Span fn;
-  if (!take_ws(rest, CALL_OPEN) || !attr(rest, &fn))
+  bool fn_self = false;
+  if (!take_ws(rest, CALL_OPEN) || !attr(rest, &fn, &fn_self))
     return osmos_fail(err, "a tool call's <function name=\"..\"> malformed (a call with no name)");
   fn = cspan_on(fn, shape, text);
   while (fn.n && *fn.p == ' ')
@@ -63,13 +70,21 @@ static bool call(Span *rest, const Json *tools, JsonBuf *calls, const char *shap
   chat_params_init(&seen, false);
   bool ok = true, oom = false;
   json_puts(&args, "{");
-  while (ok && take_ws(rest, PARAM_OPEN))
+  while (!fn_self && ok && take_ws(rest, PARAM_OPEN))
   {
-    Span key, raw;
+    Span key, raw = {"", 0};
     JsonBuf u = {0};
-    ok = attr(rest, &key);
+    bool p_self = false;
+    ok = attr(rest, &key, &p_self);
     if (ok)
-      key = cspan_on(key, shape, text), ok = mc5_name_ok(key);
+    {
+      key = cspan_on(key, shape, text);
+      while (key.n && *key.p == ' ')
+        key.p++, key.n--;
+      while (key.n && key.p[key.n - 1] == ' ')
+        key.n--;
+      ok = mc5_name_ok(key);
+    }
     if (ok)
     {
       const int dup = chat_params_add(&seen, key.p, key.n);
@@ -78,26 +93,55 @@ static bool call(Span *rest, const Json *tools, JsonBuf *calls, const char *shap
       else if (dup == 0)
         ok = false;
     }
-    if (ok && cspan_take(rest, "<![CDATA["))
+    if (ok && !p_self)
     {
-      Span inner;
-      ok = cspan_upto(rest, "]]>", &inner) && cspan_take(rest, "</param>");
-      if (ok)
-        raw = cspan_on(inner, shape, text);
-    }
-    else if (ok)
-    {
-      Span inner;
-      ok = cspan_upto(rest, "</param>", &inner);
-      if (ok)
-        raw = cspan_unescape_xml(cspan_on(inner, shape, text), &u, false);
+      Span r = cspan_lstrip(*rest);
+      if (cspan_take(&r, "<![CDATA["))
+      {
+        /* one or more adjacent <![CDATA[...]]> sections (handles whitespace around CDATA and split-CDATA "]]]]><![CDATA[>") */
+        Span inner;
+        ok = cspan_upto(&r, "]]>", &inner);
+        if (ok)
+        {
+          const Span first = cspan_on(inner, shape, text);
+          if (cspan_starts(r, "<![CDATA["))
+          {
+            json_put(&u, first.p, first.n);
+            while (ok && cspan_take(&r, "<![CDATA["))
+            {
+              ok = cspan_upto(&r, "]]>", &inner);
+              if (ok)
+              {
+                const Span seg = cspan_on(inner, shape, text);
+                json_put(&u, seg.p, seg.n);
+              }
+            }
+            raw = (Span){u.p ? u.p : "", u.n};
+          }
+          else
+            raw = first;
+        }
+        if (ok)
+          r = cspan_lstrip(r), ok = cspan_take(&r, "</param>");
+        if (ok)
+          *rest = r;
+      }
+      else
+      {
+        Span inner;
+        ok = cspan_upto_before(rest, "</param>", PARAM_OPEN, "</function>", false, &inner);
+        if (ok)
+          raw = cspan_unescape_xml(cspan_on(inner, shape, text), &u, false);
+      }
     }
     if (ok && u.oom)
       oom = true, ok = false;
     if (ok)
     {
       json_puts(&args, seen.n > 1 ? ", " : ""), json_dump_string(&args, key.p, key.n), json_puts(&args, ": ");
-      chat_arg_value(&args, raw.p, raw.n, chat_arg_schema(tools, fn.p, fn.n, key.p, key.n));
+      const Json *root = NULL;
+      const Json *sc = chat_arg_schema_in(tools, fn.p, fn.n, key.p, key.n, &root);
+      chat_arg_value_in(&args, raw.p, raw.n, sc, root);
     }
     free(u.p);
   }
@@ -111,7 +155,7 @@ static bool call(Span *rest, const Json *tools, JsonBuf *calls, const char *shap
                                         : "a tool call's param malformed, unclosed (a param or a CDATA), or repeated");
   }
   json_puts(&args, "}");
-  if (!take_ws(rest, "</function>"))
+  if (!fn_self && !take_ws(rest, "</function>"))
     return free(args.p), osmos_fail(err, "a tool call not closed by </function>");
   if (args.oom)
   {

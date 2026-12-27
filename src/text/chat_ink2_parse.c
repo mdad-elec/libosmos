@@ -22,6 +22,13 @@ long ichat_header(const char *p, size_t n, IchatBlock *kind)
     return ICHAT_HOLD;
   if (!p || !kind)
     return 0;
+  size_t ws = 0;
+  while (ws < n && cspan_is_ws(p[ws]))
+    ws++;
+  if (ws == n)
+    return ICHAT_HOLD;
+  const char *q = p + ws;
+  const size_t rem = n - ws;
   static const struct
   {
     const char *lit;
@@ -29,16 +36,16 @@ long ichat_header(const char *p, size_t n, IchatBlock *kind)
   } heads[] = {{ICHAT_MODEL ICHAT_THINKING, ICHAT_BLOCK_THINKING}, {ICHAT_MODEL ICHAT_TEXT, ICHAT_BLOCK_TEXT}};
   for (size_t i = 0; i < 2; i++)
   {
-    if (cspan_starts_at(p, n, heads[i].lit))
-      return *kind = heads[i].kind, (long)strlen(heads[i].lit);
-    if (cspan_begins(p, n, heads[i].lit))
+    if (cspan_starts_at(q, rem, heads[i].lit))
+      return *kind = heads[i].kind, (long)(ws + strlen(heads[i].lit));
+    if (cspan_begins(q, rem, heads[i].lit))
       return ICHAT_HOLD;
   }
-  if (cspan_starts_at(p, n, ICHAT_EOS) || cspan_begins(p, n, ICHAT_EOS))
-    return cspan_starts_at(p, n, ICHAT_EOS) ? (*kind = ICHAT_BLOCK_END, 0) : ICHAT_HOLD;
-  if (cspan_starts_at(p, n, ICHAT_MODEL) && n > strlen(ICHAT_MODEL)) /* a name: a call's header (or none the model writes) */
-    return *kind = p[strlen(ICHAT_MODEL)] == '<' ? ICHAT_BLOCK_OTHER : ICHAT_BLOCK_CALL, 0;
-  if (cspan_starts_at(p, n, ICHAT_MODEL) || cspan_begins(p, n, ICHAT_MODEL))
+  if (cspan_starts_at(q, rem, ICHAT_EOS) || cspan_begins(q, rem, ICHAT_EOS))
+    return cspan_starts_at(q, rem, ICHAT_EOS) ? (*kind = ICHAT_BLOCK_END, 0) : ICHAT_HOLD;
+  if (cspan_starts_at(q, rem, ICHAT_MODEL) && rem > strlen(ICHAT_MODEL)) /* a name: a call's header (or none the model writes) */
+    return *kind = q[strlen(ICHAT_MODEL)] == '<' ? ICHAT_BLOCK_OTHER : ICHAT_BLOCK_CALL, 0;
+  if (cspan_starts_at(q, rem, ICHAT_MODEL) || cspan_begins(q, rem, ICHAT_MODEL))
     return ICHAT_HOLD;
   return *kind = ICHAT_BLOCK_OTHER, 0;
 }
@@ -56,11 +63,21 @@ static bool special_in(const char *p, size_t n)
   return false;
 }
 
-/* validate and emit one tool call body {"name": ..., "args": {...}} matching header name */
+static Span trim_spaces(Span s)
+{
+  while (s.n && *s.p == ' ')
+    s.p++, s.n--;
+  while (s.n && s.p[s.n - 1] == ' ')
+    s.n--;
+  return s;
+}
+
+/* validate and emit one tool call body {"name": ..., ["args": {...}|null]} matching header name */
 static bool parse_call_json(const char *name, size_t name_n, const char *body, size_t body_n, JsonBuf *calls,
                             size_t *n_calls, bool *oom_out, char err[OSMOS_ERR])
 {
-  if (!chat_name_clean(name, name_n))
+  const Span hn = trim_spaces((Span){name, name_n});
+  if (!chat_name_clean(hn.p, hn.n))
     return osmos_fail(err, "a call's header name holds control chars or '<'/'>'");
   char jerr[OSMOS_ERR] = "";
   Json *v = json_parse_within(body, body_n, CHAT_ARGS_BUDGET, NULL, jerr);
@@ -71,11 +88,16 @@ static bool parse_call_json(const char *name, size_t name_n, const char *body, s
     return osmos_fail(err, "%s", strstr(jerr, "out of memory") ? "out of memory" : "a call's JSON does not parse");
   }
   const Json *nm_v = json_get(v, "name"), *args = json_get(v, "args");
-  if (v->type != JSON_OBJECT || v->n != 2 || !nm_v || nm_v->type != JSON_STRING || !args || args->type != JSON_OBJECT ||
-      nm_v->len != name_n || memcmp(nm_v->s, name, name_n))
+  const Span jn = nm_v && nm_v->type == JSON_STRING ? trim_spaces((Span){nm_v->s, nm_v->len}) : (Span){"", 0};
+  const bool args_ok = !args ? (v->n == 1) : (v->n == 2 && (args->type == JSON_OBJECT || args->type == JSON_NULL));
+  if (v->type != JSON_OBJECT || !nm_v || nm_v->type != JSON_STRING || !args_ok || jn.n != hn.n ||
+      memcmp(jn.p, hn.p, hn.n))
     return json_free(v), osmos_fail(err, "a call's JSON not {name, args} of its header's name");
   JsonBuf a = {0};
-  json_dump(&a, args);
+  if (args && args->type == JSON_OBJECT)
+    json_dump(&a, args);
+  else
+    json_puts(&a, "{}");
   json_free(v);
   if (a.oom)
   {
@@ -84,7 +106,7 @@ static bool parse_call_json(const char *name, size_t name_n, const char *body, s
     return free(a.p), osmos_fail(err, "out of memory");
   }
   json_puts(calls, (*n_calls)++ ? ", " : "");
-  chat_emit_call(calls, name, name_n, a.p, a.n);
+  chat_emit_call(calls, hn.p, hn.n, a.p, a.n);
   free(a.p);
   if (calls->oom && oom_out)
     *oom_out = true;
@@ -106,6 +128,10 @@ bool ichat_parse_shaped(const char *text, const char *shape, size_t len, JsonBuf
   bool ok = true, called = false;
   while (ok && at < end)
   {
+    while (at < end && cspan_is_ws(shape[at]) && cspan_is_ws(text[at]))
+      at++;
+    if (at == end)
+      break;
     if (!cspan_starts_at(shape + at, end - at, ICHAT_MODEL))
     {
       ok = osmos_fail(err, "a block without its header");
@@ -197,6 +223,10 @@ void ichat_loose(const char *text, const char *shape, size_t len, JsonBuf *out)
   }
   while (at < len)
   {
+    while (at < len && cspan_is_ws(shape[at]) && cspan_is_ws(text[at]))
+      at++;
+    if (at >= len)
+      break;
     IchatBlock kind;
     const long h = ichat_header(shape + at, len - at, &kind);
     if (h > 0 && (kind == ICHAT_BLOCK_THINKING || kind == ICHAT_BLOCK_TEXT))

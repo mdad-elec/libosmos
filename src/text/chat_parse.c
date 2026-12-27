@@ -85,7 +85,11 @@ static bool call(JsonBuf *out, Span name_sh, const Param *ps, size_t np, const c
 {
   if (!cspan_clean(name_sh, chat_refused))
     return chat_fail(err, "a tool call", "a special token in its name");
-  const Span name = cspan_on(name_sh, shape, text);
+  Span name = cspan_on(name_sh, shape, text);
+  while (name.n && *name.p == ' ')
+    name.p++, name.n--;
+  while (name.n && name.p[name.n - 1] == ' ')
+    name.n--;
   if (cspan_has(name, CHAT_IMAGE))
     return chat_fail(err, "a tool call", "the image placeholder in its name");
   JsonBuf q = {0};
@@ -242,6 +246,9 @@ bool chat_parse_shaped(const char *text, const char *shape, size_t len, ChatMode
     if (!calls(shape, text, len, &i, &last, &tc, err))
       return free(tc.p), false;
     last = until(shape, len, &i, eos, 1, &rest);
+    Span rrest = cspan_on(rest, shape, text);
+    while (rest.n && cspan_is_ws(*rest.p) && cspan_is_ws(*rrest.p))
+      rest.p++, rest.n--, rrest.p++, rrest.n--;
     if (rest.n)
       return free(tc.p), chat_fail(err, "the completion", "text after its tool calls");
     if (last != 0)

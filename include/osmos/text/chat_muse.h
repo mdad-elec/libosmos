@@ -48,7 +48,9 @@ bool musechat_render_with(const Json *messages, const Json *branch, const Json *
                           const Json *response_format, const Json *bresponse_format, const char *effort, JsonBuf *out,
                           char err[OSMOS_ERR]);
 
-/* Parse completion starting after "<|start|>assistant" through <|eot|> or <|end_of_text|>. */
+/* Parse completion starting after "<|start|>assistant" through <|eot|> or <|end_of_text|>. A call's recipient and
+   invoke name must agree. Either may say a plain tool's name twice ("Read.Read" is Read), unless tools holds that name
+   itself or a namespace Read; any other name is taken as written. */
 bool musechat_parse(const char *text, size_t len, const Json *tools, JsonBuf *out, char err[OSMOS_ERR]);
 bool musechat_parse_shaped(const char *text, const char *shape, size_t len, const Json *tools, JsonBuf *out,
                            char err[OSMOS_ERR]);

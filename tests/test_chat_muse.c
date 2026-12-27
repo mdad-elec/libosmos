@@ -486,6 +486,52 @@ int main(void)
     assert(json_get(args, "n")->type == JSON_INT && !strcmp(json_get(args, "n")->s, "7"));
     json_free(args), json_free(j), free(out.p);
 
+    /* 1b. a plain tool's name said twice is that tool, in the recipient, the invoke or both; not where another tool
+       could be meant, nor where there is no such tool. want: the call's name, or NULL where the parse refuses it */
+    {
+#define PLAIN(n) "{\"type\":\"function\",\"function\":{\"name\":\"" n "\"}}"
+#define SPACE(n, f) "{\"type\":\"namespace\",\"name\":\"" n "\",\"tools\":[{\"name\":\"" f "\"}]}"
+      static const struct
+      {
+        const char *tools, *to, *name, *want;
+      } said[] = {
+          {"[" PLAIN("search") "]", "search", "search.search", "search"},
+          {"[" PLAIN("search") "]", "search.search", "search", "search"},
+          {"[" PLAIN("search") "]", "search.search", "search.search", "search"},
+          {"[" PLAIN("search") "]", "tool", "search.search", "search"},
+          {"[" PLAIN("a.b") "]", "a.b", "a.b.a.b", NULL},
+          {"[" PLAIN("search") "," PLAIN("search.search") "]", "search.search", "search.search", "search.search"},
+          {"[" PLAIN("search") "," PLAIN("search.search") "]", "search", "search.search", NULL},
+          {"[" SPACE("search", "search") "]", "search.search", "search.search", "search.search"},
+          {"[" PLAIN("search") "," SPACE("search", "find") "]", "search", "search.search", NULL},
+          {"[" PLAIN("search") "]", "find.find", "find.find", "find.find"},
+          {"[" PLAIN("search") "]", "search", "search.finder", NULL},
+          {"[" PLAIN("search") "]", "search", "search.search.search", NULL},
+          {"[" PLAIN("search") "]", "search", "search.", NULL},
+      };
+#undef PLAIN
+#undef SPACE
+      for (size_t i = 0; i < sizeof said / sizeof *said; i++)
+      {
+        char buf[512];
+        snprintf(buf, sizeof buf,
+                 " to=%s<|message|><atem:function_calls>\n<atem:invoke name=\"%s\">\n</atem:invoke>\n"
+                 "</atem:function_calls><|eot|>",
+                 said[i].to, said[i].name);
+        Json *given = must_json(said[i].tools);
+        JsonBuf o = {0};
+        const bool ok = musechat_parse(buf, strlen(buf), given, &o, err);
+        assert(ok == (said[i].want != NULL) && (ok || strstr(err, "does not match recipient")));
+        if (ok)
+        {
+          Json *d = must_json(o.p);
+          assert(!strcmp(json_str(json_get(json_get(d, "tool_calls")->item[0], "function"), "name"), said[i].want));
+          json_free(d);
+        }
+        free(o.p), json_free(given);
+      }
+    }
+
     /* 2. musechat_loose_with preserves completed call #1 (schema-typed) when parallel call #2 is truncated */
     const char *trunc_tc =
         " to=self<|message|>plan<|eom|>"
@@ -532,6 +578,93 @@ int main(void)
     assert(musechat_render(img_msgs, NULL, NULL, "low", &out, err));
     assert(strstr(out.p, "<|start|>user<|message|>" MUSECHAT_IMAGE "read<|eot|>") != NULL);
     free(out.p), json_free(img_msgs);
+  }
+  /* 0.38.4: tool.tool must not turn into generic_tool wildcard; literal </atem:parameter> inside value;
+     space-trimmed attrs & &apos;; $ref / allOf / enum / properties / Python bool schema coercion */
+  {
+    char err[OSMOS_ERR] = "";
+    Json *tools = must_json(
+        "[{\"type\":\"function\",\"function\":{\"name\":\"tool\",\"parameters\":{\"type\":\"object\"}}},"
+        "{\"type\":\"function\",\"function\":{\"name\":\"Bash\",\"parameters\":{\"type\":\"object\","
+        "\"$defs\":{\"Cfg\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"integer\"}}},"
+        "\"Loop\":{\"$ref\":\"#/$defs/Loop\"}},"
+        "\"properties\":{\"cmd\":{\"type\":\"string\"},\"cfg\":{\"anyOf\":[{\"$ref\":\"#/$defs/Cfg\"},{\"type\":\"null\"}]},"
+        "\"all\":{\"allOf\":[{\"$ref\":\"#/$defs/Cfg\"}]},\"mode\":{\"enum\":[1,2]},\"flag\":{\"type\":\"boolean\"},"
+        "\"str_bool\":{\"type\":\"string\"},\"opt\":{\"anyOf\":[{\"type\":\"integer\"},{\"type\":\"null\"}]},"
+        "\"bag\":{\"properties\":{\"k\":{\"type\":\"string\"}}},\"arr\":{\"items\":{\"type\":\"integer\"}},"
+        "\"cyc\":{\"$ref\":\"#/$defs/Loop\"}}}}}]");
+
+    /* 1. to=tool.tool must match "tool" only, NOT act as generic to=tool wildcard for Bash */
+    const char *tool_self = " to=tool.tool<|message|><atem:function_calls>\n<atem:invoke name=\"tool\">\n"
+                            "</atem:invoke>\n</atem:function_calls><|eot|>";
+    const char *tool_wild = " to=tool.tool<|message|><atem:function_calls>\n<atem:invoke name=\"Bash\">\n"
+                            "</atem:invoke>\n</atem:function_calls><|eot|>";
+    JsonBuf out = {0};
+    assert(musechat_parse(tool_self, strlen(tool_self), tools, &out, err));
+    Json *j = must_json(out.p);
+    assert(!strcmp(json_str(json_get(json_get(j, "tool_calls")->item[0], "function"), "name"), "tool"));
+    json_free(j), free(out.p);
+    out = (JsonBuf){0};
+    assert(!musechat_parse(tool_wild, strlen(tool_wild), tools, &out, err) && strstr(err, "does not match recipient"));
+    free(out.p);
+
+    /* 2. literal </atem:parameter> inside parameter value + space-trimmed attrs + $ref/allOf/enum/Python bool */
+    const char *hard =
+        " to=Bash <|message|><atem:function_calls>\n"
+        "<atem:invoke name=\" Bash.Bash \" >\n"
+        "<atem:parameter name=\" cmd \" >echo '</atem:parameter>' && true</atem:parameter>\n"
+        "<atem:parameter name=\"cfg\">{\"x\": 9}</atem:parameter>\n"
+        "<atem:parameter name=\"all\">{\"x\": 4}</atem:parameter>\n"
+        "<atem:parameter name=\"mode\">2</atem:parameter>\n"
+        "<atem:parameter name=\"flag\">True</atem:parameter>\n"
+        "<atem:parameter name=\"str_bool\">True</atem:parameter>\n"
+        "<atem:parameter name=\"opt\">None</atem:parameter>\n"
+        "<atem:parameter name=\"bag\">{\"k\": \"v\"}</atem:parameter>\n"
+        "<atem:parameter name=\"arr\">[1, 2]</atem:parameter>\n"
+        "<atem:parameter name=\"cyc\">{\"z\": 1}</atem:parameter>\n"
+        "</atem:invoke>\n</atem:function_calls><|eot|>";
+    out = (JsonBuf){0};
+    assert(musechat_parse(hard, strlen(hard), tools, &out, err));
+    j = must_json(out.p);
+    const Json *fn = json_get(json_get(j, "tool_calls")->item[0], "function");
+    assert(!strcmp(json_str(fn, "name"), "Bash"));
+    Json *args = must_json(json_str(fn, "arguments"));
+    assert(!strcmp(json_str(args, "cmd"), "echo '</atem:parameter>' && true"));
+    assert(json_get(args, "cfg")->type == JSON_OBJECT);
+    assert(json_get(args, "all")->type == JSON_OBJECT);
+    assert(json_get(args, "mode")->type == JSON_INT);
+    assert(json_get(args, "flag")->type == JSON_TRUE);
+    assert(json_get(args, "str_bool")->type == JSON_STRING && !strcmp(json_str(args, "str_bool"), "True"));
+    assert(json_get(args, "opt")->type == JSON_NULL);
+    assert(json_get(args, "bag")->type == JSON_OBJECT);
+    assert(json_get(args, "arr")->type == JSON_ARRAY);
+    assert(json_get(args, "cyc")->type == JSON_STRING);
+    json_free(args), json_free(j), free(out.p);
+
+    /* 3. &apos; entity unescaped in ATEM parameter name; trailing garbage after </atem:parameter> still refused */
+    const char *apos_call = " to=Bash<|message|><atem:function_calls>\n<atem:invoke name=\"Bash\">\n"
+                            "<atem:parameter name=\"a&apos;b\">ok</atem:parameter>\n"
+                            "</atem:invoke>\n</atem:function_calls><|eot|>";
+    out = (JsonBuf){0};
+    assert(musechat_parse(apos_call, strlen(apos_call), tools, &out, err));
+    j = must_json(out.p);
+    args = must_json(json_str(json_get(json_get(j, "tool_calls")->item[0], "function"), "arguments"));
+    assert(!strcmp(json_str(args, "a'b"), "ok"));
+    json_free(args), json_free(j), free(out.p);
+
+    const char *bad_garb = " to=Bash<|message|><atem:function_calls>\n<atem:invoke name=\"Bash\">\n"
+                           "<atem:parameter name=\"cmd\">x</atem:parameter> junk </atem:invoke>\n</atem:function_calls><|eot|>";
+    out = (JsonBuf){0};
+    assert(!musechat_parse(bad_garb, strlen(bad_garb), tools, &out, err) && err[0]);
+    free(out.p);
+
+    /* a forgotten </atem:invoke>: the next call is not the value's */
+    const char *swallow = " to=Bash<|message|><atem:function_calls>\n<atem:invoke name=\"Bash\">\n"
+                          "<atem:parameter name=\"cmd\">ls</atem:parameter>\n<atem:invoke name=\"Bash\">\n"
+                          "<atem:parameter name=\"cmd\">make</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>";
+    out = (JsonBuf){0};
+    assert(!musechat_parse(swallow, strlen(swallow), tools, &out, err) && err[0]);
+    free(out.p), json_free(tools);
   }
   printf("[test_chat_muse] ok\n");
   return 0;

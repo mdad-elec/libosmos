@@ -26,12 +26,12 @@ static bool take_ws(Span *rest, const char *lit)
   return true;
 }
 
-/* one <tool_call> block from rest: its call's JSON into calls */
-static bool call(Span *rest, const Json *tools, JsonBuf *calls, const char *text, const char *shape, bool *oom_out,
-                 char *err)
+/* one <function=name>...</function> inside a <tool_call> block: its call's JSON into calls */
+static bool parse_fn(Span *rest, const Json *tools, JsonBuf *calls, size_t *n_calls, const char *text,
+                     const char *shape, bool *oom_out, char *err)
 {
   Span fn;
-  if (!take_ws(rest, QCHAT_CALL_OPEN) || !take_ws(rest, "<function=") || !cspan_upto(rest, ">", &fn))
+  if (!take_ws(rest, "<function=") || !cspan_upto(rest, ">", &fn))
     return osmos_fail(err, "a tool call's <tool_call><function=name> malformed");
   fn = cspan_on(fn, shape, text);
   while (fn.n && *fn.p == ' ')
@@ -48,9 +48,16 @@ static bool call(Span *rest, const Json *tools, JsonBuf *calls, const char *text
   {
     Span name, raw;
     *rest = cspan_past(r, strlen("<parameter="));
-    bool ok = cspan_upto(rest, ">", &name) && cspan_upto(rest, "</parameter>", &raw);
+    bool ok = cspan_upto(rest, ">", &name) && cspan_upto_before(rest, "</parameter>", "<parameter=", "</function>", false, &raw);
     if (ok)
-      name = cspan_on(name, shape, text), raw = cspan_on(raw, shape, text), ok = qchat_name_ok(name.p, name.n);
+    {
+      name = cspan_on(name, shape, text), raw = cspan_on(raw, shape, text);
+      while (name.n && *name.p == ' ')
+        name.p++, name.n--;
+      while (name.n && name.p[name.n - 1] == ' ')
+        name.n--;
+      ok = qchat_name_ok(name.p, name.n);
+    }
     const int dup = ok ? chat_params_add(&seen, name.p, name.n) : 0;
     if (!ok || dup <= 0)
     {
@@ -64,18 +71,41 @@ static bool call(Span *rest, const Json *tools, JsonBuf *calls, const char *text
     if (raw.n && raw.p[raw.n - 1] == '\n')
       raw.n--;
     json_puts(&args, seen.n > 1 ? ", " : ""), json_dump_string(&args, name.p, name.n), json_puts(&args, ": ");
-    chat_arg_value(&args, raw.p, raw.n, chat_arg_schema(tools, fn.p, fn.n, name.p, name.n));
+    const Json *root = NULL;
+    const Json *sc = chat_arg_schema_in(tools, fn.p, fn.n, name.p, name.n, &root);
+    chat_arg_value_in(&args, raw.p, raw.n, sc, root);
   }
   chat_params_free(&seen);
   json_puts(&args, "}");
-  if (!take_ws(rest, "</function>") || !take_ws(rest, "</tool_call>"))
+  if (!take_ws(rest, "</function>"))
     return free(args.p), osmos_fail(err, "a tool call not closed by </function></tool_call>");
+  json_puts(calls, (*n_calls)++ ? ", " : "");
   chat_emit_call(calls, fn.p, fn.n, args.p, args.n);
   const bool oom = args.oom || calls->oom;
   free(args.p);
   if (oom && oom_out)
     *oom_out = true;
   return !oom || osmos_fail(err, "out of memory");
+}
+
+/* one <tool_call> block from rest (one or more <function=...> calls inside it): its JSON into calls */
+static bool call(Span *rest, const Json *tools, JsonBuf *calls, size_t *n_calls, const char *text, const char *shape,
+                 bool *oom_out, char *err)
+{
+  if (!take_ws(rest, QCHAT_CALL_OPEN))
+    return osmos_fail(err, "a tool call's <tool_call><function=name> malformed");
+  size_t nf = 0;
+  while (cspan_starts(cspan_lstrip(*rest), "<function="))
+  {
+    if (!parse_fn(rest, tools, calls, n_calls, text, shape, oom_out, err))
+      return false;
+    nf++;
+  }
+  if (!nf)
+    return osmos_fail(err, "a tool call's <tool_call><function=name> malformed");
+  if (!take_ws(rest, "</tool_call>"))
+    return osmos_fail(err, "a tool call not closed by </function></tool_call>");
+  return true;
 }
 
 bool qchat_parse_with_refused(const char *text, const char *shape, size_t len, ChatMode mode, const Json *tools,
@@ -106,12 +136,10 @@ bool qchat_parse_with_refused(const char *text, const char *shape, size_t len, C
   reasoning = reasoning.n ? cspan_on(qchat_trim(reasoning), shape, text) : (Span){"", 0};
   JsonBuf calls = {0};
   json_puts(&calls, "[");
-  for (size_t k = 0; cspan_lstrip(rest).n; k++)
-  {
-    json_puts(&calls, k ? ", " : "");
-    if (!call(&rest, tools && tools->type == JSON_ARRAY ? tools : NULL, &calls, text, shape, NULL, err))
+  size_t n_calls = 0;
+  while (cspan_lstrip(rest).n)
+    if (!call(&rest, tools && tools->type == JSON_ARRAY ? tools : NULL, &calls, &n_calls, text, shape, NULL, err))
       return free(calls.p), false;
-  }
   json_puts(&calls, "]");
   chat_emit_assistant(out, content.p, content.n, reasoning.p, reasoning.n, calls.p, calls.n);
   const bool oom = calls.oom || out->oom;
@@ -172,8 +200,9 @@ void qchat_loose_with_refused(const char *text, const char *shape, size_t len, C
   {
     const Span before = rest;
     JsonBuf one = {0};
+    size_t one_n = 0;
     char ignored[OSMOS_ERR] = "";
-    if (!call(&rest, tl, &one, text, shape, &oom, ignored))
+    if (!call(&rest, tl, &one, &one_n, text, shape, &oom, ignored))
     {
       free(one.p);
       break;

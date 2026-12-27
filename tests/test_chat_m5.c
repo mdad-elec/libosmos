@@ -415,6 +415,18 @@ static void check_parse_and_header(void)
       assert(!m5chat_parse(tek_bad[i], strlen(tek_bad[i]), &out, err) && err[0]);
       free(out.p);
     }
+
+    /* 0.38.4: leading/trailing newline/tab around tool name + empty/[ARGS]null as "{}" */
+    const char *m5_ws = "[TOOL_CALLS]\n\tping\n[ARGS] [TOOL_CALLS]pong[ARGS]null</s>";
+    out = (JsonBuf){0};
+    assert(m5chat_parse(m5_ws, strlen(m5_ws), &out, err));
+    Json *mj = json_parse(out.p, out.n, err);
+    const Json *mtcs = mj ? json_get(mj, "tool_calls") : NULL;
+    assert(mtcs && mtcs->n == 2 && !strcmp(json_str(json_get(mtcs->item[0], "function"), "name"), "ping") &&
+           !strcmp(json_str(json_get(mtcs->item[0], "function"), "arguments"), "{}") &&
+           !strcmp(json_str(json_get(mtcs->item[1], "function"), "name"), "pong") &&
+           !strcmp(json_str(json_get(mtcs->item[1], "function"), "arguments"), "{}"));
+    json_free(mj), free(out.p);
   }
   printf("  parser, shaped defuse, refusals, header classifier, and loose fallback ok\n");
 }

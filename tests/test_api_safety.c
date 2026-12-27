@@ -2906,6 +2906,32 @@ static void test_anthropic_api(void)
     assert(!dialect_prompt_opened_think(ds, tok, sys_only_ids, 3));
     tokenizer_destroy(tok);
   }
+  /* 8) loop_read includes DeepSeek "namespace" in call identity so ns1::f != ns2::f */
+  {
+    const char *ns_diff =
+        "[{\"role\":\"user\",\"content\":\"go\"},"
+        "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"namespace\":\"ns1\","
+        "\"function\":{\"name\":\"search\",\"arguments\":\"{\\\"q\\\":\\\"a\\\"}\"}}]},"
+        "{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"r\"},"
+        "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c2\",\"namespace\":\"ns2\","
+        "\"function\":{\"name\":\"search\",\"arguments\":\"{\\\"q\\\":\\\"a\\\"}\"}}]},"
+        "{\"role\":\"tool\",\"tool_call_id\":\"c2\",\"content\":\"r\"}]";
+    const char *ns_same =
+        "[{\"role\":\"user\",\"content\":\"go\"},"
+        "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"namespace\":\"ns1\","
+        "\"function\":{\"name\":\"search\",\"arguments\":\"{\\\"q\\\":\\\"a\\\"}\"}}]},"
+        "{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"r\"},"
+        "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c2\",\"namespace\":\"ns1\","
+        "\"function\":{\"name\":\"search\",\"arguments\":\"{\\\"q\\\":\\\"a\\\"}\"}}]},"
+        "{\"role\":\"tool\",\"tool_call_id\":\"c2\",\"content\":\"r\"}]";
+    Json *m1 = json_parse(ns_diff, strlen(ns_diff), err), *m2 = json_parse(ns_same, strlen(ns_same), err);
+    Loop l1, l2;
+    loop_read(m1, &l1);
+    loop_read(m2, &l2);
+    CHECK(l1.repeat_count == 1 && l1.unchanged_repeats == 1);
+    CHECK(l2.repeat_count == 2 && l2.unchanged_repeats == 2);
+    json_free(m1), json_free(m2);
+  }
   printf("  Anthropic /v1/messages translation, budget-oom safety, prompt-open & error envelopes ok\n");
 }
 

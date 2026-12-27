@@ -275,6 +275,39 @@ int main(void)
       assert(!mchat_parse(mc5_bad[i], strlen(mc5_bad[i]), CHAT_PLAIN, NULL, &b, cerr) && cerr[0]);
       free(b.p);
     }
+
+    /* 0.38.4: CDATA whitespace + split CDATA, literal </param>, space-trimmed param name, self-closing tags, &#39; */
+    const char *mtools_s =
+        "[{\"type\":\"function\",\"function\":{\"name\":\"run\",\"parameters\":{\"type\":\"object\","
+        "\"properties\":{\"days\":{\"type\":\"integer\"},\"cmd\":{\"type\":\"string\"},\"raw\":{\"type\":\"string\"}}}}}]";
+    Json *mtools = json_parse(mtools_s, strlen(mtools_s), err);
+    assert(mtools);
+    const char *mc5_hard =
+        "<function name=\"run\" >\n"
+        "<param name=\" days \" >\n  <![CDATA[7]]>\n</param>\n"
+        "<param name=\"raw\"><![CDATA[a]]]]><![CDATA[>b]]></param>\n"
+        "<param name=\"cmd\">say &#39;hi&#39; &amp; </param> ok</param>\n"
+        "<param name=\"empty\"/>\n"
+        "</function>\n"
+        "<function name=\"ping\" />" MCHAT_EOS;
+    b = (JsonBuf){0};
+    assert(mchat_parse(mc5_hard, strlen(mc5_hard), CHAT_PLAIN, mtools, &b, cerr));
+    msg = json_parse(b.p, b.n, err);
+    tcs = msg ? json_get(msg, "tool_calls") : NULL;
+    assert(tcs && tcs->n == 2 && !strcmp(json_str(json_get(tcs->item[1], "function"), "name"), "ping") &&
+           !strcmp(json_str(json_get(tcs->item[1], "function"), "arguments"), "{}"));
+    arg_o = json_parse(json_str(json_get(tcs->item[0], "function"), "arguments"),
+                       strlen(json_str(json_get(tcs->item[0], "function"), "arguments")), err);
+    assert(arg_o && json_get(arg_o, "days")->type == JSON_INT && !strcmp(json_str(arg_o, "raw"), "a]]>b") &&
+           !strcmp(json_str(arg_o, "cmd"), "say 'hi' & </param> ok") && !strcmp(json_str(arg_o, "empty"), ""));
+    json_free(arg_o), json_free(msg), free(b.p);
+
+    /* a forgotten </function>: the next call is not the value's */
+    const char *swallow = "<function name=\"run\"><param name=\"cmd\">ls</param>"
+                          "<function name=\"run\"><param name=\"cmd\">make</param></function>" MCHAT_EOS;
+    b = (JsonBuf){0};
+    assert(!mchat_parse(swallow, strlen(swallow), CHAT_PLAIN, mtools, &b, cerr) && cerr[0]);
+    free(b.p), json_free(mtools);
   }
   printf("[test_chat_mc5] ok\n");
   return 0;

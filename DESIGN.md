@@ -10566,3 +10566,43 @@ Follow-up hardening and Strix Halo (`gfx1151`) optimization pass on top of PR #1
   with tokens), every scale. Both use two experts of their own weights. Eight kernels made wrong by one line each fail them.
   `test_m5_parity_gpu` covers the engine: close to v0.38.2's goldens, and bit for bit between resident experts (planes) and
   streamed ones (the file's layout), for decode, the drafter and a prompt.
+
+### Muse says a plain tool's name twice: `Read.Read` is `Read` (design + measured, 2026-12-27)
+
+- **The problem.** Given a long tool list, Muse-Glimmer-1.5 often writes a plain tool's call as
+  `to=Bash<|message|>...<atem:invoke name="Bash.Bash">`. The parse wants the recipient and the invoke's name equal, so the
+  turn was a 500 ("ATEM invoke name does not match recipient"). At times it doubles both: that parsed, and the client got a
+  call of a tool it never gave (`Read.Read`). Claude Code retried, then ended the session.
+- **Why.** Not the render: with Claude Code's 12 tools and system prompt, `musechat_render` is byte for byte Meta's
+  template, but for its `Current date` line. Glimmer 1.0's template listed a plain tool as the recipient `Bash.*`, and Meta's
+  own server (pytorch/executorch, `examples/models/muse-glimmer/serving`) still shows the model `lookup` as `lookup.lookup`
+  by default. Its parser calls this "Muse Glimmer 1.0's qualified-name prior"; 1.5's template lists plain names, and the
+  habit shows.
+- **The decision** (`undoubled`, `src/text/chat_muse_parse.c`). Meta's fallback (`tool_parsers/atem.py`, `_parse_calls`): a
+  name that is no tool's, but is a plain tool's said twice, is that tool. Here it is applied to the recipient too, as this
+  parse compares the two. A namespace of that name also keeps it as written (`search.search` could be its function), and a
+  tool with a dot in its name is never doubled, as in Meta's. Every other mismatch is refused as before.
+- **Not taken.** Showing the tools as `Name.Name` and mapping them back, as Meta's server does: no call was misnamed in the
+  30 of 32 requests that finished (2 timed out at 90 s), but the prompt would no longer be the 1.5 template's. A grammar over the names, as
+  llama.cpp: the engine has none. vLLM's wider rule (`Bash.command` and `Bash.` are `Bash`): neither was seen here.
+- **Measured** (Strix Halo, `muse-glimmer-1.5`, 4 streams, one request a call, sampled at the pack's temperature 1):
+
+  | valid calls | v0.38.3 | with this |
+  |---|---:|---:|
+  | Claude Code 2.1.358's prompt, 12 tools | 24 of 32 | 32 of 32 |
+  | a one-line system prompt, 12 tools with short descriptions | 62 of 64 | 64 of 64 |
+
+  An earlier run of the first row, on v0.38.2 with the same parser, gave 20 of 32, and 32 of 32 with this. With 2 or 4
+  tools it was not seen (0 of 16, 0 of 64).
+- **Tests.** `test_chat_muse`: 13 pairs of recipient and invoke name, over plain tools, a real `search.search`, a namespace,
+  and names that only look doubled. The change broken in seven ways, one at a time, fails it each time. `test_api`: the three doubled
+  forms through `/v1/chat/completions` (streamed) and `/v1/messages`.
+
+### Cross-dialect tool-call parser, schema coercion & namespace hardening (v0.38.4, 2026-12-27)
+
+- **Why.** Auditing all 9 chat dialects and `osmos-api` after PR #181 turned up a cluster of real-world coding-agent 500s and silent argument corruptions across the XML and JSON tool-call parsers (since `osmos-api` intentionally fails closed with HTTP 500 whenever `finish == "stop"` fails strict parsing):
+  - **Unescaped closing tags in coding-agent tool arguments** (`cspan_upto_before`, `src/text/chat_parse_impl.h`): Muse (`</atem:parameter>`), Qwen/Qwen4/LFM3 (`</parameter>`), and MiniCPM5 (`</param>`) stopped at the first closing tag inside a file-edit/string argument. Scanning O(N) forward for a closing tag followed (after whitespace) by the next parameter open or invoke/function close matches Meta's `atem.py` lookahead without backtracking.
+  - **JSON Schema `$ref` / `allOf` / `enum` / Python literals** (`src/text/chat_args.c`): Pydantic v2 and MCP schemas emit `{"$ref": "#/$defs/..."}`, `anyOf: [$ref, null]`, `allOf`, `enum`/`const`, or `properties`/`items` without a direct `"type"`. `chat_arg_schema_in` now returns the root `parameters` object (ignoring namespace entries) and `allows_in` resolves local JSON Pointer `$ref` (depth <= 8) plus those keywords while preserving vLLM's string-only rule for truly untyped `{}` schemas; Python `True`/`False`/`None` coerce only when `boolean`/`null` is allowed and `string` is not.
+  - **Muse `tool.tool` ordering & attribute whitespace** (`src/text/chat_muse_parse.c`): `generic_tool` (`to=tool`) is evaluated on the raw trimmed recipient before `undoubled()` so a plain tool named `"tool"` called as `to=tool.tool` cannot match unrelated invokes; spaces before `>` and around names plus `&apos;`/`&#39;` are accepted.
+  - **Dialect-specific strictness & corruption fixes**: Qwen/Qwen4/LFM3 multiple `<function=...>` inside one `<tool_call>` + space-trimmed parameter names; Hy4 internal tag whitespace, ws-trimmed/validated names, and consecutive `<tool_calls:...>` blocks; MiniCPM5 whitespace around CDATA (which previously fell through to literal `"<![CDATA[...]]>"` corruption), split CDATA (`]]]]><![CDATA[>`), space-trimmed params, and self-closing `<function/>`/`<param/>`; Inkling-2 space-trimmed names, omitted/`null` `"args"` as `{}`, and inter-block whitespace; Mistral 5 leading/trailing `\n`/`\t` around tool names and empty/`null` `[ARGS]` as `{}`; DeepSeek trailing whitespace before EOS, space-trimmed invoke names, and preserving `"namespace"` (`ns::fn`) in Anthropic `/v1/messages` `tool_use` responses (`tools/api/anthropic.c`) and loop call identity (`tools/api/loop.c`).
+- **Verification.** `make tests`, `make api-test` (289/289 ok, 30 skipped), `make asan`, and `make tsan` all pass with zero warnings, leaks, or data races.

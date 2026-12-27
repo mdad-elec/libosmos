@@ -88,9 +88,10 @@ static bool raw_attr_ok(Span s)
 }
 
 /* Lookup parameter schema across both flat OpenAI tools and Muse namespace tools ("ns.fn") */
-static const Json *muse_arg_schema(const Json *tools, const char *fn, size_t fn_n, const char *param, size_t param_n)
+static const Json *muse_arg_schema(const Json *tools, const char *fn, size_t fn_n, const char *param, size_t param_n,
+                                   const Json **params_out)
 {
-  const Json *s = chat_arg_schema(tools, fn, fn_n, param, param_n);
+  const Json *s = chat_arg_schema_in(tools, fn, fn_n, param, param_n, params_out);
   if (s || !tools || tools->type != JSON_ARRAY)
     return s;
   const char *dot = memchr(fn, '.', fn_n);
@@ -104,16 +105,16 @@ static const Json *muse_arg_schema(const Json *tools, const char *fn, size_t fn_
       continue;
     const Json *nm = json_get(t, "name");
     if (nm && nm->type == JSON_STRING && nm->len == ns_n && !memcmp(nm->s, fn, ns_n))
-      return chat_arg_schema(json_get(t, "tools"), dot + 1, m_n, param, param_n);
+      return chat_arg_schema_in(json_get(t, "tools"), dot + 1, m_n, param, param_n, params_out);
   }
   return NULL;
 }
 
-static void emit_param_val(JsonBuf *args, const char *raw, size_t n, const Json *schema)
+static void emit_param_val(JsonBuf *args, const char *raw, size_t n, const Json *schema, const Json *root)
 {
   if (schema)
   {
-    chat_arg_value(args, raw, n, schema);
+    chat_arg_value_in(args, raw, n, schema, root);
     return;
   }
   /* Without schema: parse JSON arrays/objects (ATEM spec), keep scalars/strings verbatim without stripping spaces */
@@ -132,6 +133,54 @@ static void emit_param_val(JsonBuf *args, const char *raw, size_t n, const Json 
   json_dump_string(args, raw, n);
 }
 
+static Span trim_spaces(Span s)
+{
+  while (s.n && *s.p == ' ')
+    s.p++, s.n--;
+  while (s.n && s.p[s.n - 1] == ' ')
+    s.n--;
+  return s;
+}
+
+/* read attr value up to '"', optional spaces/tabs, and '>' (matches Meta's atem.py _OPEN_RE) */
+static bool take_atem_attr(Span *body, Span *raw_out)
+{
+  const char *q = memchr(body->p, '"', body->n);
+  if (!q)
+    return false;
+  *raw_out = (Span){body->p, (size_t)(q - body->p)};
+  if (!raw_attr_ok(*raw_out))
+    return false;
+  Span rest = cspan_past(*body, raw_out->n + 1);
+  while (rest.n && (*rest.p == ' ' || *rest.p == '\t'))
+    rest.p++, rest.n--;
+  if (!cspan_take(&rest, ">"))
+    return false;
+  *body = rest;
+  return true;
+}
+
+/* a plain tool's name said twice ("Read.Read") is that tool, where no tool or namespace could be meant by it */
+static Span undoubled(const Json *tools, Span name)
+{
+  const size_t half = name.n / 2;
+  if (!half || name.n != 2 * half + 1 || memchr(name.p, '.', name.n) != name.p + half ||
+      memcmp(name.p, name.p + half + 1, half) || !tools || tools->type != JSON_ARRAY)
+    return name;
+  bool plain = false;
+  for (size_t i = 0; i < tools->n; i++)
+  {
+    const Json *t = tools->item[i], *nm = json_get(chat_fn_obj(t), "name");
+    if (!nm || nm->type != JSON_STRING)
+      continue;
+    const bool is_half = nm->len == half && !memcmp(nm->s, name.p, half);
+    if ((is_half && is_jstr(json_get(t, "type"), "namespace")) || (nm->len == name.n && !memcmp(nm->s, name.p, name.n)))
+      return name;
+    plain |= is_half;
+  }
+  return plain ? (Span){name.p, half} : name;
+}
+
 static bool parse_atem_body(Span body, const char *recip, size_t recip_n, const Json *tools, JsonBuf *calls,
                             size_t *n_calls, bool loose, bool *oom_out, char err[OSMOS_ERR])
 {
@@ -147,7 +196,12 @@ static bool parse_atem_body(Span body, const char *recip, size_t recip_n, const 
       return osmos_fail(err, "tool block missing <atem:function_calls> wrapper");
     body.n -= cl_n;
   }
-  const bool generic_tool = recip_n == 4 && !memcmp(recip, "tool", 4);
+  /* check generic "tool" on raw trimmed recipient BEFORE undoubled() so a plain tool named "tool" called as
+     to=tool.tool stays specific to "tool" instead of matching unrelated invokes */
+  Span to = trim_spaces((Span){recip, recip_n});
+  const bool generic_tool = to.n == 4 && !memcmp(to.p, "tool", 4);
+  to = undoubled(tools, to);
+  recip = to.p, recip_n = to.n;
   size_t invoked = 0;
   while (body.n)
   {
@@ -159,10 +213,10 @@ static bool parse_atem_body(Span body, const char *recip, size_t recip_n, const 
     if (!cspan_take(&body, MUSECHAT_INVOKE_OPEN))
       return loose ? (invoked > 0) : osmos_fail(err, "expected <atem:invoke name=\"...\">");
     Span raw_name;
-    if (!cspan_upto(&body, "\">", &raw_name) || !raw_attr_ok(raw_name))
+    if (!take_atem_attr(&body, &raw_name))
       return loose ? (invoked > 0) : osmos_fail(err, "unclosed or malformed <atem:invoke> tag");
     JsonBuf fn_buf = {0};
-    const Span fn = cspan_unescape_xml(raw_name, &fn_buf, true);
+    const Span fn = undoubled(tools, trim_spaces(cspan_unescape_xml(raw_name, &fn_buf, true)));
     if (fn_buf.oom)
     {
       if (oom_out)
@@ -197,13 +251,14 @@ static bool parse_atem_body(Span body, const char *recip, size_t recip_n, const 
         break;
       }
       Span raw_pn, val;
-      if (!cspan_upto(&body, "\">", &raw_pn) || !raw_attr_ok(raw_pn) || !cspan_upto(&body, MUSECHAT_PARAM_CLOSE, &val))
+      if (!take_atem_attr(&body, &raw_pn) ||
+          !cspan_upto_before(&body, MUSECHAT_PARAM_CLOSE, MUSECHAT_PARAM_OPEN, MUSECHAT_INVOKE_CLOSE, loose, &val))
       {
         ok = osmos_fail(err, "malformed or unclosed <atem:parameter>");
         break;
       }
       JsonBuf pn_buf = {0};
-      const Span pn = cspan_unescape_xml(raw_pn, &pn_buf, true);
+      const Span pn = trim_spaces(cspan_unescape_xml(raw_pn, &pn_buf, true));
       if (pn_buf.oom)
         oom = true, ok = osmos_fail(err, "out of memory");
       else if (!pn.n)
@@ -223,7 +278,9 @@ static bool parse_atem_body(Span body, const char *recip, size_t recip_n, const 
             json_puts(&args, ", ");
           json_dump_string(&args, pn.p, pn.n);
           json_puts(&args, ": ");
-          emit_param_val(&args, val.p, val.n, muse_arg_schema(tools, fn.p, fn.n, pn.p, pn.n));
+          const Json *root = NULL;
+          const Json *sc = muse_arg_schema(tools, fn.p, fn.n, pn.p, pn.n, &root);
+          emit_param_val(&args, val.p, val.n, sc, root);
         }
       }
       free(pn_buf.p);

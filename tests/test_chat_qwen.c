@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "chat_test.h"
 #include "osmos/text/chat_qwen.h"
@@ -175,6 +176,88 @@ int main(void)
                     strlen(json_str(json_get(ltcs->item[0], "function"), "arguments")), err);
     assert(sa && json_get(sa, "days")->type == JSON_INT && !strcmp(json_str(sa, "city"), "Paris"));
     json_free(sa), json_free(lj), free(b.p), json_free(tools);
+
+    /* 0.38.4: literal </parameter> in value, multiple <function=...> in one <tool_call>, space-trimmed param name,
+       and $ref + Python boolean coercion */
+    const char *t2s =
+        "[{\"type\":\"function\",\"function\":{\"name\":\"edit\",\"parameters\":{\"type\":\"object\","
+        "\"$defs\":{\"Opt\":{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"integer\"}}}},"
+        "\"properties\":{\"code\":{\"type\":\"string\"},\"opt\":{\"$ref\":\"#/$defs/Opt\"},"
+        "\"dry\":{\"type\":\"boolean\"},\"days\":{\"type\":\"integer\"}}}}}]";
+    Json *t2 = json_parse(t2s, strlen(t2s), err);
+    assert(t2);
+    const char *multi =
+        "<tool_call>\n"
+        "<function=edit>\n"
+        "<parameter= code >\nkeep </parameter> literal\n</parameter>\n"
+        "<parameter=opt>\n{\"n\": 5}\n</parameter>\n"
+        "<parameter=dry>\nFalse\n</parameter>\n"
+        "</function>\n"
+        "<function=edit>\n"
+        "<parameter= days >\n7\n</parameter>\n"
+        "</function>\n"
+        "</tool_call>" QCHAT_EOS;
+    b = (JsonBuf){0};
+    assert(qchat_parse(multi, strlen(multi), CHAT_PLAIN, t2, &b, cerr));
+    Json *mj = json_parse(b.p, b.n, err);
+    const Json *mtcs = mj ? json_get(mj, "tool_calls") : NULL;
+    assert(mtcs && mtcs->n == 2);
+    Json *a0 = json_parse(json_str(json_get(mtcs->item[0], "function"), "arguments"),
+                          strlen(json_str(json_get(mtcs->item[0], "function"), "arguments")), err);
+    Json *a1 = json_parse(json_str(json_get(mtcs->item[1], "function"), "arguments"),
+                          strlen(json_str(json_get(mtcs->item[1], "function"), "arguments")), err);
+    assert(a0 && !strcmp(json_str(a0, "code"), "keep </parameter> literal") &&
+           json_get(a0, "opt")->type == JSON_OBJECT && json_get(a0, "dry")->type == JSON_FALSE);
+    assert(a1 && json_get(a1, "days")->type == JSON_INT);
+    json_free(a0), json_free(a1), json_free(mj), free(b.p);
+
+    /* loose mode keeps multi-function block #1 when block #2 is truncated */
+    const char *multi_trunc =
+        "<tool_call><function=edit><parameter=days>1</parameter></function>"
+        "<function=edit><parameter=days>2</parameter></function></tool_call>\n"
+        "<tool_call><function=edit><parameter=code>cut";
+    b = (JsonBuf){0};
+    qchat_loose(multi_trunc, multi_trunc, strlen(multi_trunc), CHAT_PLAIN, t2, &b);
+    assert(!b.oom);
+    mj = json_parse(b.p, b.n, err);
+    assert(mj && json_get(mj, "tool_calls")->n == 2);
+    json_free(mj), free(b.p);
+
+    /* a value never takes in the parameter or the call after it: past a closing tag it does not end at, an open one
+       leaves the call malformed (</function> forgotten, or text between two parameters) */
+    const char *swallow[] = {
+        "<tool_call>\n<function=edit>\n<parameter=code>\nls\n</parameter>\n</tool_call>\n"
+        "<tool_call>\n<function=edit>\n<parameter=code>\nmake\n</parameter>\n</function>\n</tool_call>" QCHAT_EOS,
+        "<tool_call>\n<function=edit>\n<parameter=code>\nls\n</parameter>\noops\n<parameter=days>\n7\n"
+        "</parameter>\n</function>\n</tool_call>" QCHAT_EOS};
+    for (size_t i = 0; i < sizeof swallow / sizeof *swallow; i++)
+    {
+      b = (JsonBuf){0};
+      assert(!qchat_parse(swallow[i], strlen(swallow[i]), CHAT_PLAIN, t2, &b, cerr) && cerr[0]);
+      free(b.p);
+    }
+    /* an open tag before the literal closing one is the value's */
+    const char *pair = "<tool_call>\n<function=edit>\n<parameter=code>\na <parameter=x>1</parameter> b\n</parameter>\n"
+                       "</function>\n</tool_call>" QCHAT_EOS;
+    b = (JsonBuf){0};
+    assert(qchat_parse(pair, strlen(pair), CHAT_PLAIN, t2, &b, cerr) && strstr(b.p, "a <parameter=x>1</parameter> b"));
+    free(b.p), json_free(t2);
+
+    /* a schema whose alternatives are all itself: looked up in a bounded number of steps, its value a string */
+    enum { ALTS = 100 };
+    JsonBuf alts = {0};
+    json_puts(&alts, "[{\"type\":\"function\",\"function\":{\"name\":\"edit\",\"parameters\":{\"$defs\":{\"E\":{\"anyOf\":[");
+    for (int i = 0; i < ALTS; i++)
+      json_puts(&alts, i ? ",{\"$ref\":\"#/$defs/E\"}" : "{\"$ref\":\"#/$defs/E\"}");
+    json_puts(&alts, "]}},\"properties\":{\"code\":{\"$ref\":\"#/$defs/E\"}}}}}]");
+    Json *wide = json_parse(alts.p, alts.n, err);
+    assert(wide);
+    const char *one = "<tool_call><function=edit><parameter=code>7</parameter></function></tool_call>" QCHAT_EOS;
+    const clock_t t0 = clock();
+    b = (JsonBuf){0};
+    assert(qchat_parse(one, strlen(one), CHAT_PLAIN, wide, &b, cerr) && strstr(b.p, "{\\\"code\\\": \\\"7\\\"}"));
+    assert(clock() - t0 < CLOCKS_PER_SEC); /* (8 s without the bound) */
+    free(b.p), free(alts.p), json_free(wide);
   }
   printf("[test_chat_qwen] ok\n");
   return 0;
