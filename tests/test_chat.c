@@ -360,6 +360,18 @@ int main(void)
       assert(!chat_parse(ds_bad[i], strlen(ds_bad[i]), CHAT_PLAIN, &pb, cerr) && cerr[0]);
       free(pb.p);
     }
+
+    /* 0.38.4: trailing whitespace after </｜DSML｜ calls> before EOS and space-trimmed invoke name */
+    const char *ds_ws =
+        "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\" get_weather \">\n"
+        "<｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n"
+        "</｜DSML｜ invoke>\n</｜DSML｜ calls>\n <｜end▁of▁sentence｜>";
+    JsonBuf pb = {0};
+    assert(chat_parse(ds_ws, strlen(ds_ws), CHAT_PLAIN, &pb, cerr));
+    Json *dj = json_parse(pb.p, pb.n, err);
+    const Json *dtcs = dj ? json_get(dj, "tool_calls") : NULL;
+    assert(dtcs && dtcs->n == 1 && !strcmp(json_str(json_get(dtcs->item[0], "function"), "name"), "get_weather"));
+    json_free(dj), free(pb.p);
   }
   free(b.p);
   printf("  %d chats rendered, %d completions parsed and %d refused as DeepSeek's encoding does\n", renders, parses,

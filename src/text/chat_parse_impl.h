@@ -76,6 +76,31 @@ static inline bool cspan_upto(Span *s, const char *stop, Span *before)
   return true;
 }
 
+/* scan s for `close` whose following non-whitespace begins with `next1` or `next2` (or reaches end when end_ok);
+   sets *before to the bytes preceding `close` and advances *s past `close`. O(N) forward scan, never backtracks. */
+static inline bool cspan_upto_before(Span *s, const char *close, const char *next1, const char *next2, bool end_ok,
+                                     Span *before)
+{
+  const size_t cn = strlen(close);
+  size_t off = 0;
+  while (off + cn <= s->n)
+  {
+    const char *at = memmem(s->p + off, s->n - off, close, cn);
+    if (!at)
+      return false;
+    const size_t pos = (size_t)(at - s->p);
+    const Span after = cspan_lstrip((Span){at + cn, s->n - pos - cn});
+    if ((next1 && cspan_starts(after, next1)) || (next2 && cspan_starts(after, next2)) || (end_ok && !after.n))
+    {
+      *before = (Span){s->p, pos};
+      s->p = at + cn, s->n -= pos + cn;
+      return true;
+    }
+    off = pos + cn;
+  }
+  return false;
+}
+
 /* true iff none of the NULL-terminated refused special tokens appear in s */
 static inline bool cspan_clean(Span s, const char *const *refused)
 {
@@ -85,21 +110,23 @@ static inline bool cspan_clean(Span s, const char *const *refused)
   return true;
 }
 
-/* XML entity unescaping (&lt; &gt; &quot; &amp; + html_apos ? &#39; : &apos;), zero-copy when no '&', bulk-copied */
+/* XML entity unescaping (&lt; &gt; &quot; &apos; &#39; &amp;), zero-copy when no '&', bulk-copied */
 static inline Span cspan_unescape_xml(Span s, JsonBuf *u, bool html_apos)
 {
+  (void)html_apos;
   if (!memchr(s.p, '&', s.n))
     return s;
-  const struct
+  static const struct
   {
     const char *ent;
     size_t len;
     char ch;
-  } map[5] = {
+  } map[6] = {
       {"&lt;", 4, '<'},
       {"&gt;", 4, '>'},
       {"&quot;", 6, '"'},
-      {html_apos ? "&#39;" : "&apos;", html_apos ? 5u : 6u, '\''},
+      {"&apos;", 6, '\''},
+      {"&#39;", 5, '\''},
       {"&amp;", 5, '&'},
   };
   size_t i = 0;
@@ -115,10 +142,10 @@ static inline Span cspan_unescape_xml(Span s, JsonBuf *u, bool html_apos)
     if (at > i)
       json_put(u, s.p + i, at - i);
     size_t e = 0;
-    for (; e < 5; e++)
+    for (; e < 6; e++)
       if (s.n - at >= map[e].len && !memcmp(s.p + at, map[e].ent, map[e].len))
         break;
-    if (e < 5)
+    if (e < 6)
       json_put(u, &map[e].ch, 1), i = at + map[e].len;
     else
       json_put(u, "&", 1), i = at + 1;

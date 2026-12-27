@@ -213,6 +213,24 @@ static bool anth_on_ping(Answer *s)
   return false;
 }
 
+/* dump tool_use name, re-qualifying DeepSeek's {"namespace": "ns", "function": {"name": "fn"}} as "ns::fn" */
+static void anth_dump_call_name(JsonBuf *b, const Json *c, const Json *nm)
+{
+  const Json *ns = json_get(c, "namespace");
+  if (ns && ns->type == JSON_STRING && ns->len)
+  {
+    JsonBuf q = {0};
+    json_put(&q, ns->s, ns->len), json_puts(&q, "::"), json_put(&q, nm->s, nm->len);
+    if (q.oom)
+      b->oom = true;
+    else
+      json_dump_string(b, q.p, q.n);
+    free(q.p);
+  }
+  else
+    json_dump_string(b, nm->s, nm->len);
+}
+
 static void anth_dump_tool_input(JsonBuf *b, const Json *args, size_t budget)
 {
   if (!args || args->type == JSON_NULL)
@@ -274,7 +292,7 @@ static void anth_stream_end(Answer *s, AnthropicStream *as, const Run *r, const 
     json_puts(&as->buf, t);
     json_dump_string(&as->buf, cid->s, cid->len);
     json_puts(&as->buf, ", \"name\": ");
-    json_dump_string(&as->buf, nm->s, nm->len);
+    anth_dump_call_name(&as->buf, c, nm);
     json_puts(&as->buf, ", \"input\": {}}}");
     if (!anth_send_event(s, as, "content_block_start"))
       return;
@@ -365,7 +383,7 @@ static void anth_reply_whole(Answer *s, const Run *r, const Json *m, size_t prom
     json_puts(&b, "{\"type\": \"tool_use\", \"id\": ");
     json_dump_string(&b, cid->s, cid->len);
     json_puts(&b, ", \"name\": ");
-    json_dump_string(&b, nm->s, nm->len);
+    anth_dump_call_name(&b, c, nm);
     json_puts(&b, ", \"input\": ");
     anth_dump_tool_input(&b, args, budget);
     json_puts(&b, "}");

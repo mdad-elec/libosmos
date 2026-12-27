@@ -5991,6 +5991,33 @@ class AnthropicMessagesApi(Served, unittest.TestCase):
         self.assertEqual(st, 200, raw)
         self.assertEqual(json.loads(raw)["content"][-1]["text"], "It is 20C.")
 
+        # DeepSeek namespaced tool (mcp::search) preserves full "mcp::search" on both whole and streamed /v1/messages
+        ns_call = (
+            "plan</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"mcp::search\">\n"
+            "<｜DSML｜ parameter name=\"q\" string=\"true\">osmos</｜DSML｜ parameter>\n"
+            "</｜DSML｜ invoke>\n</｜DSML｜ calls>\n" + EOS
+        )
+        ns_tools = [{"name": "mcp::search", "description": "Search",
+                     "input_schema": {"type": "object", "properties": {"q": {"type": "string"}}}}]
+        self.reply(ns_call)
+        st, _, raw = self.post_path("/v1/messages", {
+            "model": "claude-sonnet-4-6", "max_tokens": 64, "thinking": {"type": "enabled"},
+            "tools": ns_tools, "messages": [{"role": "user", "content": "find osmos"}],
+        })
+        self.assertEqual(st, 200, raw)
+        uses = [(b["name"], b["input"]) for b in json.loads(raw)["content"] if b["type"] == "tool_use"]
+        self.assertEqual(uses, [("mcp::search", {"q": "osmos"})])
+        self.reply(ns_call)
+        st, _, raw = self.post_path("/v1/messages", {
+            "model": "claude-sonnet-4-6", "max_tokens": 64, "stream": True, "thinking": {"type": "enabled"},
+            "tools": ns_tools, "messages": [{"role": "user", "content": "find osmos"}],
+        })
+        self.assertEqual(st, 200, raw)
+        evs = parse_anthropic_sse(raw)
+        ns_starts = [d["content_block"]["name"] for n, d in evs
+                     if n == "content_block_start" and d["content_block"]["type"] == "tool_use"]
+        self.assertEqual(ns_starts, ["mcp::search"])
+
         # Claude Code's own shape: a role:"system" turn in messages, --effort xhigh, ToolSearch's tool_reference result.
         # The turn's prompt is the start of the next request's, so the cache holds across them
         cc = {"model": "claude-opus-5-6", "max_tokens": 64, "thinking": {"type": "adaptive", "display": "omitted"},
@@ -6094,6 +6121,29 @@ class AnthropicMuseApi(Served, unittest.TestCase):
             self.assertEqual(st, 200, raw)
             uses = [(b["name"], b["input"]) for b in json.loads(raw)["content"] if b["type"] == "tool_use"]
             self.assertEqual(uses, [("Read", {"n": 7})], text)
+
+        # literal </atem:parameter> inside argument + $ref object schema coercion through /v1/messages
+        self.reply(
+            " to=Write<|message|><atem:function_calls>\n<atem:invoke name=\"Write.Write\">\n"
+            "<atem:parameter name=\"body\">keep </atem:parameter> literal</atem:parameter>\n"
+            "<atem:parameter name=\"cfg\">{\"k\": 1}</atem:parameter>\n"
+            "</atem:invoke>\n</atem:function_calls><|eot|>"
+        )
+        st, raw = self.post_msg({
+            "model": "claude-sonnet-4-6", "max_tokens": 64,
+            "tools": [{
+                "name": "Write",
+                "input_schema": {
+                    "type": "object",
+                    "$defs": {"Cfg": {"type": "object", "properties": {"k": {"type": "integer"}}}},
+                    "properties": {"body": {"type": "string"}, "cfg": {"$ref": "#/$defs/Cfg"}},
+                },
+            }],
+            "messages": [{"role": "user", "content": "x"}],
+        })
+        self.assertEqual(st, 200, raw)
+        uses = [(b["name"], b["input"]) for b in json.loads(raw)["content"] if b["type"] == "tool_use"]
+        self.assertEqual(uses, [("Write", {"body": "keep </atem:parameter> literal", "cfg": {"k": 1}})])
 
 
 class AnthropicVisionApi(Served, unittest.TestCase):

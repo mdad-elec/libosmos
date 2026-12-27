@@ -216,6 +216,35 @@ int main(void)
     b = (JsonBuf){0};
     assert(!hchat_parse(ws_call, bad_n, false, NULL, &t, &b, cerr) && cerr[0]);
     free(b.p);
+
+    /* 0.38.4: internal tag whitespace, ws-trimmed fn/key, multiple <tool_calls> blocks, $ref/Python bool, bad key */
+    const char *ht_s =
+        "[{\"type\":\"function\",\"function\":{\"name\":\"run\",\"parameters\":{\"type\":\"object\","
+        "\"$defs\":{\"Env\":{\"type\":\"object\"}},"
+        "\"properties\":{\"env\":{\"$ref\":\"#/$defs/Env\"},\"dry\":{\"type\":\"boolean\"}}}}}]";
+    Json *htools = json_parse(ht_s, strlen(ht_s), err);
+    assert(htools);
+    char h2[1024];
+    const size_t h2_n = (size_t)snprintf(
+        h2, sizeof h2, "%s\n  %s\nrun\t%s env %s\n%s{\"A\":1}%s\n%s dry %s%sTrue%s\n%s\n%s\n%s%srun%s%s%s",
+        t.calls, t.call, t.key, t.key_end, t.value, t.value_end, t.key, t.key_end, t.value, t.value_end, t.call_end,
+        t.calls_end, t.calls, t.call, t.call_end, t.calls_end, t.end);
+    b = (JsonBuf){0};
+    assert(hchat_parse(h2, h2_n, false, htools, &t, &b, cerr));
+    j = json_parse(b.p, b.n, err);
+    const Json *tcs = j ? json_get(j, "tool_calls") : NULL;
+    assert(tcs && tcs->n == 2 && !strcmp(json_str(json_get(tcs->item[0], "function"), "name"), "run"));
+    ao = json_parse(json_str(json_get(tcs->item[0], "function"), "arguments"),
+                    strlen(json_str(json_get(tcs->item[0], "function"), "arguments")), err);
+    assert(ao && json_get(ao, "env")->type == JSON_OBJECT && json_get(ao, "dry")->type == JSON_TRUE);
+    json_free(ao), json_free(j), free(b.p);
+
+    /* empty / control-char parameter key still refused */
+    const size_t ek_n = (size_t)snprintf(h2, sizeof h2, "%s%srun%s   %s%s1%s%s%s%s", t.calls, t.call, t.key, t.key_end,
+                                         t.value, t.value_end, t.call_end, t.calls_end, t.end);
+    b = (JsonBuf){0};
+    assert(!hchat_parse(h2, ek_n, false, htools, &t, &b, cerr) && cerr[0]);
+    free(b.p), json_free(htools);
   }
   printf("[test_chat_hy4] ok\n");
   return 0;

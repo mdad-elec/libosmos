@@ -89,9 +89,9 @@ static bool parse_one_call(Span *sp, const char *shape, const char *text, JsonBu
     return osmos_fail(err, "tool call missing " M5CHAT_ARGS);
   const char *at_id = memmem(s.p, (size_t)(at_args - s.p), M5CHAT_CALL_ID, strlen(M5CHAT_CALL_ID));
   Span name_sh = {s.p, (size_t)((at_id ? at_id : at_args) - s.p)};
-  while (name_sh.n && *name_sh.p == ' ')
+  while (name_sh.n && cspan_is_ws(*name_sh.p))
     name_sh.p++, name_sh.n--;
-  while (name_sh.n && name_sh.p[name_sh.n - 1] == ' ')
+  while (name_sh.n && cspan_is_ws(name_sh.p[name_sh.n - 1]))
     name_sh.n--;
   const Span name_tx = cspan_on(name_sh, shape, text);
   if (!name_sh.n || !cspan_clean(name_sh, m5chat_refused) || !m5chat_name_ok(name_tx.p, name_tx.n))
@@ -102,8 +102,24 @@ static bool parse_one_call(Span *sp, const char *shape, const char *text, JsonBu
     if (!cspan_clean(id_sh, m5chat_refused))
       return osmos_fail(err, "invalid tool call id");
   }
-  s = cspan_past(s, (size_t)(at_args - s.p) + strlen(M5CHAT_ARGS));
+  s = cspan_lstrip(cspan_past(s, (size_t)(at_args - s.p) + strlen(M5CHAT_ARGS)));
   const Span arg_src = cspan_on(s, shape, text);
+  /* empty [ARGS] (at EOS or right before next [TOOL_CALLS]) or [ARGS]null: 0-arg call as "{}" */
+  if (!s.n || cspan_starts(s, M5CHAT_CALLS) ||
+      (s.n >= 4 && !memcmp(s.p, "null", 4) && !memcmp(arg_src.p, "null", 4) &&
+       (!cspan_lstrip(cspan_past(s, 4)).n || cspan_starts(cspan_lstrip(cspan_past(s, 4)), M5CHAT_CALLS))))
+  {
+    json_puts(calls, (*n_calls)++ ? ", " : "");
+    chat_emit_call(calls, name_tx.p, name_tx.n, "{}", 2);
+    if (calls->oom)
+    {
+      if (oom_out)
+        *oom_out = true;
+      return osmos_fail(err, "out of memory");
+    }
+    *sp = (!s.n || cspan_starts(s, M5CHAT_CALLS)) ? s : cspan_lstrip(cspan_past(s, 4));
+    return true;
+  }
   const size_t obj_n = scan_json_object(arg_src.p, arg_src.n);
   if (!obj_n)
     return osmos_fail(err, "tool call arguments must be a valid JSON object");

@@ -175,6 +175,52 @@ int main(void)
                     strlen(json_str(json_get(ltcs->item[0], "function"), "arguments")), err);
     assert(sa && json_get(sa, "days")->type == JSON_INT && !strcmp(json_str(sa, "city"), "Paris"));
     json_free(sa), json_free(lj), free(b.p), json_free(tools);
+
+    /* 0.38.4: literal </parameter> in value, multiple <function=...> in one <tool_call>, space-trimmed param name,
+       and $ref + Python boolean coercion */
+    const char *t2s =
+        "[{\"type\":\"function\",\"function\":{\"name\":\"edit\",\"parameters\":{\"type\":\"object\","
+        "\"$defs\":{\"Opt\":{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"integer\"}}}},"
+        "\"properties\":{\"code\":{\"type\":\"string\"},\"opt\":{\"$ref\":\"#/$defs/Opt\"},"
+        "\"dry\":{\"type\":\"boolean\"},\"days\":{\"type\":\"integer\"}}}}}]";
+    Json *t2 = json_parse(t2s, strlen(t2s), err);
+    assert(t2);
+    const char *multi =
+        "<tool_call>\n"
+        "<function=edit>\n"
+        "<parameter= code >\nkeep </parameter> literal\n</parameter>\n"
+        "<parameter=opt>\n{\"n\": 5}\n</parameter>\n"
+        "<parameter=dry>\nFalse\n</parameter>\n"
+        "</function>\n"
+        "<function=edit>\n"
+        "<parameter= days >\n7\n</parameter>\n"
+        "</function>\n"
+        "</tool_call>" QCHAT_EOS;
+    b = (JsonBuf){0};
+    assert(qchat_parse(multi, strlen(multi), CHAT_PLAIN, t2, &b, cerr));
+    Json *mj = json_parse(b.p, b.n, err);
+    const Json *mtcs = mj ? json_get(mj, "tool_calls") : NULL;
+    assert(mtcs && mtcs->n == 2);
+    Json *a0 = json_parse(json_str(json_get(mtcs->item[0], "function"), "arguments"),
+                          strlen(json_str(json_get(mtcs->item[0], "function"), "arguments")), err);
+    Json *a1 = json_parse(json_str(json_get(mtcs->item[1], "function"), "arguments"),
+                          strlen(json_str(json_get(mtcs->item[1], "function"), "arguments")), err);
+    assert(a0 && !strcmp(json_str(a0, "code"), "keep </parameter> literal") &&
+           json_get(a0, "opt")->type == JSON_OBJECT && json_get(a0, "dry")->type == JSON_FALSE);
+    assert(a1 && json_get(a1, "days")->type == JSON_INT);
+    json_free(a0), json_free(a1), json_free(mj), free(b.p);
+
+    /* loose mode keeps multi-function block #1 when block #2 is truncated */
+    const char *multi_trunc =
+        "<tool_call><function=edit><parameter=days>1</parameter></function>"
+        "<function=edit><parameter=days>2</parameter></function></tool_call>\n"
+        "<tool_call><function=edit><parameter=code>cut";
+    b = (JsonBuf){0};
+    qchat_loose(multi_trunc, multi_trunc, strlen(multi_trunc), CHAT_PLAIN, t2, &b);
+    assert(!b.oom);
+    mj = json_parse(b.p, b.n, err);
+    assert(mj && json_get(mj, "tool_calls")->n == 2);
+    json_free(mj), free(b.p), json_free(t2);
   }
   printf("[test_chat_qwen] ok\n");
   return 0;

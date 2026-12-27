@@ -225,6 +225,35 @@ int main(void)
       assert(!ichat_parse(ink_bad[i], strlen(ink_bad[i]), &b, cerr) && cerr[0]);
       free(b.p);
     }
+
+    /* 0.38.4: space-trimmed call names, omitted/null args -> {}, inter-block whitespace in header/parse/loose */
+    const char *ink_ws =
+        "\n" ICHAT_MODEL ICHAT_THINKING "plan" ICHAT_END "\n" ICHAT_MODEL " ping " ICHAT_CALL
+        "{\"name\":\"ping\"}" ICHAT_END "\n" ICHAT_MODEL "pong" ICHAT_CALL
+        "{\"name\":\" pong \",\"args\":null}" ICHAT_END "\n" ICHAT_EOS;
+    assert(ichat_header(" \n", 2, &bk) == ICHAT_HOLD);
+    assert(ichat_header("\n" ICHAT_MODEL ICHAT_THINKING "x", strlen("\n" ICHAT_MODEL ICHAT_THINKING) + 1, &bk) ==
+               (long)(1 + strlen(ICHAT_MODEL ICHAT_THINKING)) &&
+           bk == ICHAT_BLOCK_THINKING);
+    assert(ichat_header("\n" ICHAT_MODEL "ping" ICHAT_CALL, strlen("\n" ICHAT_MODEL "ping" ICHAT_CALL), &bk) == 0 &&
+           bk == ICHAT_BLOCK_CALL);
+    b = (JsonBuf){0};
+    assert(ichat_parse(ink_ws, strlen(ink_ws), &b, cerr));
+    lj = json_parse(b.p, b.n, err);
+    assert(lj && !strcmp(json_str(lj, "reasoning_content"), "plan"));
+    ltcs = json_get(lj, "tool_calls");
+    assert(ltcs && ltcs->n == 2 && !strcmp(json_str(json_get(ltcs->item[0], "function"), "name"), "ping") &&
+           !strcmp(json_str(json_get(ltcs->item[0], "function"), "arguments"), "{}") &&
+           !strcmp(json_str(json_get(ltcs->item[1], "function"), "name"), "pong") &&
+           !strcmp(json_str(json_get(ltcs->item[1], "function"), "arguments"), "{}"));
+    json_free(lj), free(b.p);
+
+    b = (JsonBuf){0};
+    ichat_loose(ink_ws, ink_ws, strlen(ink_ws) - strlen(ICHAT_EOS), &b);
+    assert(!b.oom);
+    lj = json_parse(b.p, b.n, err);
+    assert(lj && json_get(lj, "tool_calls")->n == 2);
+    json_free(lj), free(b.p);
   }
   printf("[test_chat_ink2] ok\n");
   return 0;
