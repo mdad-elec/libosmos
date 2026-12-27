@@ -1,5 +1,47 @@
 # Changelog
 
+## [0.38.5]: Hy4.1-Flash Lossless Decode Optimization Pass (`+6.9%` Plain S=1, `+4.0–4.2%` Multi-Stream Plain, `-217` Launches/Step)
+
+Pushes **AMD Strix Halo (`gfx1151`)** `Hy4.1-flash-INT4` plain and multi-stream decode closer to the LPDDR5X-8000 DRAM ceiling (**`17.01 → 18.19 tok/s` (`+6.9%`, `-3.81 ms/tok`)** standalone S=1 plain, **`18.05 → 19.23 tok/s` (`+6.6%`)** `--q8-dense` S=1 plain, **`33.11 → 33.94 tok/s` (`+2.5%`)** `--q8-dense` S=1 drafted, and monotonic gains across all `S=1/2/4/8` plain & drafted cells) while preserving **100% 0-ULP bit-exact parity** against `v0.38.3`/`v0.38.4` (`plain == drafted`, `S=1 == S=2`, `S=4 == S=8`, zero prefill or cross-pack regressions) and **`0 B` register spills** across all 22 new and modified kernels. Cuts single-stream plain decode from **`1,058` to `841` GPU kernel launches/step** (`-20.5%`).
+
+### Exact Screened Target Head & 2 MiB Expert Pages (`include/osmos/gpu/m5_head.h`, `kernels/m5_head.hip`, `src/hy4/{hip_hy4_head.c,hy4_impl.h,hip_hy4_make.c,hip_hy4_resident.c,hip_hy4_step.c}`)
+
+- **Exact Q4_0-screened LM head for Hy4 (`V = 120,832`):**
+  - Relaxed `m5_head_shape()` from `V % (M5_HEAD_SEEDS * 32) == 0` (`8,192`) to `V % 256 == 0 && V >= 8,192` (`V % M5_HEAD_SEEDS == 0 && V / M5_HEAD_SEEDS >= 32 && V % kThreads == 0`), matching `seed_kernel`'s existing strided slice loop with zero kernel logic changes and supporting Hy4's `V = 120,832` (`256 × 472`).
+  - Added `src/hy4/hip_hy4_head.c` (`hy4_head_make`, `hy4_head_defer`, `hy4_head_need`) on unified memory (`f->is_unified && f->n_stages == 1 && f->whole`), borrowing `f->dfly->head4` when present or building a `Q4_0` copy + exact `m5_head_bounds` within budget, and wired deferred head scoring into `hy4_step_runs` / `hy4_kept` / `hy4_row_logits` (cutting plain S=1 head traffic from `394 MB` Q8_0 to `197 MB` Q4_0 + a handful of rescored rows, 0-ULP identical to the full head).
+- **2 MiB THP backing for resident Hy4 experts (`src/hy4/hip_hy4_resident.c`):**
+  - Enabled `ExpertsSetup.huge_pages` on unified single-stage builds so resident `host_slots` align to 2 MiB boundaries with `MADV_HUGEPAGE`.
+
+### Mixed-Dtype `mv_slabs`, `FP8_128` Tuning & `moe_tail` Fusion (`kernels/{mv.hip,mv_slabs.h,mv_slabs.hip}`, `src/mem/hip_joint.c`, `src/hy4/hip_hy4_moe.c`)
+
+- **Mixed-dtype `mv_slabs` (`FP8_128 + BF16` and `BF16 + F32`) & `gpu_joint` dispatch:**
+  - Extended `slabs::kernel` / `slabs::launch` with a defaulted `TA = kBF16` short-slab type parameter (zero codegen change to existing `m5` / `Q8_0` / `MXFP8` / `BF16` slabs) and added `QTYPE_FP8_128 + QTYPE_BF16` (`cols % 128 == 0`, `n_tok <= 4`; `{1, 4, 8}` at `NT=1`, `{1, 2, 4}` at `NT=2..4`) and `QTYPE_BF16 + QTYPE_F32` (`n == 2`, `n_tok <= 4`; `{1, 8, 4}` at `NT=1`, `{1, 4, 2}` at `NT=2..4`). `n_tok = 5..8` stays on `mv.hip`'s LDS `wide_launch`.
+  - Wired `joint_try_slabs()` into `gpu_joint_flat` and `gpu_joint_run`, fusing `j_attn` (`30` sliding + `11` sparse layers), `j_qb` (`11` sparse layers), and `j_ffn` (`41` MoE layers) into single grid launches (`-93` launches/step).
+  - Fused MoE `routed_up` + `sh_down` into one `mv_slabs` launch in `src/hy4/hip_hy4_moe.c` (`-41` launches/step).
+- **`FP8_128` `NT=1` tuning (`kernels/mv.hip`):**
+  - Under `-O2 -ffp-contract=off` on `gfx1151`: `U=8` for tall `>=8192 × >=2048`, `U=4` for `1024 <= cols <= 8192` (`attn_out` sparse `137.3 → 124.4 us`, `attn_q_b` sliding `76.7 → 75.6 us`), keeping `U=2` for `cols > 8192` (`attn_out` sliding).
+
+### MLA `k_b`, `Q4_128` 3-Block Burst, Prefetched iHC & Small-Op Fusions (`kernels/{hy4.hip,q8.hip}`, `include/osmos/gpu/hy4_ops.h`, `src/hy4/{hip_hy4_layer.c,hip_hy4_moe.c}`)
+
+- **8-lane `k_b` kernel for `nope == 192` (`kernels/hy4.hip`):**
+  - Added `heads_mv_q_cols192_kernel<NT, R>` (`NT=1..4`, `R=2` for `NT<=2`, `R=1` for `NT=3..4`, 100% lane utilization vs 24/32, exact 0-ULP butterfly `(c0 + c2) + (c1 + 0.0f)` + `shfl_xor 4,2,1` + `rope_pair`): `33.9 → 31.8 us` at `NT=1`, `34.6 → 32.3 us` at `NT=2`, and `43.4 → 35.0 us` (`+24%`) at `NT=4`.
+- **`Q4_128` 3-block burst preload for `cols == 1536` (`kernels/q8.hip`):**
+  - Added `gate_up_fused_16_q4_128_1536_kernel` (`W=8`, `osmos_waves_per_eu(8)`, preloading `x` once across both passes and issuing gate's 3 blocks then up's 3 blocks sequentially: `198.5 → 182.5 us`, `202 → 220 GB/s`) and `group_tok_q4_128_1536_kernel` (`W=4`, `osmos_waves_per_eu(12)`: `93.2 → 88.4 us`, `215 → 227 GB/s`), 0-ULP identical to the general kernels.
+- **Prefetched iHC & fused attention/MoE tail ops (`kernels/hy4.hip`, `src/hy4/{hip_hy4_layer.c,hip_hy4_moe.c}`):**
+  - Overlapped `ht` (4 streams) + `norm_w` loads with wave-0 `partial` reduction in `hc_pre_kernel` (`D == 3072`, `hc == 4`, F32 out: `5.75 → 3.22 us/call`, `-44%`) and added direct-`fn` prefetched `rms_hc_post_dot_1tok_kernel` for `n_tok == 1` (`0` dynamic LDS, `0` initial barrier: `9.46 → 6.59 us/call`, `-30%`).
+  - Added `hy4_mla_qnorm_kv_runs` (fusing `ops_rms(q_a_norm)` + `hy4_mla_kv_runs`, `-42` launches/step) and `hy4_gather_sum_swiglu` (fusing `ops_gather_sum(m=16)` + `ops_swiglu`, `-41` launches/step).
+
+### Verification
+
+- **Hy4.1-Flash 0-ULP A/B (`v0.38.3 → v0.38.5`, AMD Strix Halo `gfx1151`, `calib16k.txt[:2048]`):**
+  - Full back-to-back `S=1/2/4/8` (`ab.py` with `--dspark`): `S=1` plain `17.01 → 17.68` (`+3.9%`, cool `18.13 tok/s` / `+6.6%`) | drafted `42.44 → 43.09` (`+1.5%`); `S=2` plain `27.19 → 28.28` (`+4.0%`) | drafted `54.44 → 54.99` (`+1.0%`); `S=4` plain `40.91 → 42.63` (`+4.2%`) | drafted `56.86 → 57.28` (`+0.7%`); `S=8` plain `57.42 → 57.69` (`+0.5%`) | drafted `64.34 → 65.02` (`+1.1%`). All 8 cells 0-ULP `MATCH` (`plain == drafted`, `S=1 == S=2`, `S=4 == S=8`, `v0.38.5 == v0.38.3`).
+  - Standalone `S=1` plain (no `--dspark`, cool): `17.01 → 18.19 tok/s` (`+6.9%`, `58.79 → 54.98 ms/tok`), `P=2048` prefill `809.1 → 809.8 tok/s` (0-ULP `MATCH`).
+  - `--q8-dense` `S=1`: plain `18.05 → 19.23 tok/s` (`+6.6%`), drafted `33.11 → 33.94 tok/s` (`+2.5%`), 0-ULP `MATCH`.
+- **Cross-Pack Non-Regression & Unit Tests:**
+  - `NemoChonk-Nano-95B` (`S=1` & `S=4`, plain & drafted): flat throughput with 0-ULP `MATCH` vs `v0.38.3`.
+  - `0 B` spills across all 22 new/modified kernels (`m5_head.hip`, `mv_slabs.hip`, `q8.hip`, `hy4.hip`).
+  - Host `make tests` and targeted GPU unit tests (`test_m5_head_gpu` incl. `V=120832` & `V=12032`, `test_m5_fuse_gpu` incl. `FP8_128+BF16` & `BF16+F32` slabs, `test_mv_gpu`, `test_q8_gpu`, `test_q8_experts_gpu` 712 steps, `test_hy4_safety_gpu` incl. v0.38.5 ops, `test_hy4_f16_gpu`, `test_decode_run_gpu`) all pass.
+
 ## [0.38.4]: Muse-Glimmer-1.5 Doubled Tool Name Fix (PR #181) & Cross-Dialect Tool-Call Parser Hardening
 
 Fixes Muse-Glimmer-1.5's doubled plain tool names (`Bash.Bash` → `Bash`, PR #181 by `@m-yasir`) that previously returned HTTP 500 on long tool lists (such as Claude Code's 12 tools), and follows up with a cross-dialect tool-call parser, JSON Schema coercion, and Anthropic/loop namespace hardening pass across all 9 chat dialects.
