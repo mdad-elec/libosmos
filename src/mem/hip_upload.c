@@ -297,8 +297,10 @@ bool gpu_narrow_bf16(OsmosLedger *l, const Gguf *g, void **dev, uint32_t *dq_typ
   const size_t idx = (size_t)(t - g->tensors);
   if (t->type != QTYPE_F32 || t->n_dims != 2 || !dev[idx] || dq_type[idx])
     return true;
+  if (t->dims[0] % 8u != 0u) /* CUDA quant::decode<kBF16> uses 16B uint4 loads (8 BF16 elements) */
+    return true;
   const uint64_t to = osmos_dq_bytes(QTYPE_BF16, t->dims[1], t->dims[0]), n = to / QTYPE_BF16_BYTES;
-  if (!to || t->bytes != n * QTYPE_F32_BYTES)
+  if (!to || n > UINT64_MAX / QTYPE_F32_BYTES || t->bytes != n * QTYPE_F32_BYTES)
     return false;
   uint32_t *v = malloc(t->bytes);
   bool ok = v && hipMemcpy(v, dev[idx], t->bytes, hipMemcpyDeviceToHost) == hipSuccess;

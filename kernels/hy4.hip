@@ -86,6 +86,64 @@ __global__ __launch_bounds__(kThreads) void hc_dot_kernel(const float* __restric
   }
 }
 
+// Fast 0-ULP dedicated kernel for Hy4 D == 3072 (12 * kThreads), hc == 4, F32 output: overlaps 4-stream ht + norm_w
+// loads across all 8 waves with wave 0's partial reduction before __syncthreads(), without inflating register usage
+// in the general hc_pre_kernel (used by x16 prefill and other dims).
+template <uint32_t rows>
+__global__ __launch_bounds__(kThreads) void hc_pre_3072_kernel(
+    const float* __restrict__ h, const float* __restrict__ partial, const float* __restrict__ scale,
+    const float* __restrict__ base, float eps, float hc_eps, float magnitude, const float* __restrict__ norm_w,
+    float* __restrict__ x, float* __restrict__ post) {
+  constexpr uint32_t hc = HY4_HC_MAX, dim = 12u * kThreads, len = hc * dim;
+  __shared__ float lds[kThreads];
+  __shared__ float pre[hc];
+  const uint32_t t = blockIdx.x;
+  const float* ht = h + (uint64_t) t * len;
+  if (threadIdx.x < 32) {
+    float a = 0;
+    if (threadIdx.x <= rows) {
+      const float* pt = partial + (uint64_t) t * (rows + 1) * kHcParts + (uint64_t) threadIdx.x * kHcParts;
+      for (uint32_t p = 0; p < kHcParts; p++) a += pt[p];
+    }
+    const float sum_sq = __shfl(a, (int) rows, 32);
+    const float inv = 1.0f / sqrtf(sum_sq / (float) len + eps);
+    if (threadIdx.x < hc)
+      pre[threadIdx.x] = sigmoid(a * inv * scale[0] + base[threadIdx.x]) + hc_eps;
+    else if constexpr (rows == 2 * hc) {
+      if (threadIdx.x < 2 * hc)
+        post[(uint64_t) t * hc + (threadIdx.x - hc)] =
+            magnitude * sigmoid(a * inv * scale[1] + base[threadIdx.x]) + hc_eps;
+    }
+  }
+  float* xt = x + (uint64_t) t * dim;
+  float h0[12], h1[12], h2[12], h3[12], nw[12];
+#pragma unroll
+  for (uint32_t j = 0; j < 12; j++) {
+    const uint32_t d = threadIdx.x + j * kThreads;
+    h0[j] = ht[d];
+    h1[j] = ht[dim + d];
+    h2[j] = ht[2u * dim + d];
+    h3[j] = ht[3u * dim + d];
+    nw[j] = norm_w[d];
+  }
+  __syncthreads();
+  const float p0 = pre[0], p1 = pre[1], p2 = pre[2], p3 = pre[3];
+  float xs = 0.0f, reg[12];
+#pragma unroll
+  for (uint32_t j = 0; j < 12; j++) {
+    float v = p0 * h0[j];
+    v += p1 * h1[j];
+    v += p2 * h2[j];
+    v += p3 * h3[j];
+    reg[j] = v;
+    xs = fmaf(v, v, xs);
+  }
+  xs = block_sum<kThreads>(xs, lds);
+  const float rn = 1.0f / sqrtf(xs / (float) dim + eps);
+#pragma unroll
+  for (uint32_t j = 0; j < 12; j++) xt[threadIdx.x + j * kThreads] = nw[j] * (reg[j] * rn);
+}
+
 template <uint32_t hc, uint32_t rows>
 __global__ __launch_bounds__(kThreads) void hc_pre_kernel(const float* __restrict__ h, const float* __restrict__ partial,
                                                           const float* __restrict__ scale,
@@ -121,39 +179,6 @@ __global__ __launch_bounds__(kThreads) void hc_pre_kernel(const float* __restric
     }
   }
   float* xt = x ? x + (uint64_t) t * dim : nullptr;
-  // Fast 0-ULP path for Hy4 D == 3072 (12 * kThreads), hc == 4, F32 output: overlap 4-stream ht + norm_w
-  // loads across all 8 waves with wave 0's partial reduction before __syncthreads(), and cache pre[0..3] in regs.
-  if constexpr (hc == 4u) {
-    if (dim == 12u * kThreads && xt && !x16) {
-      float h0[12], h1[12], h2[12], h3[12], nw[12];
-#pragma unroll
-      for (uint32_t j = 0; j < 12; j++) {
-        const uint32_t d = threadIdx.x + j * kThreads;
-        h0[j] = ht[d];
-        h1[j] = ht[dim + d];
-        h2[j] = ht[2u * dim + d];
-        h3[j] = ht[3u * dim + d];
-        nw[j] = norm_w[d];
-      }
-      __syncthreads();
-      const float p0 = pre[0], p1 = pre[1], p2 = pre[2], p3 = pre[3];
-      float xs = 0.0f, reg[12];
-#pragma unroll
-      for (uint32_t j = 0; j < 12; j++) {
-        float v = p0 * h0[j];
-        v += p1 * h1[j];
-        v += p2 * h2[j];
-        v += p3 * h3[j];
-        reg[j] = v;
-        xs = fmaf(v, v, xs);
-      }
-      xs = block_sum<kThreads>(xs, lds);
-      const float rn = 1.0f / sqrtf(xs / (float) dim + eps);
-#pragma unroll
-      for (uint32_t j = 0; j < 12; j++) xt[threadIdx.x + j * kThreads] = nw[j] * (reg[j] * rn);
-      return;
-    }
-  }
   __syncthreads();
   float xs = 0;
   bool over = false;
@@ -2033,6 +2058,15 @@ static bool hc_pre_impl(const float* h, const float* fn, const float* scale, con
       hc_dot_kernel<HY4_HC_MAX><<<dim3(kHcParts, gy), kThreads, HY4_HC_MAX * (len / kHcParts) * 4, s>>>(
           h, fn, len, n_tok, scratch);
     if (!ok()) return false;
+  }
+  if (!x16 && x && dim == 12u * kThreads) {
+    if (rows == 2 * hc)
+      hc_pre_3072_kernel<2 * HY4_HC_MAX><<<n_tok, kThreads, 0, s>>>(
+          h, scratch, scale, base, eps, hc_eps, magnitude, norm_w, x, post);
+    else
+      hc_pre_3072_kernel<HY4_HC_MAX><<<n_tok, kThreads, 0, s>>>(
+          h, scratch, scale, base, eps, hc_eps, magnitude, norm_w, x, nullptr);
+    return ok();
   }
   const uint32_t gx = x16 ? (n_tok + mm::kTile - 1u) / mm::kTile * mm::kTile : n_tok;
   if (rows == 2 * hc)

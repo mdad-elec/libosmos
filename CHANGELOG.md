@@ -39,8 +39,8 @@ Pushes **AMD Strix Halo (`gfx1151`)** `Hy4.1-flash-INT4` plain and multi-stream 
 
 ### DeepSeek: a Decode's Math No Longer Depends on Its Round's Size (`src/ds4/`)
 
-- A decode or verify step of `n_experts / n_used` rows or more (V4.1-Flash: 64) took a prompt's f16 math for the routed experts instead of the lane's int8, so every row of it left the bits it has alone. One to eight drafting streams never reach it (48 rows); a full round of 11 or more does. In the code since `0.5.x`'s split of prompt and decode steps.
-- `fwd_small` now takes every decode step a round can have (`LANE_TOKENS`: `OSMOS_MAX_LANES` x a draft block and its token, 384 rows), the lane's, CPU half's and staging buffers sized to it. A prompt's read is unchanged.
+- A decode or verify step of `n_experts / n_used` rows or more (V4.1-Flash: 64) took a prompt's f16 math for the routed experts instead of the lane's int8, so every row of it left the bits it has alone. Streamed `osmos-serve` caps rounds at `osmos_stream_round_tokens` (63 rows) to keep `b->vocab` compact, so 1–8 drafting streams (<= 48 rows) never hit it, while direct `forward_batch` decode/verify steps of 64+ rows did. In the code since `0.5.x`'s split of prompt and decode steps.
+- `fwd_small` now takes every decode step up to `LANE_TOKENS` (`OSMOS_MAX_LANES` x a draft block and its token, 384 rows), with lane/CPU-half buffers sized to it, sliced discrete-GPU `lane_sync_init` H2D copies (only live `picks`/`nr` slices instead of full `LaneTabs`), lazy F32 `lane_x` allocation when all stage layers run int8 (saving `~47 MiB/GPU` VRAM), and heap-backed lane/stage host scratch (`-252 KiB` stack usage). A prompt's read is unchanged.
 - `test_lane_gpu`: 384 rows a token a step alone, then in rounds of 63, 64, 66, 96 and 384, and 64 and 96 with most experts streamed and the CPU half on - every row's stream bit for bit. The old rule fails it at 64 (64 of 64 rows).
 
 ### Verification

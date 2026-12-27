@@ -93,6 +93,11 @@ bool ds4_stage_ring_create(Ds4StageRing *r, OsmosLedger *ledger, const PoolUnit 
     ds4_stage_ring_destroy(r);
     return osmos_fail(err, "ds4 stage ring: stream/event creation failed");
   }
+  if (!(r->lane_dev = malloc(3ull * LANE_PAIRS * sizeof(void *))))
+  {
+    ds4_stage_ring_destroy(r);
+    return true; /* optional accelerator: degrade cleanly without aborting model load */
+  }
   r->slab_bytes = sb;
   return true;
 }
@@ -126,6 +131,7 @@ void ds4_stage_ring_destroy(Ds4StageRing *r)
         (void)ledger_host_free(r->ledger, r->tab_h[s]);
     }
   }
+  free(r->lane_dev);
   memset(r, 0, sizeof *r);
 }
 
@@ -280,7 +286,7 @@ bool ds4_stage_ring_lane(Ds4StageRing *r, const Ds4StageLaneJob *job, Ds4StageLa
 {
   if (!n_ent)
     return true;
-  if (!r || !job || !cnt || !xrow || !r->slab_bytes || !r->tab_cap)
+  if (!r || !job || !cnt || !xrow || !r->slab_bytes || !r->tab_cap || !r->lane_dev)
     return osmos_fail(err, "ds4 stage lane: invalid arguments");
   const bool need_gu = (mode == DS4_STAGE_LANE_GU || mode == DS4_STAGE_LANE_FULL);
   const bool need_dn = (mode == DS4_STAGE_LANE_DN || mode == DS4_STAGE_LANE_FULL);
@@ -295,7 +301,9 @@ bool ds4_stage_ring_lane(Ds4StageRing *r, const Ds4StageLaneJob *job, Ds4StageLa
   if (!ex_b || ex_b > r->slab_bytes)
     return osmos_fail(err, "ds4 stage lane: expert size exceeds slab capacity");
 
-  const void *dev_g[LANE_PAIRS], *dev_u[LANE_PAIRS], *dev_d[LANE_PAIRS];
+  const void **const dev_g = r->lane_dev;
+  const void **const dev_u = dev_g + LANE_PAIRS;
+  const void **const dev_d = dev_u + LANE_PAIRS;
   /* Stream <= 1-2 experts per slab during decode so copy_st H2D of slab s^1 overlaps compute of slab s instead of
      serializing all decode experts into one giant slab before launching q8_experts. */
   const uint64_t slab_lim = (n_ent >= 2u && r->slab_bytes >= 2ull * ex_b)

@@ -548,6 +548,7 @@ void fwd_stage_destroy_body(Forward *f)
   if (f->xf0)
     f->b.xf = f->xf0, f->b.moe = f->moe0, f->b.mid = f->mid0, f->b.f_post = f->f_post0, f->b.f_comb = f->f_comb0;
   free(f->m_by), free(f->m_row), free(f->m_base), free(f->m_slot0), free(f->m_gidx), free(f->m_hidx);
+  free(f->lane_sc), f->lane_sc = NULL;
   free(f->picks_all), free(f->picks_tmp);
   if (f->sub[0].h)
   {

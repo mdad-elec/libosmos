@@ -84,12 +84,15 @@ typedef struct Ds4StageRing
   uint8_t *tab_h[2];
   uint8_t *tab_d[2];
   uint64_t tab_cap;
+  const void **lane_dev; /* host [3 * LANE_PAIRS] scratch for ds4_stage_ring_lane (avoids 144 KiB stack frame) */
   hipStream_t copy_st;
   hipEvent_t copied[2];
   hipEvent_t used[2];
   bool armed[2];
   uint32_t cur_slot;
 } Ds4StageRing;
+
+typedef struct LaneHostScratch LaneHostScratch;
 
 typedef struct Ds4StageJob
 {
@@ -355,7 +358,8 @@ struct Forward
   float *w4_x_sx, *w4_s2_sx, *w4_moe_sx;
   bool draft_depth; /* DSpark margin-calibrated cost-table depth gating (ForwardOptions' no_draft_depth off) */
   uint8_t *lane_up;
-  void *lane_dev; /* lane_up's device address (mapped: the kernels read the tables where the host wrote them) */
+  void *lane_dev;         /* lane_up's device address (mapped: the kernels read the tables where the host wrote them) */
+  LaneHostScratch *lane_sc; /* host scratch for fwd_lane_experts (avoids ~108 KiB stack frame + per-layer zeroing) */
   float *lane_x, *lane_w; /* a small step's rows' FFN inputs and weights, gathered by expert */
   int8_t *lane_q;         /* the rows' activations to int8 (q8_round), and their blocks' scales (down's input) */
   float *lane_qd;

@@ -91,7 +91,7 @@ bool hy4_head_defer(Hy4Forward *f, uint32_t kept, bool read)
 {
   Hy4Head *h = &f->head;
   const uint32_t cap = hy4_out_type(f) == QTYPE_BF16 ? M5_HEAD_MAX_ROWS : 12u;
-  if (!h->q4 || read || !kept || kept > cap || f->probe || f->tap || g_osmos_calib_tap)
+  if (!h->q4 || read || !kept || kept > cap || f->probe || f->tap || g_osmos_calib_tap || f->pf.on > 1)
     return false;
   h->rows = kept;
   for (uint32_t i = 0; i < kept; i++)
