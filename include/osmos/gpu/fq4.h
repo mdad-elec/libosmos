@@ -1,7 +1,7 @@
 #ifndef OSMOS_GPU_FQ4_H
 #define OSMOS_GPU_FQ4_H
 
-/* Uniform gs=256 fractional INT4 (FQ4) repack & native W4A8 GEMM/GEMV (gfx1151 v_wmma_i32_16x16x16_iu8 + sudot4,
+/* Uniform gs=256 fractional INT4 (FQ4) repack & native W4A8 GEMM/GEMV (gfx1151 v_wmma_i32_16x16x16_iu8,
    CUDA mma.sync.m16n8k32.s32.u8.s8 + __dp4a).
 
    Layout of FQ4 (16-row tiled, 256-column blocks; 136 B/row = 2176 B per 16x256 tile, 128-byte aligned):
@@ -12,13 +12,21 @@
        [2112 .. 2175]: float dm[16]  (per-row effective offset: Q4_K's f16(dmin) * m)
      Dequantized value: w = d[r] * (float)q - dm[r]  (0-ULP identical to uniform Q4_K).
 
+   Packed layout (AMD; Fq4Mat.base != 0): d and dm in one 32-bit word, blocks in pairs so every read stays on its own
+   128 B line. 4224 B per 16x512 pair:
+       [0 .. 2047], [2048 .. 4095]: the even and the odd block's nibbles, as above
+       [4096 .. 4159], [4160 .. 4223]: the even and the odd block's uint32 s[16]
+     s = d's top 10 mantissa bits | (exp(d) - base) << 10 | dm's top 16 mantissa bits << 13 |
+         (exp(dm) - exp(d) + 2) << 29
+     Lossless or not used: fq4_pack_base answers 0 (the wide layout) for a matrix any of whose blocks s cannot hold.
+
    Activation quantization (FQ4_GROUP = 256 elements per group, or per-token):
      a[t, 256b + k] = round_clamp_i8(x[t, 256b + k] / sx[t, b]) in [-127, 127],
      xsum[t, b] = sum_{k=0..255} x[t, 256b + k]  (or sx[t, b] * sum a).
      Dot product:
        y[t, r] = sum_{b=0}^{K/256 - 1} (d[r, b] * sx[t, b] * (float)int32_dot(q[r, b], a[t, b]) - dm[r, b] * xsum[t, b])
-     Because int32_dot is exact integer arithmetic and blocks sum in fixed b = 0..K/256-1 order, M=1 decode (sudot4)
-     and M=2..2048 verify/prefill (v_wmma_i32_16x16x16_iu8) produce 0-ULP identical bits with zero FP16 overflow. */
+     Because int32_dot is exact integer arithmetic and blocks sum in fixed b = 0..K/256-1 order, M=1 decode
+     and M=2..2048 verify/prefill produce 0-ULP identical bits with zero FP16 overflow. */
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -33,11 +41,25 @@ extern "C" {
 #define FQ4_ACT_NUMERICS 2u /* W4A8's arithmetic, in a saved state's identity: raised when its bits change (2: xsum of the
                                quantized activations) */
 #define FQ4_TILE_BYTES 2176u /* 16 * 128 B nibbles + 16 * 8 B (d, dm) */
-#define FQ4_ROW_BYTES_PER_BLK 136u
+#define FQ4_NIBBLE_BYTES 2048u
+#define FQ4_PACKED_PAIR_BYTES 4224u /* 2 * FQ4_NIBBLE_BYTES + 2 * 16 * 4 B (s) */
 #define FQ4_JOINT_MAX 4
 
-#define FQ4_MAT_BYTES(rows, cols) \
-  ((uint64_t)((rows) / FQ4_TILE_ROWS) * (uint64_t)((cols) / FQ4_GROUP) * (uint64_t)FQ4_TILE_BYTES)
+/* An FQ4 matrix as the kernels read it. */
+typedef struct Fq4Mat
+{
+  void *w;
+  uint32_t base; /* 0: the wide layout; else packed, and the biased exponent s counts d's from */
+} Fq4Mat;
+
+/* What fq4_scan_q4k found over a matrix's blocks; start from FQ4_SCAN_INIT. */
+typedef struct Fq4Scan
+{
+  int32_t uniform;       /* every block one (sc, m): FQ4 takes the matrix */
+  int32_t packs;         /* every block's (d, dm) fits s, given a base within reach of all of them */
+  uint32_t e_min, e_max; /* biased exponents of d */
+} Fq4Scan;
+#define FQ4_SCAN_INIT ((Fq4Scan){1, 1, UINT32_MAX, 0u})
 
 /* Quantized activation bundle for n rows of width cols (cols % 256 == 0). */
 typedef struct Fq4Act
@@ -52,18 +74,22 @@ typedef struct Fq4Act
 
 typedef struct Fq4Out
 {
-  const void *w; /* FQ4 matrix [rows, cols] */
+  const Fq4Mat *w; /* [rows, cols] */
   uint32_t rows;
   float *y;
   uint32_t ys;
 } Fq4Out;
 
-/* Check on GPU whether every 256-col block of Q4_K matrix [rows, cols] has uniform (sc, m) across all 8 sub-blocks.
-   Writes 1 to *uniform_out (device int32, caller zero/ones initialized) if uniform, 0 otherwise. */
-bool fq4_check_q4k(const void *q4k, uint32_t rows, uint32_t cols, int32_t *uniform_out, void *stream);
+/* Scan Q4_K matrix [rows, cols] into *out (device-visible, FQ4_SCAN_INIT before the call). */
+bool fq4_scan_q4k(const void *q4k, uint32_t rows, uint32_t cols, Fq4Scan *out, void *stream);
 
-/* Repack uniform Q4_K [rows, cols] (rows % 16 == 0, cols % 256 == 0) into FQ4 at dst (must not alias src). */
-bool fq4_repack_q4k(const void *q4k, uint32_t rows, uint32_t cols, void *dst, void *stream);
+/* The base to pack a scanned matrix of `cols` with, or 0 for the wide layout (always 0 on CUDA). */
+uint32_t fq4_pack_base(const Fq4Scan *scan, uint32_t cols);
+
+uint64_t fq4_mat_bytes(uint32_t base, uint32_t rows, uint32_t cols);
+
+/* Repack uniform Q4_K [rows, cols] (rows % 16 == 0, cols % 256 == 0) into FQ4 at dst->w, in dst->base's layout. */
+bool fq4_repack_q4k(const void *q4k, uint32_t rows, uint32_t cols, const Fq4Mat *dst, void *stream);
 
 /* Quantize F32 x [n, cols] (stride xs) into Fq4Act (per-256-group symmetric int8 + exact F32 group sum). */
 bool fq4_quant_x(const float *x, uint32_t xs, uint32_t n, uint32_t cols, const Fq4Act *act, void *stream);
@@ -83,16 +109,17 @@ bool fq4_post_add_pre(float *h, float *y, const float *w_post, float post_eps, c
 bool fq4_swiglu_quant(const float *gate, const float *up, uint32_t n, uint32_t cols, float *out, const Fq4Act *act,
                       void *stream);
 
-/* W4A8 matrix multiply: y = W * act (0-ULP identical for n = 1 .. 2048 via sudot4 + v_wmma_i32_16x16x16_iu8). */
-bool fq4_mat(const void *w, uint32_t rows, uint32_t cols, const Fq4Act *act, uint32_t n, float *y, uint32_t ys,
+/* W4A8 matrix multiply: y = W * act (0-ULP identical for n = 1 .. 2048). */
+bool fq4_mat(const Fq4Mat *w, uint32_t rows, uint32_t cols, const Fq4Act *act, uint32_t n, float *y, uint32_t ys,
              void *stream);
 
-/* Multi-output W4A8 sharing one act read (e.g. Q+K+V+Gate or Gate+Up). Exact bits of calling fq4_mat per slice. */
+/* Multi-output W4A8 sharing one act read (e.g. Q+K+V+Gate or Gate+Up). Exact bits of calling fq4_mat per slice;
+   slices of both layouts run as a launch each. */
 bool fq4_mat_multi(const Fq4Out *outs, uint32_t n_out, uint32_t cols, const Fq4Act *act, uint32_t n, void *stream);
 
 /* Fused gate + up + SwiGLU directly into Fq4Act (zero intermediate F32 gate/up traffic; 0-ULP exact with
-   fq4_mat(wg) + fq4_mat(wu) + fq4_swiglu_quant). */
-bool fq4_gate_up_swiglu(const void *wg, const void *wu, uint32_t rows, uint32_t cols, const Fq4Act *in_act,
+   fq4_mat(wg) + fq4_mat(wu) + fq4_swiglu_quant). wg and wu in one layout, else refused. */
+bool fq4_gate_up_swiglu(const Fq4Mat *wg, const Fq4Mat *wu, uint32_t rows, uint32_t cols, const Fq4Act *in_act,
                         uint32_t n, const Fq4Act *out_act, void *stream);
 
 /* Muse-Glimmer QK-RMSNorm + optional normal (adjacent-pair) RoPE + hybrid KV cache write (SWA F16 ring or Global

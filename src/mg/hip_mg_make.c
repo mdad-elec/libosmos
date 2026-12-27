@@ -79,28 +79,58 @@ static uint32_t mg_dq_policy(const GgufTensor *t, void *arg)
   return osmos_dq_target_type(c->mode, t->type, t->dims[1], t->dims[0]);
 }
 
-static bool try_repack_one(MgForward *f, const GgufTensor *t, uint32_t rows, uint32_t cols, int32_t *d_unif,
-                           int32_t *h_unif, bool *repacked, char *err)
+enum { MG_LAYER_MATS = 8 }; /* q, k, v, gate, out, ffn_gate, ffn_up, ffn_down */
+
+static MgFq4Want fq4_want(const MgForward *f, const GgufTensor *t, uint32_t rows, uint32_t cols, bool with_next)
 {
-  *repacked = false;
-  if (!t || mg_dq_type(f, t) || t->type != QTYPE_Q4_K || (rows % FQ4_TILE_ROWS) || (cols % FQ4_GROUP))
-    return true;
-  const size_t idx = (size_t)(t - f->w->model->tensors);
-  if (!f->dev[idx])
-    return true;
-  *h_unif = 1;
-  if (!fq4_check_q4k(f->dev[idx], rows, cols, d_unif, f->st) || !gpu_stream_drain(f->st))
-    return osmos_fail(err, "mg: FQ4 uniformity check failed on %s", t->name);
-  if (*h_unif == 0)
-    return true; /* non-uniform Q4_K: keep original Q4_K weight for W4A16 fallback */
-  if (!mg_alloc(&f->bufs, &f->fq4[idx], FQ4_MAT_BYTES(rows, cols)))
-    return gpu_fail_alloc(f->ledger, err, "GPU memory refused (FQ4 repack)");
-  if (!fq4_repack_q4k(f->dev[idx], rows, cols, f->fq4[idx], f->st) || !gpu_stream_drain(f->st))
-    return osmos_fail(err, "mg: FQ4 repack failed on %s", t->name);
-  ledger_free(f->ledger, f->dev[idx]);
-  f->dev[idx] = NULL;
-  f->in_fq4[idx] = true;
-  *repacked = true;
+  const bool asked = t && !mg_dq_type(f, t);
+  return (MgFq4Want){.t = t, .src = asked ? mg_dev(f, t) : NULL, .rows = rows, .cols = cols, .with_next = with_next};
+}
+
+static uint32_t fq4_wants(const MgForward *f, MgFq4Want *out)
+{
+  const MgGeometry *g = &f->w->geo;
+  const uint32_t D = (uint32_t)g->n_embd, ff = (uint32_t)g->n_ff;
+  const uint32_t qdim = (uint32_t)(g->n_heads * g->head_dim), kvdim = (uint32_t)(g->n_kv_heads * g->head_dim);
+  uint32_t n = 0;
+  for (int l = 0; l < g->n_layers; l++)
+  {
+    const MgLayer *L = &f->w->layer[l];
+    out[n++] = fq4_want(f, L->q, qdim, D, false), out[n++] = fq4_want(f, L->k, kvdim, D, false);
+    out[n++] = fq4_want(f, L->v, kvdim, D, false), out[n++] = fq4_want(f, L->gate, qdim, D, false);
+    out[n++] = fq4_want(f, L->out, D, qdim, false), out[n++] = fq4_want(f, L->ffn_gate, ff, D, true);
+    out[n++] = fq4_want(f, L->ffn_up, ff, D, false), out[n++] = fq4_want(f, L->ffn_down, D, ff, false);
+  }
+  /* The output head too if it is uniform Q4_K (stock Muse INT4 uses Q8_0) */
+  out[n++] = fq4_want(f, f->w->output, (uint32_t)g->n_vocab, D, false);
+  return n;
+}
+
+static bool repack_fq4(MgForward *f, char *err)
+{
+  MgFq4Want want[MG_MAX_LAYERS * MG_LAYER_MATS + 1];
+  const uint32_t n = fq4_wants(f, want);
+  if (!mg_fq4_scan(f, want, n, err))
+    return false;
+  for (uint32_t i = 0; i < n; i++)
+  {
+    if (!want[i].uniform)
+      continue; /* non-uniform Q4_K: keep original Q4_K weight for W4A16 fallback */
+    const size_t idx = (size_t)(want[i].t - f->w->model->tensors);
+    if (!mg_fq4_repack(f, &want[i], &f->fq4[idx], err))
+      return false;
+    ledger_free(f->ledger, f->dev[idx]);
+    f->dev[idx] = NULL;
+    f->in_fq4[idx] = true;
+    f->w4a8 = true;
+  }
+  f->all_ffn_fq4 = f->w->geo.n_layers > 0;
+  for (int l = 0; l < f->w->geo.n_layers; l++)
+  {
+    const MgLayer *L = &f->w->layer[l];
+    if (!mg_fq4(f, L->ffn_gate) || !mg_fq4(f, L->ffn_up) || !mg_fq4(f, L->ffn_down))
+      f->all_ffn_fq4 = false;
+  }
   return true;
 }
 
@@ -167,57 +197,8 @@ static bool repack_weights(MgForward *f, bool want_int4, bool no_w4a8, char *err
     f->int4 = any_w4;
     f->all_ffn_w4a4 = all_ffn;
   }
-  if (no_w4a8)
-  {
-    f->w4a8 = false, f->all_ffn_fq4 = false;
-    return true;
-  }
-  int32_t *h_unif = NULL, *d_unif = NULL;
-  if (ledger_host_malloc(f->ledger, (void **)&h_unif, 4u, hipHostMallocMapped | hipHostMallocCoherent) != hipSuccess ||
-      hipHostGetDevicePointer((void **)&d_unif, h_unif, 0) != hipSuccess)
-  {
-    if (h_unif)
-      ledger_host_free(f->ledger, h_unif);
-    return gpu_fail_alloc(f->ledger, err, "mapped host memory refused (FQ4 check)");
-  }
-
-  const uint32_t D = (uint32_t)g->n_embd, ff = (uint32_t)g->n_ff;
-  const uint32_t qdim = (uint32_t)(g->n_heads * g->head_dim), kvdim = (uint32_t)(g->n_kv_heads * g->head_dim);
-  bool any_fq4 = false, all_ffn = g->n_layers > 0, ok = true;
-  for (int l = 0; ok && l < g->n_layers; l++)
-  {
-    const MgLayer *L = &f->w->layer[l];
-    const struct
-    {
-      const GgufTensor *t;
-      uint32_t r, c;
-      bool is_ffn;
-    } mats[] = {
-        {L->q, qdim, D, false},        {L->k, kvdim, D, false},      {L->v, kvdim, D, false},
-        {L->gate, qdim, D, false},     {L->out, D, qdim, false},     {L->ffn_gate, ff, D, true},
-        {L->ffn_up, ff, D, true},      {L->ffn_down, D, ff, true},
-    };
-    for (size_t i = 0; ok && i < sizeof mats / sizeof *mats; i++)
-    {
-      bool rep = false;
-      ok = try_repack_one(f, mats[i].t, mats[i].r, mats[i].c, d_unif, h_unif, &rep, err);
-      if (rep)
-        any_fq4 = true;
-      else if (mats[i].is_ffn)
-        all_ffn = false;
-    }
-  }
-  /* Also repack output head if it is uniform Q4_K (stock Muse INT4 uses Q8_0, so this is a fast skip) */
-  bool out_rep = false;
-  ok = ok && try_repack_one(f, f->w->output, (uint32_t)g->n_vocab, D, d_unif, h_unif, &out_rep, err);
-  ledger_host_free(f->ledger, h_unif);
-  if (!ok)
-    return false;
-  if (out_rep)
-    any_fq4 = true;
-  f->w4a8 = any_fq4;
-  f->all_ffn_fq4 = all_ffn;
-  return true;
+  f->w4a8 = false, f->all_ffn_fq4 = false;
+  return no_w4a8 || repack_fq4(f, err);
 }
 
 static bool adapter_make(MgForward *f, const OsmosAdapter *ad, const OsmosAdapterOverride *ov, char *err)

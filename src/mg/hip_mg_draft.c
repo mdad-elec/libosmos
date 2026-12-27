@@ -139,7 +139,7 @@ static bool h_df_ffn(void *c, const Q4xDflashLayer *L, uint32_t D, uint32_t ff, 
 {
   MgDfAdapter *a = c;
   MgForward *f = a->f;
-  const void *wg = mg_df_fq4(f, L->gate), *wu = mg_df_fq4(f, L->up), *wd = mg_df_fq4(f, L->down);
+  const Fq4Mat *wg = mg_df_fq4(f, L->gate), *wu = mg_df_fq4(f, L->up), *wd = mg_df_fq4(f, L->down);
   if (!wg || !wu || !wd)
     return false;
   if (f->act_d.q && D == f->act_d.cols && n <= f->act_d.cap_rows)
@@ -189,7 +189,7 @@ static bool h_head_ready(void *c, const float *x, uint32_t xs, uint32_t n, float
   MgForward *f = a->f;
   const GgufTensor *t = f->w->output;
   const uint32_t V = (uint32_t)f->w->geo.n_vocab, D = (uint32_t)f->w->geo.n_embd;
-  const void *fw = mg_fq4(f, t);
+  const Fq4Mat *fw = mg_fq4(f, t);
   if (fw)
   {
     if (f->act_d.q && n <= f->act_d.cap_rows)
