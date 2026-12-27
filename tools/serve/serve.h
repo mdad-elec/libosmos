@@ -96,8 +96,9 @@ typedef struct Server
   bool discrete;           /* the GPU has its own VRAM (osmos_discrete); false: a unified APU */
   float resident_frac;   /* expert cache pool room / live expert bytes (0..1; 1.0 when whole) */
   uint32_t window;       /* a drafter seed's window: the positions it reads back from a prompt's end */
-  uint32_t draft_max;    /* a lane's most drafts a round (--draft-max; 0: its drafter's block) */
-  float draft_cum;       /* cumulative draft confidence floor (--draft-cum; 0: engine default) */
+  uint32_t draft_max;       /* a lane's most drafts a round (--draft-max; 0: its drafter's block) */
+  uint32_t draft_max_lanes; /* engine active-lane ceiling above which auto-drafting skips (0: unlimited) */
+  float draft_cum;          /* cumulative draft confidence floor (--draft-cum; 0: engine default) */
   uint32_t kv_pages;       /* cached immutable total KV pages (0: non-pooled) */
   uint32_t kv_page_tokens; /* cached immutable tokens per KV page */
   uint64_t ram_kept;       /* the system's RAM kept free (--fill; FIT_RAM_FREE by default) */

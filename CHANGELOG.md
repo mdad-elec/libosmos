@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.38.5]: CUDA / Blackwell Optimization Pass — DeepSeek V4.1 (`+40–84%`), Hy4.1-Flash (`+82%` S=1 DFly2.1), NemoChonk Nano (`+10.4%` Prefill, `+4–8%` Decode) & Fast VRAM Load (`-91` Kernel Spills)
+## [0.38.6]: CUDA / Blackwell Optimization Pass — DeepSeek V4.1 (`+40–84%`), Hy4.1-Flash (`+82%` S=1 DFly2.1, `321 tok/s` S=8), NemoChonk Nano (`+10.4%` Prefill, `+4–8%` Decode) & Fast VRAM Load (`-91` Kernel Spills)
 
 Dedicated **CUDA / Blackwell (`sm_120`)** performance and register-spill release targeting **DeepSeek V4.1 (`ds4`)**, **Hy4.1-flash-INT4 (`hy4`)**, **NemoChonk-Nano-95B (`m5`)**, and VRAM expert loading, with **zero shared/AMD HIP codegen changes** (all edits strictly guarded by `__CUDACC__`, `osmos_cuda`, `OSMOS_CUDA_UNROLL`, `!__HIP_PLATFORM_AMD__`, or `cuda.mk`-only units), **100% 0-ULP bit-exact parity** (`plain == drafted`, `S=1 == S=4 == S=8`), **0 leaked GPU bytes**, and **`-91` fewer spilling CUDA kernels** (`443 → 352`, `0` new spills).
 
@@ -8,7 +8,7 @@ Dedicated **CUDA / Blackwell (`sm_120`)** performance and register-spill release
   - `osmos-evo-1214-s`: 4K prefill **`1,314.4 → 1,446.0 tok/s` (`+10.0%`)**, plain `S=1` **`32.5 → 45.9 tok/s` (`+41.2%`)**, plain `S=4` **`90.9 → 127.2 agg tok/s` (`+39.9%`)**, DSpark draft `S=1` **`44.0 → 71.2 tok/s` (`+61.8%`)**, DSpark draft `S=4` **`97.7 → 144.6 agg tok/s` (`+48.0%`)**, and load time **`91.6s → 54.8s` (`1.67×` faster)**.
   - `UD-Q2_K_XL` (58.3 GiB VRAM + 78 GiB RAM + NVMe Tier-2): 4K prefill **`683.0 tok/s`**, plain `S=1` **`16.6 → 23.7 tok/s` (`+42.8%`)**, plain `S=4` **`45.9 → 82.1 agg tok/s` (`+78.9%`)**, DSpark draft `S=1` **`19.2 → 30.4 tok/s` (`+58.3%`)**, DSpark draft `S=4` **`51.4 → 94.7 agg tok/s` (`+84.2%` / `1.84×`)** vs `OSMOS_DS4_CPU=0`.
 - **Hy4.1-flash-INT4 (`2× RTX 5090`, `osmos-picks.bin` + DFly2.1):**
-  - 4K prefill **`2,104.2 → 2,295.6 tok/s` (`+9.1%`)**, DFly2.1 draft `S=1` **`56.5 → 103.0 tok/s` (`+82.3%` / `1.82×`)**, `S=4` **`141.8 → 195.8 agg tok/s` (`+38.1%`)**, `S=8` **`223.2 → 254.6 agg tok/s` (`+14.1%`)**, and plain `S=1/4/8` **`70.8 / 196.3 / 323.4 agg tok/s`** (`S=8`: `254.5 → 323.4`, **`+27.1%`**).
+  - 4K prefill **`2,104.2 → 2,295.6 tok/s` (`+9.1%`)**, DFly2.1 draft `S=1` **`56.5 → 103.0 tok/s`** (`104.8` think, **`+82.3%` / `1.82×`**), `S=4` **`141.8 → 195.8 agg tok/s`** (`211.9` think, **`+38.1%`**), `S=6` **`259.3–265.7 agg tok/s`**, `S=8` **`223.2 → 321.1 agg tok/s`** (`321.6` think, **`+43.9%` / `1.44×`** via automatic DFly2.1 skip past 5 active lanes when routed experts spill to RAM; forced DFly2.1 `S=8` `254.6 agg tok/s`), and plain `S=1/4/8` **`70.8 / 196.3 / 323.4 agg tok/s`** (`S=8`: `254.5 → 323.4`, **`+27.1%`**).
 - **NemoChonk-Nano-95B (`M5`):**
   - `MXFP4 2× RTX 5090 --q8-dense`: 4K prefill **`7,470.2 → 8,249.1 tok/s` (`+10.4%`)**, plain `S=1/4/8` **`190.2/543.4/829.4 → 204.0/566.4/864.8 tok/s` (`+7.3%/+4.2%/+4.3%`)**, draft `S=1/4/8` **`315.4/623.0/819.6 → 329.9/632.2/821.5 tok/s` (`+4.6%/+1.5%/+0.2%`)**.
   - `MXFP4 2× RTX 5090` lossless BF16: plain `S=1/4/8` **`+4.3%/+4.0%/+3.4%`** (`159.0 / 511.1 / 793.0 tok/s`), draft `S=1/4/8` **`+3.6%/+2.2%/+0.2%`** (`251.4 / 523.8 / 763.6 tok/s`).
@@ -26,7 +26,10 @@ Dedicated **CUDA / Blackwell (`sm_120`)** performance and register-spill release
 - **DS4 kernel spill elimination & coalesced SMEM HC (`attn_core_latent.h`, `attn_score_dot4.hip`, `attn_kv.hip`, `ops_hc.hip`, `recur*.hip`, `q8_codes.h`):**
   - Eliminated register spills in `attn_kv.o` (`3 → 0`), `recur.o` (`6 → 0`), `recur_v3.o` (`1 → 0`), `attn_score_dot4.o` (`4 → 1`), `ops_hc.o` (`5 → 3`, coalesced SMEM `hc_post_dot_kernel` for `hc <= 4`), and `recur_hc.o` (`3 → 2`); tuned `attn_core_latent.h` (`kSmallDims = 16`, `kSmThreadsSmall = 32`) and added `__ldg(&kIq1sGrid[...])` for CUDA `IQ1_M` decode.
 
-### Hy4.1-Flash-INT4 CUDA & AVX-512 `Q4_128` Auto-Hybrid (`src/hy4/{cuda_hy4_cpu_q4_128.{c,h},hy4_impl.h,hip_hy4_make.c,hip_hy4_moe.c,hip_hy4_mgpu.c,hip_hy4_resident.c,hip_hy4_step.c}`, `cuda.mk`, `kernels/{hy4.hip,mm.hip,ops.hip,q4x_dflash.hip,q8.h,q8.hip,attn_core_mla.h,quant_f16.h}`)
+### Hy4.1-Flash-INT4 CUDA, AVX-512 `Q4_128` Auto-Hybrid & Adaptive Concurrency Draft-Skip (`src/hy4/{cuda_hy4_cpu_q4_128.{c,h},hy4_impl.h,hip_hy4_make.c,hip_hy4_moe.c,hip_hy4_mgpu.c,hip_hy4_resident.c,hip_hy4_step.c}`, `src/run/hip_engine_hy4.c`, `tools/serve/{serve.h,main.c,round_plan.c}`, `cuda.mk`, `kernels/{hy4.hip,mm.hip,ops.hip,q4x_dflash.hip,q8.h,q8.hip,attn_core_mla.h,quant_f16.h}`)
+
+- **Automatic high-concurrency DFly2.1 skip on RAM-spilled CUDA Hy4.1 (`OsmosStats.draft_max_lanes`, `hip_engine_hy4.c`, `round_plan.c`):**
+  - On CUDA when Hy4 routed experts spill to pinned RAM (`hy4_forward_ram_spilled`), sets `draft_max_lanes = 5` (empirical crossover across thinking & non-thinking workloads: DFly2.1 wins `S=1..5`, plain decode wins by `+5.7%` at `S=6` and `+12–27%` at `S=8`). `round_plan_lanes` automatically skips DFly2.1 when active `ANSWERING` lanes exceed the ceiling (preserving DFly2.1 snapshots so drafting seamlessly resumes as concurrency drops), while honoring explicit `--draft-max`, `--draft-cum`, or `OSMOS_HY4_DRAFT_MAX_LANES=0` overrides. Leaves 100%-VRAM GPUs and AMD/HIP (`draft_max_lanes == 0`) untouched.
 
 - **0-ULP bit-exact AVX-512 VNNI `Q4_128` CPU worker pool (`cuda_hy4_cpu_q4_128.{c,h}`, `hip_hy4_make.c`, `hip_hy4_moe.c`):**
   - Added a CUDA-only persistent pthread AVX-512 VNNI worker pool that evaluates pinned-RAM `Q4_128` routed experts in exact 0-ULP GPU reduction order (`4 × 32` Q8_0 sub-blocks per `Q4_128` block, exact `clamped_relu2` + `round_q8` + down dot) in parallel with GPU VRAM experts and shared FFN (opt-out via `OSMOS_HY4_CPU=0`), with asymmetric PCIe link weighting in `hip_hy4_mgpu.c`.

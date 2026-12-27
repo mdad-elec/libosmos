@@ -510,6 +510,15 @@ bool hy4_forward_whole(const Hy4Forward *f)
       return false;
   return true;
 }
+bool hy4_forward_ram_spilled(const Hy4Forward *f)
+{
+  if (!f)
+    return false;
+  for (uint32_t d = 0; d < (f->n_stages ? f->n_stages : 1u); d++)
+    if (f->stages[d] && f->stages[d]->ex.slots != NULL)
+      return true;
+  return false;
+}
 float hy4_forward_resident_frac(const Hy4Forward *f)
 {
   if (!f)

@@ -220,6 +220,20 @@ static void e_stats(const void *p, OsmosStats *s)
   hy4_forward_dq_note(f, s->dense_quant, sizeof s->dense_quant);
   hy4_forward_adapter_note(f, s->adapter, sizeof s->adapter);
   hy4_forward_extra_mem(f, &s->vram_held, &s->ram_held, &s->held, s->devices_note, sizeof s->devices_note);
+#ifndef __HIP_PLATFORM_AMD__
+  if (hy4_dfly_max_drafts(f) && hy4_forward_ram_spilled(f))
+  {
+    const char *env = getenv("OSMOS_HY4_DRAFT_MAX_LANES");
+    if (env && env[0])
+    {
+      char *end = NULL;
+      const unsigned long v = strtoul(env, &end, 10);
+      s->draft_max_lanes = (end && *end == '\0' && v <= OSMOS_MAX_LANES) ? (uint32_t)v : 5u;
+    }
+    else
+      s->draft_max_lanes = 5u;
+  }
+#endif
 }
 
 static bool e_step(void *p, void *const *run, const uint32_t *len, uint32_t runs, const int32_t *tokens, bool read,
