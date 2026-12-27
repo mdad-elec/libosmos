@@ -77,7 +77,9 @@ static inline bool cspan_upto(Span *s, const char *stop, Span *before)
 }
 
 /* scan s for `close` whose following non-whitespace begins with `next1` or `next2` (or reaches end when end_ok);
-   sets *before to the bytes preceding `close` and advances *s past `close`. O(N) forward scan, never backtracks. */
+   sets *before to the bytes preceding `close` and advances *s past `close`. O(N) forward scan, never backtracks.
+   false, too, where next1 (the next value's open tag) stands past a `close` that was no end: the call is malformed
+   there, and taking it as text would run one call with the next one in its value */
 static inline bool cspan_upto_before(Span *s, const char *close, const char *next1, const char *next2, bool end_ok,
                                      Span *before)
 {
@@ -86,7 +88,7 @@ static inline bool cspan_upto_before(Span *s, const char *close, const char *nex
   while (off + cn <= s->n)
   {
     const char *at = memmem(s->p + off, s->n - off, close, cn);
-    if (!at)
+    if (!at || (off && next1 && cspan_has((Span){s->p + off, (size_t)(at - s->p) - off}, next1)))
       return false;
     const size_t pos = (size_t)(at - s->p);
     const Span after = cspan_lstrip((Span){at + cn, s->n - pos - cn});

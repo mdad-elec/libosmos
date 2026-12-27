@@ -16,6 +16,7 @@ Fixes Muse-Glimmer-1.5's doubled plain tool names (`Bash.Bash` → `Bash`, PR #1
   - Resolves local JSON Pointer `$ref` (`#/$defs/...`, `#/definitions/...`, depth-capped at 8 against cycles), `allOf`, `enum`/`const`, and untyped `properties`/`items` schemas across Muse, Hy4, Qwen3.8, Qwen4, LFM3, and MiniCPM5 so Pydantic v2 / FastMCP / MCP object and array arguments are no longer stringified.
   - Coerces Python `True`/`False`/`None` literals when a parameter's schema permits `boolean`/`null` and does not permit `string`.
   - Adds O(N) lookahead-safe `cspan_upto_before()` for unescaped closing tags inside tool-call parameter values and accepts both `&apos;` and `&#39;` XML entities unconditionally.
+  - A value never takes in the parameter or call after it: when a closing tag is forgotten (`</function>`, `</atem:invoke>`), the call is refused as before, not run with the next one's text in its argument. A schema look-up visits at most 4,096 schemas, so alternatives that refer back to themselves cannot hold a request (a 3.3 KB schema took 43 s).
 - **Muse (`chat_muse_parse.c`):**
   - Evaluates generic `to=tool` on the raw trimmed recipient *before* `undoubled()` so a plain tool named `"tool"` called as `to=tool.tool` cannot match unrelated invokes; handles literal `</atem:parameter>` inside parameter values (matching Meta's `atem.py`), space-trimmed attributes, and optional spaces before `>`.
 - **Qwen3.8 / Qwen4 / LFM3 (`chat_qwen_parse.c`):**

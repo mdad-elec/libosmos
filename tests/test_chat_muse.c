@@ -656,6 +656,14 @@ int main(void)
                            "<atem:parameter name=\"cmd\">x</atem:parameter> junk </atem:invoke>\n</atem:function_calls><|eot|>";
     out = (JsonBuf){0};
     assert(!musechat_parse(bad_garb, strlen(bad_garb), tools, &out, err) && err[0]);
+    free(out.p);
+
+    /* a forgotten </atem:invoke>: the next call is not the value's */
+    const char *swallow = " to=Bash<|message|><atem:function_calls>\n<atem:invoke name=\"Bash\">\n"
+                          "<atem:parameter name=\"cmd\">ls</atem:parameter>\n<atem:invoke name=\"Bash\">\n"
+                          "<atem:parameter name=\"cmd\">make</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>";
+    out = (JsonBuf){0};
+    assert(!musechat_parse(swallow, strlen(swallow), tools, &out, err) && err[0]);
     free(out.p), json_free(tools);
   }
   printf("[test_chat_muse] ok\n");

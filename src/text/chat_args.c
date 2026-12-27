@@ -118,15 +118,19 @@ static bool listed(const Json *types, const char *kind, bool *named)
   return false;
 }
 
-static bool allows_in(const Json *schema, const Json *root, const char *kind, int depth, bool *named)
+/* the schemas one look-up visits, at most: alternatives that refer back to themselves are width^depth of them */
+#define SCHEMA_VISITS 4096
+
+static bool allows_in(const Json *schema, const Json *root, const char *kind, int depth, int *visits, bool *named)
 {
-  if (!schema || schema->type != JSON_OBJECT || depth > 8)
+  if (!schema || schema->type != JSON_OBJECT || depth > 8 || *visits <= 0)
     return false;
+  --*visits;
   const Json *ref = json_get(schema, "$ref");
   if (ref)
   {
     const Json *target = resolve_ref(root, ref);
-    if (target && allows_in(target, root, kind, depth + 1, named))
+    if (target && allows_in(target, root, kind, depth + 1, visits, named))
       return true;
   }
   if (listed(json_get(schema, "type"), kind, named))
@@ -136,7 +140,7 @@ static bool allows_in(const Json *schema, const Json *root, const char *kind, in
   {
     const Json *alts = json_get(schema, kComb[a]);
     for (size_t i = 0; alts && alts->type == JSON_ARRAY && i < alts->n; i++)
-      if (allows_in(alts->item[i], root, kind, depth + 1, named))
+      if (allows_in(alts->item[i], root, kind, depth + 1, visits, named))
         return true;
   }
   const Json *en = json_get(schema, "enum");
@@ -174,7 +178,8 @@ static bool allows_in(const Json *schema, const Json *root, const char *kind, in
 static bool allows(const Json *schema, const Json *root, const char *kind)
 {
   bool named = false;
-  if (allows_in(schema, root, kind, 0, &named))
+  int visits = SCHEMA_VISITS;
+  if (allows_in(schema, root, kind, 0, &visits, &named))
     return true;
   return !named && !strcmp(kind, "string");
 }

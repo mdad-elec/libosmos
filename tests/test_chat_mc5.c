@@ -300,7 +300,14 @@ int main(void)
                        strlen(json_str(json_get(tcs->item[0], "function"), "arguments")), err);
     assert(arg_o && json_get(arg_o, "days")->type == JSON_INT && !strcmp(json_str(arg_o, "raw"), "a]]>b") &&
            !strcmp(json_str(arg_o, "cmd"), "say 'hi' & </param> ok") && !strcmp(json_str(arg_o, "empty"), ""));
-    json_free(arg_o), json_free(msg), free(b.p), json_free(mtools);
+    json_free(arg_o), json_free(msg), free(b.p);
+
+    /* a forgotten </function>: the next call is not the value's */
+    const char *swallow = "<function name=\"run\"><param name=\"cmd\">ls</param>"
+                          "<function name=\"run\"><param name=\"cmd\">make</param></function>" MCHAT_EOS;
+    b = (JsonBuf){0};
+    assert(!mchat_parse(swallow, strlen(swallow), CHAT_PLAIN, mtools, &b, cerr) && cerr[0]);
+    free(b.p), json_free(mtools);
   }
   printf("[test_chat_mc5] ok\n");
   return 0;
