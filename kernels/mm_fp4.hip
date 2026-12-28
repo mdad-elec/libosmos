@@ -71,7 +71,9 @@ __global__ void act_kernel(const T* __restrict__ x, uint32_t xs, uint32_t cols, 
     const uint64_t at = (uint64_t) t * xs + b * 16;
     float v[16], amax = 0.0f;
     bool has_nan = isnan(gs);
+#if defined(__CUDACC__)
 #pragma unroll
+#endif
     for (int j = 0; j < 16; j++) {
       v[j] = load(x, at + j);
       has_nan |= isnan(v[j]);
@@ -81,7 +83,9 @@ __global__ void act_kernel(const T* __restrict__ x, uint32_t xs, uint32_t cols, 
     const float sf = has_nan ? 0.0f : rnd::e4m3_value(s) * gs;
     sc[(uint64_t) t * (cols / 16) + b] = (uint8_t) s;
     uint8_t* o = q + (uint64_t) t * (cols / 2) + b * 8;
+#if defined(__CUDACC__)
 #pragma unroll
+#endif
     for (int j = 0; j < 16; j += 2) {
       const float a = sf > 0.0f ? fminf(fmaxf(v[j] / sf, -6.0f), 6.0f) : 0.0f;
       const float c = sf > 0.0f ? fminf(fmaxf(v[j + 1] / sf, -6.0f), 6.0f) : 0.0f;

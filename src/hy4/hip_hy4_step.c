@@ -237,6 +237,10 @@ static bool step(Hy4Forward *f, Hy4Seq *const *seqs, const uint32_t *lens, uint3
   if (!drained)
     drained = gpu_stream_drain(f->st);
   ok = ok && drained;
+#ifndef __HIP_PLATFORM_AMD__
+  if (f->cpu_q4 && !hy4_cpu_q4_wait(f->cpu_q4))
+    ok = false;
+#endif
   if (f->pf.on)
     f->pf.steps++, f->pf.dsteps += read == (f->pf.on > 2), f->pf.tokens += n, f->pf.step_s += osmos_now_s() - pf0;
   if (f->n_stages <= 1u && f->ex.mem && drained)

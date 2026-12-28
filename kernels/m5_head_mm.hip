@@ -1,17 +1,22 @@
 // m5_head.hip's screen where the full head is mm.h's: the scores left are mm's own sums (its f16 rows against the x16,
 // WMMA by WMMA in mm_split's order), so its bits. up to 16 ids x 16 rows a wave at once: what one WMMA holds
+#include <cstdint>
+
+extern "C" {
+#include "osmos/gpu/m5_head.h"
+}
+
+#if !defined(__CUDACC__)
 #include "launch.h"
 #include "m5_head_rows.h"
 #include "mm.h"
 
 extern "C" {
-#include "osmos/gpu/m5_head.h"
 #include "osmos/gpu/mm.h"
 #include "osmos/gpu/quant.h"
 #include "osmos/model/qtype.h"
 }
 
-#if !defined(__CUDACC__)
 namespace {
 
 using launches::ok;

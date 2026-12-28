@@ -295,10 +295,10 @@ Measured on **1× & 2× RTX 5090** (`sm_120`, 32 GB GDDR7 each, CUDA 13.0 + Clan
 | `qwen4-35b-a3b-fp8 --int4` *(v0.38.6)* | 1×5090 | **11,805 tok/s** | 177.3 / 600.4 / **1,114.9 tok/s** | 326.6 / 810.6 / **1,260.4 tok/s** *(DFlash2: 280.6)* |
 | `qwen4-35b-a3b-fp8` *(lossless, v0.38.6)* | 2×5090 | **11,444 tok/s** | 145.7 / 486.2 / **897.0 tok/s** | 266.5 / 685.9 / **1,111.1 tok/s** *(DFlash2: 217.0)* |
 | `nemochonk-nano-liberated --q8-dense` *(v0.38.6)* | 2×5090 | **8,245 tok/s** | 206.6 / 570.9 / **864.1 tok/s** | **329.5** / 631.1 / 817.8 tok/s |
-| `nemochonk-nano-liberated-q1 --kv-q4` *(v0.38.6)* | 1×5090 | **6,693 tok/s** | 207.4 / 557.4 / **831.5 tok/s** | **272.0** / 517.4 / 732.6 tok/s |
+| `nemochonk-nano-liberated-q1 --kv-q4 --q8-dense` *(v0.38.6)* | 1×5090 | **6,693 tok/s** | 207.4 / 557.4 / **831.5 tok/s** | **272.0** / 517.4 / 732.6 tok/s |
 | `nemochonk-nano-liberated` *(lossless BF16, v0.38.6)* | 2×5090 | — | 160.4 / 509.6 / **791.8 tok/s** | 249.7 / 536.0 / **795.9 tok/s** |
 | `muse-glimmer-1.5` *(30B dense, v0.37.1)* | 1×5090 | **6,487 tok/s** | 87.5 / 330.4 / **649.1 tok/s** | 208.4 / 505.1 / **685.2 tok/s** *(984.7 S=16)* |
-| `hy4.1-flash` *(180B lossless INT4†, v0.38.6)* | 2×5090 | **2,294 tok/s** | 76.6 / 203.6 / **332.7 tok/s** | **106.5** / 199.0 / **324.9 tok/s** *(auto-skip >5 lanes)* |
+| `hy4.1-flash` *(180B lossless INT4†, v0.38.6)* | 2×5090 | **2,294 tok/s** | 76.6 / 203.6 / **332.7 tok/s** | **106.5** / 201.1 / **324.9 tok/s** *(auto-skip >5 lanes)* |
 | `nemochonk-nano-liberated` *(lossless, 24T)* | 1×5090 | — | 98.3 / 172.0 / **188.7 tok/s** | **114.0** / 166.3 / 181.6 tok/s |
 | `osmos-evo-1214-s --q5k-dense` *(768B, auto-CPU, v0.38.6)* | 2×5090 | **1,449 tok/s** | 46.1 / **127.4 tok/s** *(S=1/4)* | 71.7 / **143.8 tok/s** *(S=1/4)* |
 | `hy4.1-flash` *(180B lossless INT4†, v0.38.6)* | 1×5090 | — | 57.8 / **133.7 tok/s** *(S=1/4)* | **61.9** / 109.2 tok/s *(S=1/4)* |
@@ -318,7 +318,7 @@ Measured on **1× & 2× RTX 5090** (`sm_120`, 32 GB GDDR7 each, CUDA 13.0 + Clan
 </picture>
 
 <details>
-<summary>Blackwell long-context table (<code>v0.38.6</code>, fresh <code>0 → D</code> prefill &amp; plain decode, <code>reused == 0</code>)</summary>
+<summary>Blackwell long-context table (<code>v0.38.6</code> pre-spill pass, fresh <code>0 → D</code> <code>--no-slots --no-cache-prompt</code>, <code>reused == 0</code>)</summary>
 
 | Pack · Config | GPUs | Prefill `4K / 32K / 128K / 256K / 512K / 1M` (tok/s) | Plain decode `4K / 128K / 256K / 512K / 1M` (tok/s) |
 | --- | --- | ---: | ---: |

@@ -123,7 +123,11 @@ void fwd_cuda_auto_cpu(Forward *f, uint32_t n_stages)
     return;
   char cerr[OSMOS_ERR] = "";
   if (!fwd_cpu_create(f, auto_t, NULL, cerr))
+  {
+    ledger_clear_why(f->ledger);
+    (void)hipGetLastError();
     return;
+  }
   f->lane_threads = auto_t;
   bool stages_ok = true;
   for (uint32_t d = 1; stages_ok && d < n_stages; d++)
@@ -162,6 +166,8 @@ void fwd_cuda_auto_cpu(Forward *f, uint32_t n_stages)
     }
     fwd_cpu_destroy(f);
     f->lane_threads = 0;
+    ledger_clear_why(f->ledger);
+    (void)hipGetLastError();
   }
 }
 #endif

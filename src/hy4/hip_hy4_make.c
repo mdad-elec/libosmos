@@ -515,7 +515,7 @@ bool hy4_forward_ram_spilled(const Hy4Forward *f)
   if (!f)
     return false;
   for (uint32_t d = 0; d < (f->n_stages ? f->n_stages : 1u); d++)
-    if (f->stages[d] && f->stages[d]->ex.slots != NULL)
+    if (f->stages[d] && !f->stages[d]->is_unified && f->stages[d]->ex.slots != NULL)
       return true;
   return false;
 }

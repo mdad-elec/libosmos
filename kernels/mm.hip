@@ -921,7 +921,7 @@ extern "C" bool mm_split(uint32_t type, uint32_t cols, uint32_t* slab, uint32_t*
   };
   switch (type) {
 #define SPLIT(t) \
-  case quant::t: return cols && with_shape<quant::t>(cols, put);
+  case quant::t: return cols && cols % quant::Block<quant::t>::values == 0 && with_shape<quant::t>(cols, put);
     MM_TYPES(SPLIT)
 #undef SPLIT
     default: return false;

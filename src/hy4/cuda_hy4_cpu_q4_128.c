@@ -5,7 +5,12 @@
    - 16-lane fmaf accumulation + exact 16-lane XOR reduction tree ((0+8)+(4+12)) + ...
    - Exact lane_swiglu + cpu_q8_round into L1-packed h_lo/h_hi/h_sum8/h_d with 1 spinning barrier. */
 #define _GNU_SOURCE
+#if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
+static inline void cpu_pause(void) { _mm_pause(); }
+#else
+static inline void cpu_pause(void) { sched_yield(); }
+#endif
 #include <pthread.h>
 #include <sched.h>
 #include <stdbool.h>
@@ -31,15 +36,49 @@ static uint64_t now_ns(void)
   return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
+#if defined(__x86_64__) || defined(_M_X64)
+static bool g_hy4_vnni_ok;
+static void hy4_vnni_probe(void)
+{
+  __builtin_cpu_init();
+  g_hy4_vnni_ok = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512dq") &&
+                  __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512vl") &&
+                  __builtin_cpu_supports("avx512vnni") && __builtin_cpu_supports("fma");
+}
+#endif
+
 bool hy4_cpu_q4_has_vnni(void)
 {
 #if defined(__x86_64__) || defined(_M_X64)
-  return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512dq") &&
-         __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512vl") &&
-         __builtin_cpu_supports("avx512vnni") && __builtin_cpu_supports("fma");
+  static pthread_once_t once = PTHREAD_ONCE_INIT;
+  pthread_once(&once, hy4_vnni_probe);
+  return g_hy4_vnni_ok;
 #else
   return false;
 #endif
+}
+
+/* Exact 32-value Q8 rounding fallback (0-ULP identical to cpu_q8_round and GPU q8::round_wave) when cpu_q8_ready()
+   is unavailable (e.g. Cascade Lake VNNI without VBMI, or scalar test fallback on non-AVX-512 CPUs). */
+static inline void round_sub32_scalar(const float x[32], int8_t q[32], float *d_out)
+{
+  float amax = 0.0f;
+  for (int i = 0; i < 32; i++)
+  {
+    if (isnan(x[i]))
+    {
+      memset(q, 0, 32);
+      *d_out = NAN;
+      return;
+    }
+    const float a = fabsf(x[i]);
+    if (a > amax)
+      amax = a;
+  }
+  const float inv = lane_q8_inv(amax);
+  for (int i = 0; i < 32; i++)
+    q[i] = (int8_t)lane_q8_round(x[i], inv);
+  *d_out = lane_q8_scale(amax);
 }
 
 /* Pack 32 int8 values of sub-block s into 16-byte lo/hi halves and compute 8 * sum(q[0..31]). */
@@ -262,7 +301,7 @@ q4_128_rows_vnni_4(const uint8_t *w, uint32_t cols, uint32_t r0, uint32_t r1, ui
 struct Hy4CpuQ4Pool
 {
   int n_threads;
-  bool use_vnni;
+  bool use_vnni, use_cpu_q8_round;
   pthread_t th[HY4_CPU_Q4_MAX_THREADS];
   uint32_t max_tok, max_rows, dim, ff;
 
@@ -295,7 +334,7 @@ static void barrier(Hy4CpuQ4Pool *p)
     return;
   }
   while (__atomic_load_n(&p->phase, __ATOMIC_ACQUIRE) == ph)
-    _mm_pause();
+    cpu_pause();
 }
 
 static inline void share(int id, int n, uint64_t total, uint64_t *a, uint64_t *b)
@@ -358,11 +397,16 @@ static void run_gate_up_chunk(Hy4CpuQ4Pool *p, const Hy4CpuQ4Expert *e, uint32_t
           h32[i] = lane_swiglu(g_buf[ti][i], u_buf[ti][i], j->lim, sc[ti]);
         int8_t q32[32];
         float d32 = 0.0f;
-        if (!cpu_q8_round(h32, 1u, 32u, 32u, q32, &d32))
+        if (p->use_cpu_q8_round)
         {
-          __atomic_store_n(&p->failed, true, __ATOMIC_RELAXED);
-          return;
+          if (!cpu_q8_round(h32, 1u, 32u, 32u, q32, &d32))
+          {
+            __atomic_store_n(&p->failed, true, __ATOMIC_RELAXED);
+            return;
+          }
         }
+        else
+          round_sub32_scalar(h32, q32, &d32);
         p->h_d[(size_t)row * nblk_f + s] = d32;
         pack_sub32(q32, p->h_lo + (size_t)row * h_stride + (size_t)blk * 64u + (size_t)sub * 16u,
                    p->h_hi + (size_t)row * h_stride + (size_t)blk * 64u + (size_t)sub * 16u,
@@ -462,7 +506,7 @@ static void *worker_main(void *arg)
       }
       if (__atomic_load_n(&p->quit, __ATOMIC_ACQUIRE))
         return NULL;
-      _mm_pause();
+      cpu_pause();
       if ((++spin & 2047u) == 0u)
       {
         const uint64_t now = now_ns();
@@ -538,6 +582,7 @@ Hy4CpuQ4Pool *hy4_cpu_q4_create(int threads, uint32_t max_tok, uint32_t max_rows
     return NULL;
   p->n_threads = threads;
   p->use_vnni = hy4_cpu_q4_has_vnni();
+  p->use_cpu_q8_round = cpu_q8_ready();
   p->max_tok = max_tok, p->max_rows = max_rows, p->dim = dim, p->ff = ff;
   p->all_ok = true;
 
@@ -621,7 +666,7 @@ bool hy4_cpu_q4_wait(Hy4CpuQ4Pool *p)
   {
     if (!__atomic_load_n(&p->busy, __ATOMIC_ACQUIRE))
       return p->all_ok;
-    _mm_pause();
+    cpu_pause();
   }
   pthread_mutex_lock(&p->mu);
   __atomic_fetch_add(&p->waiters, 1, __ATOMIC_SEQ_CST);

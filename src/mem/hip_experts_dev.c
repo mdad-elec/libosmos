@@ -325,6 +325,8 @@ static bool load_vram_slabs(OsmosLedger *ledger, const PoolUnit *units, uint32_t
               ev_armed[cur] = false;
           }
         }
+        if (!h2d_ok && i > i0)
+          fail_u = list[i - 1];
       }
       if (!io_ok || !h2d_ok)
       {

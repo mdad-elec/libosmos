@@ -48,7 +48,7 @@ static bool h_head_ready(void *c, const float *x, uint32_t xs, uint32_t n, float
   if (!f->probe && f->mtp_head && f->mtp_head_rows >= V && xs >= D)
   {
     /* mm at every row count: lanes drafted together are more rows than a lane alone, their bits the same */
-    if (n <= MM_MAX_TOKENS && mm_known(f->mtp_head_type) && mm_fits(f->mtp_head_type, V, D))
+    if (mm_known(f->mtp_head_type) && mm_fits(f->mtp_head_type, V, D))
       return mm_tokens(f->mtp_head_type, f->mtp_head, V, logits, V, NULL, 0, NULL, 0, D, x, xs, n, f->b.x16,
                        f->df_overflow, ready, f->s0);
     return mv_strided(f->mtp_head_type, f->mtp_head, V, D, x, xs, n, logits, V, f->s0);
