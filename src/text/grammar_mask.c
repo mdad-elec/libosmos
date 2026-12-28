@@ -1,0 +1,458 @@
+/* Trie-pruned CFG & BAN allow-bitmask evaluator and exact-verified GramMaskCache (grammar.h) */
+#include "grammar_impl.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+/* ---- Per-Lane Bitmask Cache ---- */
+
+GramMaskCache *gram_mask_cache_create(int32_t mask_vocab, uint32_t n_slots)
+{
+  if (mask_vocab <= 0 || n_slots == 0)
+    return NULL;
+  GramMaskCache *c = calloc(1, sizeof *c);
+  if (!c)
+    return NULL;
+  c->mask_vocab = mask_vocab;
+  c->mask_words = ((uint32_t)mask_vocab + 31u) / 32u;
+  c->n_slots = n_slots;
+  c->slots = calloc(n_slots, sizeof *c->slots);
+  if (!c->slots)
+    return free(c), NULL;
+  for (uint32_t i = 0; i < n_slots; i++)
+  {
+    c->slots[i].mask = calloc(c->mask_words, sizeof *c->slots[i].mask);
+    if (!c->slots[i].mask)
+      return gram_mask_cache_destroy(c), NULL;
+  }
+  return c;
+}
+
+void gram_mask_cache_destroy(GramMaskCache *cache)
+{
+  if (!cache)
+    return;
+  if (cache->slots)
+  {
+    for (uint32_t i = 0; i < cache->n_slots; i++)
+    {
+      gram_ss_free(&cache->slots[i].key);
+      free(cache->slots[i].mask);
+    }
+    free(cache->slots);
+  }
+  free(cache);
+}
+
+void gram_mask_cache_clear(GramMaskCache *cache)
+{
+  if (!cache || !cache->slots)
+    return;
+  for (uint32_t i = 0; i < cache->n_slots; i++)
+    cache->slots[i].valid = false;
+}
+
+static uint64_t ban_state_hash(const GrammarState *st)
+{
+  uint64_t h = gram_fnv1a_init();
+  const uint8_t meta[3] = {st->ir->mode, st->triggered ? 1 : 0, (uint8_t)st->ir->n_forbids};
+  h = gram_fnv1a_update(h, meta, sizeof meta);
+  if (st->ir->n_forbids)
+    h = gram_fnv1a_update(h, st->ban_kmp, st->ir->n_forbids);
+  return h;
+}
+
+/* ---- Popcount & Tail Masking ---- */
+
+static uint32_t fill_valid_vocab(uint32_t *mask, int32_t valid_vocab, int32_t mask_vocab)
+{
+  const uint32_t mask_words = ((uint32_t)mask_vocab + 31u) / 32u;
+  const int32_t n = valid_vocab < mask_vocab ? valid_vocab : mask_vocab;
+  const uint32_t full_words = (uint32_t)n / 32u;
+  const uint32_t rem_bits = (uint32_t)n & 31u;
+  if (full_words)
+    memset(mask, 0xFF, full_words * sizeof *mask);
+  if (full_words < mask_words)
+  {
+    mask[full_words] = rem_bits ? ((UINT32_C(1) << rem_bits) - 1u) : 0u;
+    if (full_words + 1u < mask_words)
+      memset(mask + full_words + 1u, 0, (mask_words - full_words - 1u) * sizeof *mask);
+  }
+  return (uint32_t)n;
+}
+
+static void clear_bit(uint32_t *mask, int32_t id, int32_t mask_vocab)
+{
+  if (id >= 0 && id < mask_vocab)
+    mask[(uint32_t)id >> 5] &= ~(UINT32_C(1) << ((uint32_t)id & 31u));
+}
+
+static void set_bit(uint32_t *mask, int32_t id, int32_t mask_vocab)
+{
+  if (id >= 0 && id < mask_vocab)
+    mask[(uint32_t)id >> 5] |= UINT32_C(1) << ((uint32_t)id & 31u);
+}
+
+static uint32_t mask_popcount(const uint32_t *mask, int32_t valid_vocab, int32_t mask_vocab)
+{
+  const uint32_t mask_words = ((uint32_t)mask_vocab + 31u) / 32u;
+  const int32_t n = valid_vocab < mask_vocab ? valid_vocab : mask_vocab;
+  const uint32_t full_words = (uint32_t)n / 32u;
+  const uint32_t rem_bits = (uint32_t)n & 31u;
+  uint32_t cnt = 0;
+  for (uint32_t w = 0; w < full_words; w++)
+    cnt += (uint32_t)__builtin_popcount(mask[w]);
+  if (full_words < mask_words && rem_bits)
+    cnt += (uint32_t)__builtin_popcount(mask[full_words] & ((UINT32_C(1) << rem_bits) - 1u));
+  return cnt;
+}
+
+/* ---- Trie-Pruned DFS for CFG mode ---- */
+
+typedef struct DfsCtx
+{
+  const GrammarIr *ir;
+  const VocabTrie *vt;
+  int32_t limit_vocab;
+  uint32_t *allow_mask;
+  uint8_t fast_skip_flags; /* 0 = no subtree skipping */
+  GramStackSet *levels;    /* levels[0..max_depth+1] */
+  GramStackSet tmp;
+  bool oom;
+} DfsCtx;
+
+static void dfs_visit(DfsCtx *ctx, uint32_t node_idx, uint32_t depth)
+{
+  if (ctx->oom)
+    return;
+  const TrieNode *nd = &ctx->vt->nodes[node_idx];
+  const GramStackSet *cur = &ctx->levels[depth];
+
+  if (nd->term_n > 0)
+  {
+    const int32_t *toks = ctx->vt->term_toks + nd->term_off;
+    for (uint32_t i = 0; i < nd->term_n; i++)
+      set_bit(ctx->allow_mask, toks[i], ctx->limit_vocab);
+  }
+
+  if (nd->n_children == 0 || cur->n_stacks == 0)
+    return;
+
+  GramByteClass first;
+  gram_ss_first_bytes(ctx->ir, cur, &first, NULL, NULL);
+
+  GramStackSet *next = &ctx->levels[depth + 1u];
+  for (uint32_t c = 0; c < nd->n_children; c++)
+  {
+    const uint32_t ch_idx = nd->child_off + c;
+    const TrieNode *ch = &ctx->vt->nodes[ch_idx];
+
+    /* 1. Exact first-byte pruning */
+    if (!gram_class_has(&first, ch->first_byte))
+      continue;
+
+    /* 2. Exact fast-accept subtree pruning (all tokens in subtree already marked allowed) */
+    if (ctx->fast_skip_flags && !(ch->sub_flags & ctx->fast_skip_flags))
+      continue;
+
+    /* 3. Advance along compressed edge bytes, aborting on first dead byte */
+    const uint8_t *eb = ctx->vt->edge_bytes + ch->edge_off;
+    const uint16_t elen = ch->edge_len;
+    if (!gram_ss_step_byte(ctx->ir, cur, eb[0], next))
+    {
+      ctx->oom = true;
+      return;
+    }
+    bool alive = (next->n_stacks > 0 || next->can_stop);
+    for (uint16_t bi = 1; alive && bi < elen; bi++)
+    {
+      if (next->n_stacks == 0)
+      {
+        alive = false;
+        break;
+      }
+      if (!gram_ss_step_byte(ctx->ir, next, eb[bi], &ctx->tmp))
+      {
+        ctx->oom = true;
+        return;
+      }
+      GramStackSet sw = *next;
+      *next = ctx->tmp;
+      ctx->tmp = sw;
+      alive = (next->n_stacks > 0 || next->can_stop);
+    }
+    if (alive)
+      dfs_visit(ctx, ch_idx, depth + 1u);
+  }
+}
+
+/* ---- Trie DFS for BAN mode with forbid_strs[] ---- */
+
+static bool ban_dfs_clear(const GrammarIr *ir, const VocabTrie *vt, int32_t limit_vocab, uint32_t *allow_mask,
+                          uint32_t node_idx, const uint8_t kmp[GRAM_MAX_FORBIDS], bool only_lt_subtrees)
+{
+  const TrieNode *nd = &vt->nodes[node_idx];
+  for (uint32_t c = 0; c < nd->n_children; c++)
+  {
+    const uint32_t ch_idx = nd->child_off + c;
+    const TrieNode *ch = &vt->nodes[ch_idx];
+    if (only_lt_subtrees && !(ch->sub_flags & TF_LT))
+      continue;
+
+    uint8_t nk[GRAM_MAX_FORBIDS];
+    memcpy(nk, kmp, ir->n_forbids);
+    const uint8_t *eb = vt->edge_bytes + ch->edge_off;
+    bool hit = false;
+    for (uint16_t bi = 0; bi < ch->edge_len && !hit; bi++)
+    {
+      const uint8_t b = eb[bi];
+      for (uint32_t f = 0; f < ir->n_forbids; f++)
+      {
+        const GramForbid *fb = &ir->forbids[f];
+        nk[f] = gram_kmp_step(ir->bytes + fb->off, fb->len, fb->fail, nk[f], b);
+        if (nk[f] >= fb->len)
+        {
+          hit = true;
+          break;
+        }
+      }
+    }
+    if (hit)
+    {
+      /* Every token in ch's entire subtree completes a forbidden string: clear them all */
+      uint32_t stk_local[64];
+      uint32_t *stk = stk_local, cap = 64, sp = 0;
+      stk[sp++] = ch_idx;
+      bool oom = false;
+      while (sp > 0)
+      {
+        const TrieNode *u = &vt->nodes[stk[--sp]];
+        const int32_t *toks = vt->term_toks + u->term_off;
+        for (uint32_t i = 0; i < u->term_n; i++)
+          clear_bit(allow_mask, toks[i], limit_vocab);
+        for (uint32_t k = 0; k < u->n_children; k++)
+        {
+          if (sp == cap)
+          {
+            const uint32_t nc = cap * 2u;
+            uint32_t *ns = (stk == stk_local) ? malloc(nc * sizeof *ns) : realloc(stk, nc * sizeof *ns);
+            if (!ns)
+            {
+              oom = true;
+              break;
+            }
+            if (stk == stk_local)
+              memcpy(ns, stk, sp * sizeof *ns);
+            stk = ns;
+            cap = nc;
+          }
+          stk[sp++] = u->child_off + k;
+        }
+        if (oom)
+          break;
+      }
+      if (stk != stk_local)
+        free(stk);
+      if (oom)
+        return false;
+    }
+    else
+    {
+      /* Once kmp becomes non-zero on any forbid, must descend into all children (not just TF_LT) */
+      bool all_zero = true;
+      for (uint32_t f = 0; f < ir->n_forbids; f++)
+        if (nk[f] != 0)
+        {
+          all_zero = false;
+          break;
+        }
+      if (!ban_dfs_clear(ir, vt, limit_vocab, allow_mask, ch_idx, nk, only_lt_subtrees && all_zero))
+        return false;
+    }
+  }
+  return true;
+}
+
+bool grammar_state_mask(const GrammarState *st, const VocabTrie *vt, int32_t mask_vocab, uint32_t *allow_mask,
+                        bool *out_unconstrained, uint32_t *out_n_allowed, GramMaskCache *cache)
+{
+  if (!st || !st->ir || !vt || mask_vocab <= 0 || !allow_mask)
+    return false;
+  const GrammarIr *ir = st->ir;
+  const uint32_t mask_words = ((uint32_t)mask_vocab + 31u) / 32u;
+  const int32_t limit_vocab = vt->vocab < mask_vocab ? vt->vocab : mask_vocab;
+  const uint32_t copy_words = ((uint32_t)limit_vocab + 31u) / 32u;
+
+  if (out_unconstrained)
+    *out_unconstrained = false;
+
+  /* 1. Trigger-wait phase */
+  if (!st->triggered)
+  {
+    const uint32_t n_all = fill_valid_vocab(allow_mask, vt->vocab, mask_vocab);
+    if (!ir->trig_ban_stops)
+    {
+      if (out_unconstrained)
+        *out_unconstrained = (vt->vocab >= mask_vocab);
+      if (out_n_allowed)
+        *out_n_allowed = n_all;
+      return true;
+    }
+    for (uint32_t i = 0; i < ir->n_stops; i++)
+      clear_bit(allow_mask, ir->stop_tokens[i], limit_vocab);
+    if (out_n_allowed)
+      *out_n_allowed = mask_popcount(allow_mask, vt->vocab, mask_vocab);
+    return true;
+  }
+
+  /* 2. Check exact-verified bitmask cache */
+  GramCacheSlot *slot = NULL;
+  const uint64_t sh = ir->mode == GRAM_MODE_CFG ? st->cur.hash : ban_state_hash(st);
+  if (cache && cache->mask_vocab == mask_vocab && cache->n_slots > 0)
+  {
+    const uint64_t mix = ir->hash ^ (sh * UINT64_C(0x9E3779B97F4A7C15));
+    slot = &cache->slots[mix % cache->n_slots];
+    if (slot->valid && slot->ir_hash == ir->hash && slot->st_hash == sh && slot->mode == ir->mode &&
+        slot->triggered == st->triggered)
+    {
+      bool hit = false;
+      if (ir->mode == GRAM_MODE_CFG)
+        hit = gram_ss_equal(&slot->key, &st->cur);
+      else
+        hit = (slot->n_forbids == ir->n_forbids) &&
+              (ir->n_forbids == 0 || memcmp(slot->ban_kmp, st->ban_kmp, ir->n_forbids) == 0);
+      if (hit)
+      {
+        memcpy(allow_mask, slot->mask, mask_words * sizeof *allow_mask);
+        if (out_n_allowed)
+          *out_n_allowed = slot->n_allowed;
+        return true;
+      }
+    }
+  }
+
+  /* 3. Compute mask */
+  if (ir->mode == GRAM_MODE_BAN)
+  {
+    fill_valid_vocab(allow_mask, vt->vocab, mask_vocab);
+    for (uint32_t i = 0; i < ir->n_bans; i++)
+      clear_bit(allow_mask, ir->ban_tokens[i], limit_vocab);
+    if (ir->n_forbids > 0 && vt->n_nodes > 0)
+    {
+      bool all_lt_zero = true;
+      for (uint32_t f = 0; f < ir->n_forbids; f++)
+        if (st->ban_kmp[f] != 0 || ir->bytes[ir->forbids[f].off] != '<')
+        {
+          all_lt_zero = false;
+          break;
+        }
+      if (!ban_dfs_clear(ir, vt, limit_vocab, allow_mask, 0, st->ban_kmp, all_lt_zero))
+        return false;
+    }
+  }
+  else
+  {
+    /* GRAM_MODE_CFG */
+    GramByteClass first;
+    bool has_until_tok = false;
+    uint8_t fast_kind = 0;
+    gram_ss_first_bytes(ir, &st->cur, &first, &has_until_tok, &fast_kind);
+
+    if (has_until_tok)
+    {
+      fill_valid_vocab(allow_mask, vt->vocab, mask_vocab);
+      if (!st->cur.can_stop)
+        for (uint32_t i = 0; i < ir->n_stops; i++)
+          clear_bit(allow_mask, ir->stop_tokens[i], limit_vocab);
+      gram_ss_has_direct_toks(ir, &st->cur, limit_vocab, allow_mask);
+    }
+    else
+    {
+      memset(allow_mask, 0, mask_words * sizeof *allow_mask);
+
+      /* Fast-accept precomputed bitset for unbounded UTF8_STAR / FORBID_STAR loops */
+      uint8_t skip_flags = 0;
+      const uint32_t *fast_bs = NULL;
+      if (fast_kind == 1)
+        fast_bs = vt->bs_all_utf8, skip_flags = TF_BADUTF8;
+      else if (fast_kind == 2)
+        fast_bs = vt->bs_no_lt, skip_flags = TF_BADUTF8 | TF_LT;
+      else if (fast_kind == 3)
+        fast_bs = vt->bs_json_str, skip_flags = TF_BADUTF8 | TF_CTRL | TF_QUOTE | TF_BSLASH;
+
+      if (fast_bs)
+      {
+        memcpy(allow_mask, fast_bs, copy_words * sizeof *allow_mask);
+        /* Mask off any bits >= limit_vocab in the last copied word */
+        const uint32_t rem = (uint32_t)limit_vocab & 31u;
+        if (rem && copy_words > 0)
+          allow_mask[copy_words - 1u] &= (UINT32_C(1) << rem) - 1u;
+      }
+
+      /* Direct GRAM_TOK matches */
+      gram_ss_has_direct_toks(ir, &st->cur, limit_vocab, allow_mask);
+
+      /* Stop tokens when accepting */
+      if (st->cur.can_stop)
+        for (uint32_t i = 0; i < ir->n_stops; i++)
+          set_bit(allow_mask, ir->stop_tokens[i], limit_vocab);
+
+      /* Trie-pruned DFS if any byte transition exists */
+      if ((first.bits[0] | first.bits[1] | first.bits[2] | first.bits[3]) != 0 && vt->n_nodes > 0)
+      {
+        const uint32_t n_lv = vt->max_depth + 2u;
+        GramStackSet *levels = calloc(n_lv, sizeof *levels);
+        if (!levels)
+          return false;
+        if (!gram_ss_copy(&levels[0], &st->cur))
+        {
+          free(levels);
+          return false;
+        }
+        DfsCtx ctx = {.ir = ir,
+                      .vt = vt,
+                      .limit_vocab = limit_vocab,
+                      .allow_mask = allow_mask,
+                      .fast_skip_flags = skip_flags,
+                      .levels = levels};
+        dfs_visit(&ctx, 0, 0);
+        const bool oom = ctx.oom;
+        for (uint32_t i = 0; i < n_lv; i++)
+          gram_ss_free(&levels[i]);
+        gram_ss_free(&ctx.tmp);
+        free(levels);
+        if (oom)
+          return false;
+      }
+    }
+  }
+
+  const uint32_t n_allowed = mask_popcount(allow_mask, vt->vocab, mask_vocab);
+  if (out_n_allowed)
+    *out_n_allowed = n_allowed;
+
+  /* 4. Store in cache */
+  if (slot)
+  {
+    bool ok = true;
+    if (ir->mode == GRAM_MODE_CFG)
+      ok = gram_ss_copy(&slot->key, &st->cur);
+    if (ok)
+    {
+      slot->ir_hash = ir->hash;
+      slot->st_hash = sh;
+      slot->mode = ir->mode;
+      slot->triggered = st->triggered;
+      slot->n_forbids = (uint8_t)ir->n_forbids;
+      if (ir->n_forbids)
+        memcpy(slot->ban_kmp, st->ban_kmp, ir->n_forbids);
+      memcpy(slot->mask, allow_mask, mask_words * sizeof *allow_mask);
+      slot->n_allowed = n_allowed;
+      slot->valid = true;
+    }
+    else
+      slot->valid = false;
+  }
+
+  return true;
+}

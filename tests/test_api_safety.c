@@ -1076,7 +1076,7 @@ typedef struct GenThreadArg
 static void *gen_writer_thread(void *arg)
 {
   GenThreadArg *g = arg;
-  engine_gen(g->e, g->r, g->ids, g->n, 10, 0, false, NULL, NULL, NULL, 0);
+  engine_gen(g->e, g->r, g->ids, g->n, 10, 0, false, NULL, NULL, false, NULL, 0);
   return NULL;
 }
 
@@ -2737,17 +2737,46 @@ static void test_anthropic_api(void)
     request_free(&rq), json_free(b);
   }
 
-  /* 3) tool_choice: none drops tools; count_tokens allows omitted max_tokens */
+  /* 3) tool_choice: none preserves tools in prompt (100% KV prefix reuse) with TC_NONE; count_tokens allows omitted max_tokens */
   {
     const char *s =
         "{\"model\":\"claude-sonnet-4-6\","
-        "\"tools\":[{\"name\":\"f\",\"input_schema\":{\"type\":\"object\"}}],"
+        "\"tools\":[{\"name\":\"f\",\"strict\":true,\"input_schema\":{\"type\":\"object\"}}],"
         "\"tool_choice\":{\"type\":\"none\"},"
         "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
     Json *b = json_parse(s, strlen(s), err);
     assert(b && !anthropic_request_read_with(b, ds, false, false, false, 0, 1, 0, 0, API_TREE_MAX, false, &rq, err));
     assert(anthropic_request_read_with(b, ds, false, false, false, 0, 1, 0, 0, API_TREE_MAX, true, &rq, err));
-    assert(rq.tools == NULL);
+    assert(rq.tool_choice == TC_NONE && rq.messages && rq.messages->n >= 1 &&
+           json_get(rq.messages->item[0], "tools") != NULL);
+    request_free(&rq), json_free(b);
+  }
+
+  /* 3b) Anthropic tool_choice: any / tool / disable_parallel_tool_use + output_config.format */
+  {
+    const char *s1 =
+        "{\"model\":\"claude-sonnet-4-6\",\"max_tokens\":64,"
+        "\"tools\":[{\"name\":\"get_weather\",\"strict\":true,"
+        "\"input_schema\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}],"
+        "\"tool_choice\":{\"type\":\"tool\",\"name\":\"get_weather\",\"disable_parallel_tool_use\":true},"
+        "\"output_config\":{\"format\":{\"type\":\"json_schema\",\"schema\":{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}}}}},"
+        "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+    Json *b = json_parse(s1, strlen(s1), err);
+    assert(b && anthropic_request_read_with(b, q4, false, false, false, 0, 1, 0, 0, API_TREE_MAX, false, &rq, err));
+    assert(rq.tool_choice == TC_NAMED && rq.tool_choice_name && !strcmp(rq.tool_choice_name, "get_weather"));
+    assert(rq.disable_parallel_tools);
+    assert(rq.rf_kind == RF_JSON_SCHEMA && rq.rf_schema != NULL);
+    assert(rq.tools && rq.tools->n == 1 && json_get(json_get(rq.tools->item[0], "function"), "strict")->type == JSON_TRUE);
+    request_free(&rq), json_free(b);
+
+    const char *s2 =
+        "{\"model\":\"claude-sonnet-4-6\",\"max_tokens\":64,"
+        "\"tools\":[{\"name\":\"f\",\"input_schema\":{\"type\":\"object\"}}],"
+        "\"tool_choice\":{\"type\":\"any\"},"
+        "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+    b = json_parse(s2, strlen(s2), err);
+    assert(b && anthropic_request_read_with(b, q4, false, false, false, 0, 1, 0, 0, API_TREE_MAX, false, &rq, err));
+    assert(rq.tool_choice == TC_REQUIRED && !rq.disable_parallel_tools);
     request_free(&rq), json_free(b);
   }
 

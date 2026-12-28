@@ -1,13 +1,15 @@
 #ifndef OSMOS_SERVE_GEN_H
 #define OSMOS_SERVE_GEN_H
 /* osmos-serve's GEN line: GEN <max_new> [rid= spec= mark= cache= temp= top_p= top_k= min_p= seed= img=
-   think_budget= think_close= think_force= think_open= think_ban= think_force2= think_multi=] <id,id,...> - every
-   number its field's whole: digits to its end, no sign where none belongs, within its range; a float finite */
+   think_budget= think_close= think_force= think_open= think_ban= think_force2= think_multi= grammar=] <id,id,...> -
+   every number its field's whole: digits to its end, no sign where none belongs, within its range; a float finite */
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
 #include "osmos/run/engine.h"
+
+struct GrammarIr;
 
 #define GEN_IMAGES_MAX 64   /* img='s images a GEN names at most (osmos-api's own cap below it: vision.max_images) */
 #define GEN_THINK_SEQ_MAX 16 /* max token IDs in think_open / think_force / think_force2 (<= OSMOS_MAX_BLOCK) */
@@ -45,6 +47,9 @@ typedef struct Gen
   int32_t think_force2[GEN_THINK_SEQ_MAX];
   uint8_t n_think_open, n_think_force, n_think_force2;
   bool think_multi; /* think_multi=1: track subsequent reasoning blocks in same turn, fallback think_force2 */
+  bool has_grammar; /* grammar=1: claim staged GRAMMAR for this rid (owned in grammar_ir once taken) */
+  struct GrammarIr *grammar_ir; /* owned once taken by grammars_take (freed in gen_free) */
+  size_t grammar_bytes;         /* decoded IR size for wait-queue memory accounting */
 } Gen;
 
 /* line (written into: its tokens cut) parsed into g; false with why (wn bytes) - g's ids then none */
@@ -66,6 +71,16 @@ typedef struct ImgCmd
   const char *path;
 } ImgCmd;
 bool img_parse(char *line, ImgCmd *out, char *why, size_t wn);
+/* a GRAMMAR line: GRAMMAR [rid=<r>] <base64-ir> (line written into: its tokens cut); on failure preserves any parsed
+   rid= in out->has_rid / out->rid so framed mode can still emit ERR <rid> */
+typedef struct GrammarCmd
+{
+  long long rid;
+  bool has_rid;
+  const char *b64;
+  size_t b64_len;
+} GrammarCmd;
+bool grammar_parse(char *line, GrammarCmd *out, char *why, size_t wn);
 /* a prompt position's key in a conversation's held tokens (osmos-serve's prefix cache and slots): a token's, its id;
    an image row's, a negative number from its image's hash and its row - so a prefix holds the same images, not
    images of the same size */

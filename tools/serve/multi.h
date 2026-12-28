@@ -13,6 +13,7 @@
 #define SERVE_INTERLEAVE_CHUNK_PAGES 4u /* 2048-tok prefill chunk cap when resident & decoding concurrently */
 #define SERVE_SHORT_STREAK_MAX 4        /* max consecutive SRPT / wait-backfill bypasses ahead of oldest request */
 #define SERVE_WAIT_BYTES_MAX (512ull << 20) /* default cap on queued Gen token/image bytes in Multi.wait */
+#define SERVE_GRAM_CACHE_SLOTS 64u          /* direct-mapped per-lane bitmask cache slots for repeated CFG states */
 
 enum
 {
@@ -92,6 +93,11 @@ typedef struct Lane
   uint8_t think_force_pos;
   bool think_forced_once;
   bool think_use_force2;
+  GrammarState *gram_st;    /* active per-request grammar state (NULL when unconstrained) */
+  GrammarState *gram_tmp;   /* per-request scratch state for draft trimming and multi-row masks */
+  GramMaskCache *gram_cache;/* lazily allocated reusable per-lane bitmask cache */
+  uint32_t *gram_mask;      /* lazily allocated host bitmask scratch ((OSMOS_MAX_BLOCK + 1) * gram_mask_words) */
+  uint32_t gram_mask_words;
 } Lane;
 
 typedef struct WaitEntry
@@ -134,6 +140,7 @@ void emit_done_q(const Multi *m, long long rid, long long produced, uint32_t pro
 void emit_pp_q(const Multi *m, const Lane *ln, uint32_t n, double ms);
 void emit_pp(const Multi *m, const Lane *ln, uint32_t n, double ms);
 void emit_img(const Multi *m, bool has_rid, long long rid, const char *hash, const OsmosImage *im);
+void emit_grammar(const Multi *m, bool has_rid, long long rid);
 
 /* multi.c lane transitions, fatal/flush control & wait deque */
 void multi_fatal(Multi *m, const char *why);

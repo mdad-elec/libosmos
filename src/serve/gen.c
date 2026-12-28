@@ -1,5 +1,6 @@
 /* osmos-serve's GEN line (osmos/serve/gen.h) */
 #include "osmos/serve/gen.h"
+#include "osmos/text/grammar.h"
 
 #include <errno.h>
 #include <math.h>
@@ -30,6 +31,7 @@ enum
   KEY_THINK_BAN = 1u << 14,
   KEY_THINK_FORCE2 = 1u << 15,
   KEY_THINK_MULTI = 1u << 16,
+  KEY_GRAMMAR = 1u << 17,
 };
 
 #define KEY_THINK_ANY                                                                                                  \
@@ -77,10 +79,17 @@ bool gen_rid(const char *s, long long *rid)
 
 bool gen_line_rid(const char *buf, size_t len, long long *rid)
 {
-  if (!buf || len < 8 || (memcmp(buf, "GEN ", 4) != 0 && memcmp(buf, "IMG ", 4) != 0))
+  size_t start = 0;
+  if (!buf || len < 8)
+    return false;
+  if (!memcmp(buf, "GEN ", 4) || !memcmp(buf, "IMG ", 4))
+    start = 4;
+  else if (len >= 12 && !memcmp(buf, "GRAMMAR ", 8))
+    start = 8;
+  else
     return false;
   const size_t scan = len < GEN_LINE_RID_SCAN ? len : GEN_LINE_RID_SCAN;
-  for (size_t i = 4; i < scan;)
+  for (size_t i = start; i < scan;)
   {
     while (i < scan && buf[i] == ' ')
       i++;
@@ -129,6 +138,28 @@ bool img_parse(char *line, ImgCmd *out, char *why, size_t wn)
   return true;
 }
 
+bool grammar_parse(char *line, GrammarCmd *out, char *why, size_t wn)
+{
+  memset(out, 0, sizeof *out);
+  out->rid = -1;
+  if (!line || strncmp(line, "GRAMMAR ", 8) != 0)
+    return snprintf(why, wn, "expected: GRAMMAR [rid=<r>] <base64>"), false;
+  char *save = NULL, *a = strtok_r(line + 8, " ", &save);
+  if (a && !strncmp(a, "rid=", 4))
+  {
+    if (!gen_rid(a + 4, &out->rid))
+      return snprintf(why, wn, "expected: GRAMMAR [rid=<r>] <base64>"), false;
+    out->has_rid = true;
+    a = strtok_r(NULL, " ", &save);
+  }
+  char *extra = a ? strtok_r(NULL, " ", &save) : NULL;
+  if (!a || !*a || extra)
+    return snprintf(why, wn, "expected: GRAMMAR [rid=<r>] <base64>"), false;
+  out->b64 = a;
+  out->b64_len = strlen(a);
+  return true;
+}
+
 void gen_free(Gen *g)
 {
   free(g->ids);
@@ -140,7 +171,9 @@ void gen_free(Gen *g)
       free(g->img[i].rows);
   }
   free(g->img);
+  grammar_ir_destroy(g->grammar_ir);
   g->ids = NULL, g->n = 0, g->img = NULL, g->n_img = 0;
+  g->grammar_ir = NULL, g->grammar_bytes = 0, g->has_grammar = false;
 }
 
 int32_t gen_key(uint64_t hash, uint32_t row)
@@ -320,11 +353,14 @@ bool gen_parse(char *line, Gen *g, char *why, size_t wn)
       bit = KEY_THINK_FORCE2, ok = !(seen & bit) && id_list(x, g->think_force2, &g->n_think_force2, GEN_THINK_SEQ_MAX);
     else if (!strcmp(tok, "think_multi"))
       bit = KEY_THINK_MULTI, ok = !(seen & bit) && whole(x, 1, &v), g->think_multi = ok ? (v == 1) : g->think_multi;
+    else if (!strcmp(tok, "grammar"))
+      bit = KEY_GRAMMAR, ok = !(seen & bit) && whole(x, 1, &v), g->has_grammar = ok ? (v == 1) : g->has_grammar;
     else
       return scan_rid_rest(save, g), gen_free(g),
              snprintf(why, wn,
                       "the key '%s' is not this engine's (rid, spec, mark, cache, temp, top_p, top_k, min_p, seed, "
-                      "img, think_budget, think_close, think_force, think_open, think_ban, think_force2, think_multi)",
+                      "img, think_budget, think_close, think_force, think_open, think_ban, think_force2, think_multi, "
+                      "grammar)",
                       tok),
              false;
     if (!ok)

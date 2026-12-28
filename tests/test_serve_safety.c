@@ -80,6 +80,8 @@ struct Osmos
   uint32_t greedy_calls;
   uint32_t sample_calls;
   uint32_t sample_rows_calls;
+  uint32_t masked_greedy_calls;
+  uint32_t masked_sample_calls;
   bool saw_coalesced_3;
   uint64_t last_seeds[OSMOS_MAX_LANES * (OSMOS_MAX_BLOCK + 1)];
   uint64_t last_pos[OSMOS_MAX_LANES * (OSMOS_MAX_BLOCK + 1)];
@@ -485,6 +487,66 @@ bool osmos_sample_except(Osmos *e, uint32_t row, const OsmosSampling *s, uint64_
   }
   *id = 2;
   return true;
+}
+
+static bool mock_pick_masked_rows(Osmos *e, uint32_t row0, uint32_t rows, const uint32_t *mask, uint32_t mask_stride,
+                                  int32_t *ids, char err[OSMOS_ERR])
+{
+  const uint32_t mv = e->vocab ? e->vocab : (mask_stride * 32u);
+  for (uint32_t i = 0; i < rows; i++)
+  {
+    const uint32_t r = row0 + i;
+    if (e->inject_rejected_draft_nan && e->last_was_batch && r == 1)
+      return osmos_fail(err, "injected NaN on rejected draft row 1");
+    int32_t cand = e->next_tok;
+    if (e->pos_script)
+    {
+      const int32_t idx = e->last_row_pos[r] - e->pos_script_base;
+      cand = (idx >= 0 && (uint32_t)idx < e->pos_script_n) ? e->pos_script[idx] : e->next_tok;
+    }
+    else if (e->script && e->script_i < e->script_n)
+      cand = e->script[e->script_i++];
+    if (!mask)
+    {
+      ids[i] = cand;
+      continue;
+    }
+    const uint32_t *rm = mask + (size_t)i * mask_stride;
+    if (cand >= 0 && (uint32_t)cand < mv && ((rm[(uint32_t)cand >> 5] >> ((uint32_t)cand & 31u)) & 1u))
+    {
+      ids[i] = cand;
+      continue;
+    }
+    int32_t found = -1;
+    for (uint32_t t = 0; t < mv; t++)
+      if ((rm[t >> 5] >> (t & 31u)) & 1u)
+      {
+        found = (int32_t)t;
+        break;
+      }
+    if (found < 0)
+      return osmos_fail(err, "no allowed tokens in mask");
+    ids[i] = found;
+  }
+  return true;
+}
+
+bool osmos_greedy_masked(Osmos *e, uint32_t row0, uint32_t rows, const uint32_t *mask, uint32_t mask_stride,
+                         int32_t *ids, char err[OSMOS_ERR])
+{
+  e->masked_greedy_calls++;
+  return mock_pick_masked_rows(e, row0, rows, mask, mask_stride, ids, err);
+}
+
+bool osmos_sample_masked(Osmos *e, uint32_t row0, uint32_t rows, const OsmosSampling *s, const uint64_t *seeds,
+                         const uint64_t *pos, uint64_t pos0, const uint32_t *mask, uint32_t mask_stride, int32_t *ids,
+                         char err[OSMOS_ERR])
+{
+  (void)seeds, (void)pos, (void)pos0;
+  if (!osmos_sampled(s))
+    return osmos_greedy_masked(e, row0, rows, mask, mask_stride, ids, err);
+  e->masked_sample_calls++;
+  return mock_pick_masked_rows(e, row0, rows, mask, mask_stride, ids, err);
 }
 
 bool oseq_draft_ready(const OsmosSeq *s) { return s && s->e && s->e->block > 0; }
@@ -954,6 +1016,7 @@ static void *pipe_driver_thread(void *arg)
 static Slots *g_session_slots;      /* the store run_session's lanes share (NULL: none) */
 static bool g_session_slot_shared; /* opt-in --slot-shared for run_session */
 static bool g_session_no_cache;    /* opt-in --no-cache-prompt for run_session */
+static VocabTrie *(*g_session_vocab_load)(void *ctx, char err[OSMOS_ERR]); /* optional lazy VocabSource seam for tests */
 
 static char *run_session_after(Osmos *eng, int lanes, bool framed, const char *rows_dir, const char *in_bytes,
                                size_t in_len, const char *after_marker, const char *after_bytes, int want_dones,
@@ -965,6 +1028,8 @@ static char *run_session_after(Osmos *eng, int lanes, bool framed, const char *r
   sv.whole = true, sv.discrete = eng->discrete, sv.kv_pages = eng->kv_pages, sv.kv_page_tokens = eng->kv_page_tokens;
   sv.eos[0] = 1, sv.n_eos = 1, sv.embd = 4, sv.slots = g_session_slots, sv.slot_shared = g_session_slot_shared;
   sv.no_cache_prompt = g_session_no_cache;
+  if (g_session_vocab_load)
+    sv.gram.src = (VocabSource){NULL, g_session_vocab_load, NULL};
   if (rows_dir)
   {
     char ierr[OSMOS_ERR] = "";
@@ -1017,6 +1082,7 @@ static char *run_session_after(Osmos *eng, int lanes, bool framed, const char *r
   for (int i = 0; i < lanes; i++)
     conv_destroy(&conv[i]);
   free(conv);
+  grammars_destroy(&sv.gram);
   images_destroy(&sv.img);
   return drv.out_buf;
 }
@@ -2392,6 +2458,153 @@ static void test_thinking_budget(void)
   printf("  thinking budget (prompt-open, budget=1, exact-close, spec cut+rollback, ban+multi+force2+3rd, kv-strip, limit, large-budget, vocab+eos) ok\n");
 }
 
+/* ---- GRAMMAR wire protocol, speculative draft trimming, 0-ULP spec parity, and THINK_FORCE + grammar ---- */
+
+static VocabTrie *test_grammar_vocab_load(void *ctx, char err[OSMOS_ERR])
+{
+  (void)ctx;
+  static const char *pieces[11] = {
+      "<unk>", "<eos>", "{", "\"ok\"", ":", "true", "}", "BAD", "</think>", "hmm", "\"no\"",
+  };
+  static const uint16_t lens[11] = {5, 5, 1, 4, 1, 4, 1, 3, 8, 3, 4};
+  static const uint8_t is_spec[11] = {1, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0};
+  return vocab_trie_create_raw(11, pieces, lens, is_spec, err);
+}
+
+static char *make_ok_json_grammar_b64(bool after_think)
+{
+  GrammarBuilder *b = gram_build_create();
+  assert(b != NULL);
+  const int32_t r = gram_build_rule(b);
+  assert(r >= 0);
+  const GramElem e1[1] = {gram_build_lit(b, "{\"ok\":true}", 11)};
+  const GramElem e2[1] = {gram_build_lit(b, "{\"no\":true}", 11)};
+  assert(gram_build_add_alt(b, r, e1, 1));
+  assert(gram_build_add_alt(b, r, e2, 1));
+  assert(gram_build_set_mode(b, GRAM_MODE_CFG, r));
+  assert(gram_build_add_stop(b, 1));
+  if (after_think)
+  {
+    const int32_t trig[1] = {8};
+    assert(gram_build_set_trigger(b, GRAM_TRIG_AFTER_SEQ, trig, 1, true));
+  }
+  char err[OSMOS_ERR] = "";
+  GrammarIr *ir = gram_build_finish(b, err);
+  assert(ir != NULL);
+  gram_build_destroy(b);
+  char *b64 = grammar_ir_encode_b64(ir, NULL, err);
+  assert(b64 != NULL);
+  grammar_ir_destroy(ir);
+  return b64;
+}
+
+static void test_grammar_protocol(void)
+{
+  char *b64_imm = make_ok_json_grammar_b64(false);
+  char *b64_trig = make_ok_json_grammar_b64(true);
+  g_session_vocab_load = test_grammar_vocab_load;
+
+  /* 1) Protocol validation: OK, invalid base64, missing GRAMMAR for grammar=1, STOP drops staged grammar, NUL rid */
+  {
+    Osmos eng = {.kv_pages = 8, .kv_page_tokens = 512, .vocab = 11, .next_tok = 7};
+    char buf[4096];
+    size_t n = 0;
+    n += (size_t)snprintf(buf + n, sizeof buf - n, "GRAMMAR rid=1 %s\n", b64_imm);
+    n += (size_t)snprintf(buf + n, sizeof buf - n, "GRAMMAR rid=2 !!!not-b64!!!\n");
+    n += (size_t)snprintf(buf + n, sizeof buf - n, "GEN 8 rid=3 grammar=1 2,3\n");
+    n += (size_t)snprintf(buf + n, sizeof buf - n, "GRAMMAR rid=4 %s\nSTOP 4\nGEN 8 rid=4 grammar=1 2,3\n", b64_imm);
+    memcpy(buf + n, "GRAMMAR rid=55 QUJD\0x\n", 22), n += 22;
+    n += (size_t)snprintf(buf + n, sizeof buf - n, "GEN 16 rid=1 grammar=1 2,3\n");
+
+    int rc = -1;
+    char *o = run_session(&eng, 2, true, buf, n, 1, 4, &rc);
+    assert(rc == 0);
+    assert(strstr(o, "GRAMMAR 1 OK\n") != NULL);
+    assert(strstr(o, "ERR 2 ") != NULL);
+    assert(strstr(o, "ERR 3 grammar=1: no GRAMMAR given") != NULL);
+    assert(strstr(o, "ERR 4 grammar=1: no GRAMMAR given") != NULL);
+    assert(strstr(o, "ERR 55 NUL byte in command line") != NULL);
+    int32_t got[16];
+    int ng = 0;
+    extract_toks(o, 1, got, &ng, 16);
+    const int32_t want[] = {2, 3, 4, 5, 6, 1};
+    assert(ng == 6 && memcmp(got, want, sizeof want) == 0);
+    assert(eng.masked_greedy_calls >= 6);
+    free(o);
+  }
+
+  /* 2) Speculative draft trimming & 0-ULP spec=1 == spec=0 parity (both mid-draft invalid trim & rejected-draft NaN) */
+  {
+    char in_spec0[1024], in_spec1[1024];
+    snprintf(in_spec0, sizeof in_spec0, "GRAMMAR rid=1 %s\nGEN 16 rid=1 spec=0 grammar=1 2,3\n", b64_imm);
+    snprintf(in_spec1, sizeof in_spec1, "GRAMMAR rid=1 %s\nGEN 16 rid=1 spec=1 grammar=1 2,3\n", b64_imm);
+
+    Osmos e0 = {.kv_pages = 8, .kv_page_tokens = 512, .vocab = 11, .block = 4, .next_tok = 7};
+    int rc0 = -1;
+    char *o0 = run_session(&e0, 1, true, in_spec0, strlen(in_spec0), 1, 0, &rc0);
+    int32_t g0[16];
+    int n0 = 0;
+    extract_toks(o0, 1, g0, &n0, 16);
+    const int32_t want[] = {2, 3, 4, 5, 6, 1};
+    assert(rc0 == 0 && n0 == 6 && memcmp(g0, want, sizeof want) == 0);
+
+    /* Case A: drafter proposes [3, 4, 7(BAD), 6] -> trimmer trims to [3, 4], accepts 2 drafts, bit-exact to spec=0 */
+    Osmos e1 = {.kv_pages = 8,
+                .kv_page_tokens = 512,
+                .vocab = 11,
+                .block = 4,
+                .next_tok = 7,
+                .draft_cnt = 4,
+                .draft_toks = {3, 4, 7, 6}};
+    int rc1 = -1;
+    char *o1 = run_session(&e1, 1, true, in_spec1, strlen(in_spec1), 1, 0, &rc1);
+    int32_t g1[16];
+    int n1 = 0;
+    extract_toks(o1, 1, g1, &n1, 16);
+    assert(rc1 == 0 && n1 == n0 && memcmp(g1, g0, (size_t)n0 * sizeof *g0) == 0);
+    assert(e1.max_batch_n == 3); /* anchor (2) + 2 valid drafts (3, 4); invalid draft 7 was trimmed before osmos_batch! */
+
+    /* Case B: drafter proposes grammar-valid [10("\"no\""), 4(":")] while target picks 3("\"ok\""), with NaN on row 1 ->
+       rejected-draft NaN row-by-row fallback skips row 1 and stays bit-exact to spec=0 */
+    Osmos e2 = {.kv_pages = 8,
+                .kv_page_tokens = 512,
+                .vocab = 11,
+                .block = 4,
+                .next_tok = 7,
+                .inject_rejected_draft_nan = true,
+                .draft_cnt = 2,
+                .draft_toks = {10, 4}};
+    int rc2 = -1;
+    char *o2 = run_session(&e2, 1, true, in_spec1, strlen(in_spec1), 1, 0, &rc2);
+    int32_t g2[16];
+    int n2 = 0;
+    extract_toks(o2, 1, g2, &n2, 16);
+    assert(rc2 == 0 && n2 == n0 && memcmp(g2, g0, (size_t)n0 * sizeof *g0) == 0);
+
+    free(o0), free(o1), free(o2);
+  }
+
+  /* 3) THINK_FORCE + trigger-activated CFG: 2 unconstrained thinking tokens -> forced </think> -> JSON CFG active */
+  {
+    char in_tf[1024];
+    snprintf(in_tf, sizeof in_tf,
+             "GRAMMAR rid=1 %s\nGEN 16 rid=1 grammar=1 think_budget=2 think_close=8 think_force=8 2,3\n", b64_trig);
+    Osmos eng = {.kv_pages = 8, .kv_page_tokens = 512, .vocab = 11, .next_tok = 9};
+    int rc = -1;
+    char *o = run_session(&eng, 1, true, in_tf, strlen(in_tf), 1, 0, &rc);
+    int32_t got[16];
+    int ng = 0;
+    extract_toks(o, 1, got, &ng, 16);
+    const int32_t want[] = {9, 9, 8, 2, 3, 4, 5, 6, 1};
+    assert(rc == 0 && ng == 9 && memcmp(got, want, sizeof want) == 0);
+    free(o);
+  }
+
+  g_session_vocab_load = NULL;
+  free(b64_imm), free(b64_trig);
+  printf("  grammar protocol (framing, STOP drop, NUL rid, spec draft trim, 0-ULP spec parity, THINK_FORCE trigger) ok\n");
+}
+
 int main(void)
 {
   signal(SIGPIPE, SIG_IGN); /* as osmos-serve does */
@@ -2404,6 +2617,7 @@ int main(void)
   test_no_cache_prompt();
   test_auto_stream_ngram();
   test_thinking_budget();
+  test_grammar_protocol();
   test_fit_hint();
   test_images_rows();
   test_multi_and_round();

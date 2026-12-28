@@ -12,12 +12,14 @@
 #include "osmos/serve/gen.h"
 #include "osmos/serve/slots.h"
 #include "osmos/text/answer.h"
+#include "osmos/text/grammar.h"
 
 #define SERVE_MAX_EOS 16
 #define SERVE_PATH_CAP PATH_MAX
 #define SERVE_GIB ((double)(1ull << 30))
 #define SERVE_READ_POINT 16384u /* tokens between a long read's points: what a cancel reads again, and a step at most */
 #define SERVE_IMG_BYTES_MAX (2048ull << 20) /* staged IMG rows at most, all clients: 19 of Muse's largest (4096 x 6656 F32) */
+#define SERVE_GRAM_BYTES_MAX (16ull << 20)  /* staged GRAMMAR IR bytes at most across all pending clients */
 
 static inline uint64_t serve_gib_to_bytes(double gib)
 {
@@ -82,6 +84,41 @@ void images_drop(Images *s, long long rid);
 void images_drop_all(Images *s);
 void images_destroy(Images *s);
 
+/* where a VocabTrie comes from (lazy seam mirroring ImageSource: GGUF header in production, synthetic trie in tests) */
+typedef struct VocabSource
+{
+  void *ctx;
+  VocabTrie *(*load)(void *ctx, char err[OSMOS_ERR]);
+  void (*destroy)(void *ctx);
+} VocabSource;
+
+/* a grammar given (GRAMMAR) and not yet taken by its request's GEN */
+typedef struct GivenGrammar
+{
+  long long rid; /* its request's (-1: an unframed engine's one) */
+  uint64_t seq;  /* monotonic arrival order for orphan eviction */
+  size_t bytes;  /* decoded IR size estimate for staged memory cap */
+  GrammarIr *ir; /* owned */
+} GivenGrammar;
+
+typedef struct Grammars
+{
+  VocabSource src; /* NULL load: GRAMMAR refused unless vt already initialized */
+  VocabTrie *vt;   /* lazily built via src.load on first GRAMMAR, owned by Grammars */
+  GivenGrammar *v;
+  uint32_t n, cap, cap_max;
+  size_t bytes, bytes_max; /* live staged IR bytes and cap (0: SERVE_GRAM_BYTES_MAX) */
+  uint64_t seq;
+} Grammars;
+
+bool grammars_gguf_source(VocabSource *src, const char *model_path, char err[OSMOS_ERR]);
+bool grammars_give(Grammars *s, uint32_t expected_vocab, long long rid, const char *b64, size_t b64_len,
+                   char err[OSMOS_ERR]);
+bool grammars_take(Grammars *s, long long rid, Gen *g, char err[OSMOS_ERR]);
+void grammars_drop(Grammars *s, long long rid);
+void grammars_drop_all(Grammars *s);
+void grammars_destroy(Grammars *s);
+
 typedef struct Server
 {
   Osmos *e;        /* the model's engine: its drafter when osmos_block is not 0 */
@@ -109,6 +146,7 @@ typedef struct Server
   int n_eos;
   AnswerRule answer; /* --answer-after's: no end before a turn's answer has begun (blank NULL: off) */
   Images img;        /* images given, their source (--vision or --vision-rows) */
+  Grammars gram;     /* staged GRAMMAR IRs and lazy VocabTrie source */
   uint32_t embd;     /* an image row's width (OsmosFacts' embd) */
 } Server;
 
@@ -152,6 +190,9 @@ bool server_eos(const Server *sv, int32_t t);
 bool server_answer(Server *sv, const OsmosSampling *samp, const Ids *held, const int32_t *extra, uint32_t n,
                    uint32_t row, int32_t *pick, char err[OSMOS_ERR]);
 bool server_spec(const Server *sv, const Gen *g);
+int32_t serve_grammar_mask_vocab(const Server *sv);
+uint32_t serve_grammar_mask_clear_if_nonempty(uint32_t *mask, int32_t mask_vocab, uint32_t n_allowed,
+                                              const int32_t *ban, uint32_t n_ban, bool *changed);
 
 /* conv.c / conv_read.c */
 bool conv_create(Conv *c, const Server *sv);

@@ -54,17 +54,56 @@ static bool lane_has_pending_mark(const Lane *ln, uint32_t k)
 static void finish_prefill_one(Multi *m, Lane *ln, uint32_t row, bool pre_picked, int32_t picked_tok, double t1)
 {
   Server *sv = m->sv;
-  if (pre_picked)
-    ln->t = picked_tok;
-  else if (!osmos_sample_batch(sv->e, row, 1, &ln->g.samp, (uint64_t)ln->c->held.n, &ln->t, ln->c->err))
+  if (ln->gram_st)
   {
-    lane_fail(m, ln);
-    return;
+    const int32_t mv = serve_grammar_mask_vocab(sv);
+    bool unc = false;
+    uint32_t n_al = 0;
+    if (!grammar_state_mask(ln->gram_st, sv->gram.vt, mv, ln->gram_mask, &unc, &n_al, ln->gram_cache))
+    {
+      osmos_fail(ln->c->err, "grammar: mask computation failed");
+      lane_fail(m, ln);
+      return;
+    }
+    if (!n_al)
+    {
+      osmos_fail(ln->c->err, "grammar: dead state (0 allowed tokens)");
+      lane_fail(m, ln);
+      return;
+    }
+    bool mask_active = !unc;
+    if (sv->answer.blank && sv->n_eos > 0 && answer_unbegun(&sv->answer, ln->c->held.v, ln->c->held.n, NULL, 0))
+    {
+      bool changed = false;
+      n_al = serve_grammar_mask_clear_if_nonempty(ln->gram_mask, mv, n_al, sv->eos, (uint32_t)sv->n_eos, &changed);
+      if (changed)
+        mask_active = true;
+    }
+    const bool ok =
+        mask_active
+            ? osmos_sample_masked(sv->e, row, 1, &ln->g.samp, NULL, NULL, (uint64_t)ln->c->held.n, ln->gram_mask,
+                                  ln->gram_mask_words, &ln->t, ln->c->err)
+            : osmos_sample_batch(sv->e, row, 1, &ln->g.samp, (uint64_t)ln->c->held.n, &ln->t, ln->c->err);
+    if (!ok)
+    {
+      lane_fail(m, ln);
+      return;
+    }
   }
-  if (!server_answer(sv, &ln->g.samp, &ln->c->held, NULL, 0, row, &ln->t, ln->c->err))
+  else
   {
-    lane_fail(m, ln);
-    return;
+    if (pre_picked)
+      ln->t = picked_tok;
+    else if (!osmos_sample_batch(sv->e, row, 1, &ln->g.samp, (uint64_t)ln->c->held.n, &ln->t, ln->c->err))
+    {
+      lane_fail(m, ln);
+      return;
+    }
+    if (!server_answer(sv, &ln->g.samp, &ln->c->held, NULL, 0, row, &ln->t, ln->c->err))
+    {
+      lane_fail(m, ln);
+      return;
+    }
   }
   ln->st = ANSWERING, ln->t1 = t1;
   (void)multi_emit_pending(m, ln);
@@ -85,9 +124,15 @@ static void finish_prefill_batch(Multi *m, Lane *const *bl, const uint32_t *rows
   bool picked[OSMOS_MAX_RUNS] = {false};
   for (uint32_t j = 0; j < nf;)
   {
+    if (fin[j]->gram_st)
+    {
+      j++;
+      continue;
+    }
     const bool sampled = osmos_sampled(&fin[j]->g.samp);
     uint32_t end = j + 1;
-    while (end < nf && frow[end] == frow[j] + (end - j) && osmos_sampled(&fin[end]->g.samp) == sampled &&
+    while (end < nf && !fin[end]->gram_st && frow[end] == frow[j] + (end - j) &&
+           osmos_sampled(&fin[end]->g.samp) == sampled &&
            (!sampled || multi_same_samp_params(&fin[j]->g.samp, &fin[end]->g.samp)))
       end++;
     const uint32_t cnt = end - j;

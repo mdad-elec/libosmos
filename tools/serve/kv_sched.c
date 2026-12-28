@@ -100,7 +100,10 @@ bool multi_preempt_reading(Multi *m, uint64_t after)
   if (!multi_wait_push_front_t0(m, &saved, ln->t0))
     return false;
   const uint32_t had = oseq_pages(ln->c->s);
-  ln->g.ids = NULL, ln->g.img = NULL, ln->g.n_img = 0, ln->st = IDLE;
+  grammar_state_destroy(ln->gram_st), ln->gram_st = NULL;
+  grammar_state_destroy(ln->gram_tmp), ln->gram_tmp = NULL;
+  ln->g.ids = NULL, ln->g.img = NULL, ln->g.n_img = 0, ln->g.grammar_ir = NULL, ln->g.grammar_bytes = 0,
+  ln->g.has_grammar = false, ln->st = IDLE;
   char fwhy[OSMOS_ERR] = "";
   if (!conv_cancel_read(ln->c, m->sv) && !conv_failed(ln->c, m->sv, fwhy))
     return multi_fatal(m, fwhy), false;

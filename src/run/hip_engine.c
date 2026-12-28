@@ -237,6 +237,7 @@ void osmos_destroy(Osmos *e)
   osmos_calib_end(e);
   if (e->impl)
     e->fam->destroy(e->impl); /* (the family's build, its borrowed ledger still here) */
+  ledger_free(e->ledger, e->arg_scr), ledger_free(e->ledger, e->dmask), ledger_host_free(e->ledger, e->hmask);
   ledger_free(e->ledger, e->samp_scr), ledger_host_free(e->ledger, e->hpick);
   ledger_free(e->ledger, e->drow), ledger_free(e->ledger, e->dpick);
   ledger_destroy(e->ledger); /* last: everything it counted returned */
@@ -590,6 +591,140 @@ bool osmos_sample_except(Osmos *e, uint32_t row, const OsmosSampling *s, uint64_
         hipMemcpyAsync(e->drow + except[i], &ninf, sizeof ninf, hipMemcpyHostToDevice, st) != hipSuccess)
       return osmos_fail(err, "a GPU call failed (a row's copy)");
   return draw_batch_u(e, e->drow, 1, e->vocab, &k, s, NULL, NULL, position, id, err);
+}
+
+#define ENGINE_MASK_CAP_INIT 32u /* initial lazy GPU/pinned mask staging rows (grows up to OSMOS_SAMPLE_MAX) */
+
+static bool ensure_mask_buf(Osmos *e, uint32_t need_rows, bool need_arg_scr, char err[OSMOS_ERR])
+{
+  const uint32_t words = (e->vocab + 31u) / 32u;
+  const uint32_t want = need_rows < OSMOS_SAMPLE_MAX ? need_rows : OSMOS_SAMPLE_MAX;
+  if (want > e->mask_cap)
+  {
+    uint32_t cap = e->mask_cap ? e->mask_cap : ENGINE_MASK_CAP_INIT;
+    while (cap < want)
+      cap = cap > OSMOS_SAMPLE_MAX / 2u ? OSMOS_SAMPLE_MAX : cap * 2u;
+    const size_t bytes = (size_t)cap * (size_t)words * sizeof(uint32_t);
+    uint32_t *nd = NULL, *nh = NULL;
+    if (!ledger_check(e->ledger, ledger_malloc(e->ledger, (void **)&nd, bytes), err, "the engine's grammar masks") ||
+        !ledger_check(e->ledger, ledger_host_malloc(e->ledger, (void **)&nh, bytes, 0), err,
+                      "the engine's grammar host masks"))
+    {
+      ledger_free(e->ledger, nd);
+      ledger_host_free(e->ledger, nh);
+      return false;
+    }
+    ledger_free(e->ledger, e->dmask);
+    ledger_host_free(e->ledger, e->hmask);
+    e->dmask = nd, e->hmask = nh, e->mask_cap = cap;
+  }
+  if (need_arg_scr && !e->arg_scr)
+  {
+    if (!ledger_check(e->ledger, ledger_malloc(e->ledger, &e->arg_scr, ops_argmax_scratch(OSMOS_SAMPLE_MAX)), err,
+                      "the engine's masked argmax scratch"))
+      return false;
+  }
+  return true;
+}
+
+static bool stage_masks(Osmos *e, const uint32_t *mask, uint32_t mask_stride, uint32_t off, uint32_t nr, hipStream_t st)
+{
+  const uint32_t words = (e->vocab + 31u) / 32u;
+  if (mask_stride == words)
+    memcpy(e->hmask, mask + (size_t)off * mask_stride, (size_t)nr * words * sizeof(uint32_t));
+  else
+    for (uint32_t r = 0; r < nr; r++)
+      memcpy(e->hmask + (size_t)r * words, mask + (size_t)(off + r) * mask_stride, (size_t)words * sizeof(uint32_t));
+  return hipMemcpyAsync(e->dmask, e->hmask, (size_t)nr * words * sizeof(uint32_t), hipMemcpyHostToDevice, st) ==
+         hipSuccess;
+}
+
+bool osmos_greedy_masked(Osmos *e, uint32_t row0, uint32_t rows, const uint32_t *mask, uint32_t mask_stride,
+                         int32_t *ids, char err[OSMOS_ERR])
+{
+  osmos_clear(err);
+  if (!mask)
+    return osmos_greedy(e, row0, rows, ids, err);
+  if (!e || !ids || !rows)
+    return osmos_fail(err, "no engine or rows");
+  const uint32_t words = (e->vocab + 31u) / 32u;
+  if (mask_stride < words)
+    return osmos_fail(err, "mask_stride %u smaller than vocab mask words %u", mask_stride, words);
+  KeptView k;
+  if (!kept_contiguous(e, row0, rows, &k, err))
+    return false;
+  if (!kept_need(&k, row0, rows, INFINITY))
+    return osmos_fail(err, "a GPU call failed (the rows' scores)");
+  if (!ensure_mask_buf(e, rows, true, err))
+    return false;
+  const hipStream_t st = (hipStream_t)k.stream;
+  const float *dev = k.logits + (uint64_t)k.slot[row0] * k.V;
+  for (uint32_t off = 0; off < rows; off += e->mask_cap)
+  {
+    const uint32_t nr = rows - off < e->mask_cap ? rows - off : e->mask_cap;
+    if (!stage_masks(e, mask, mask_stride, off, nr, st) ||
+        !ops_argmax_masked(dev + (uint64_t)off * k.V, e->vocab, nr, k.V, e->dmask, words, e->dpick, e->arg_scr,
+                           k.stream) ||
+        hipMemcpyAsync(e->hpick, e->dpick, (size_t)nr * sizeof *ids, hipMemcpyDeviceToHost, st) != hipSuccess ||
+        !sample_wait(&k, st))
+      return osmos_fail(err, "a GPU call failed (a masked greedy token)");
+    memcpy(ids + off, e->hpick, (size_t)nr * sizeof *ids);
+    for (uint32_t i = 0; i < nr; i++)
+      if (ids[off + i] < 0)
+        return osmos_fail(err, "a masked row has NaN or zero allowed tokens");
+  }
+  return true;
+}
+
+bool osmos_sample_masked(Osmos *e, uint32_t row0, uint32_t rows, const OsmosSampling *s, const uint64_t *seeds,
+                         const uint64_t *pos, uint64_t pos0, const uint32_t *mask, uint32_t mask_stride, int32_t *ids,
+                         char err[OSMOS_ERR])
+{
+  osmos_clear(err);
+  if (s && (!isfinite(s->temperature) || s->temperature < 0))
+    return osmos_fail(err, "sampling: temperature must be finite and >= 0");
+  if (!osmos_sampled(s))
+    return osmos_greedy_masked(e, row0, rows, mask, mask_stride, ids, err);
+  if (!mask)
+  {
+    if (seeds && pos)
+      return osmos_sample_rows(e, row0, rows, s, seeds, pos, ids, err);
+    return osmos_sample_batch(e, row0, rows, s, pos0, ids, err);
+  }
+  if (!e || !ids || !rows)
+    return osmos_fail(err, "no engine or rows");
+  if (!sampling_valid(s, err))
+    return false;
+  const uint32_t words = (e->vocab + 31u) / 32u;
+  if (mask_stride < words)
+    return osmos_fail(err, "mask_stride %u smaller than vocab mask words %u", mask_stride, words);
+  KeptView k;
+  if (!kept_contiguous(e, row0, rows, &k, err))
+    return false;
+  if (!kept_need(&k, row0, rows, INFINITY))
+    return osmos_fail(err, "a GPU call failed (the rows' scores)");
+  if (!ensure_mask_buf(e, rows, false, err))
+    return false;
+  const hipStream_t st = (hipStream_t)k.stream;
+  const float *dev = k.logits + (uint64_t)k.slot[row0] * k.V;
+  for (uint32_t off = 0; off < rows; off += e->mask_cap)
+  {
+    const uint32_t nr = rows - off < e->mask_cap ? rows - off : e->mask_cap;
+    float u[OSMOS_SAMPLE_MAX];
+    for (uint32_t i = 0; i < nr; i++)
+      u[i] = ops_draw_uniform(seeds ? seeds[off + i] : s->seed, pos ? pos[off + i] : pos0 + off + i);
+    if (!stage_masks(e, mask, mask_stride, off, nr, st) ||
+        !ops_sample_masked_batch(dev + (uint64_t)off * k.V, e->vocab, nr, k.V, s->temperature, s->top_p, s->top_k,
+                                 s->min_p, u, e->dmask, words, e->dpick, e->samp_scr, k.stream) ||
+        hipMemcpyAsync(e->hpick, e->dpick, (size_t)nr * sizeof *ids, hipMemcpyDeviceToHost, st) != hipSuccess ||
+        !sample_wait(&k, st))
+      return osmos_fail(err, "a GPU call failed (a masked sampled token)");
+    memcpy(ids + off, e->hpick, (size_t)nr * sizeof *ids);
+    for (uint32_t i = 0; i < nr; i++)
+      if (ids[off + i] < 0)
+        return osmos_fail(err, "a masked sampled row has NaN/+inf or zero allowed tokens");
+  }
+  return true;
 }
 
 uint32_t osmos_block(const Osmos *e) { return e ? e->fam->block(e->impl) : 0; }

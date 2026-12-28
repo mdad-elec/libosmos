@@ -1,0 +1,703 @@
+/* GrammarIr builder, left-recursion validator, and KMP setup (grammar.h) */
+#include "grammar_impl.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ---- FNV-1a & KMP helpers ---- */
+
+uint64_t gram_fnv1a_init(void) { return UINT64_C(14695981039346656037); }
+
+uint64_t gram_fnv1a_update(uint64_t h, const void *data, size_t len)
+{
+  const uint8_t *p = (const uint8_t *)data;
+  for (size_t i = 0; i < len; i++)
+    h = (h ^ (uint64_t)p[i]) * UINT64_C(1099511628211);
+  return h;
+}
+
+void gram_kmp_build(const uint8_t *pat, uint32_t len, uint8_t *fail)
+{
+  if (!len)
+    return;
+  fail[0] = 0;
+  uint8_t k = 0;
+  for (uint32_t i = 1; i < len; i++)
+  {
+    while (k > 0 && pat[i] != pat[k])
+      k = fail[k - 1];
+    if (pat[i] == pat[k])
+      k++;
+    fail[i] = k;
+  }
+}
+
+uint8_t gram_kmp_step(const uint8_t *pat, uint32_t len, const uint8_t *fail, uint8_t state, uint8_t byte)
+{
+  uint8_t k = state;
+  while (k > 0 && (k >= len || pat[k] != byte))
+    k = fail[k - 1];
+  if (k < len && pat[k] == byte)
+    k++;
+  return k;
+}
+
+bool gram_ir_is_stop(const GrammarIr *ir, int32_t tok_id)
+{
+  for (uint32_t i = 0; i < ir->n_stops; i++)
+    if (ir->stop_tokens[i] == tok_id)
+      return true;
+  return false;
+}
+
+bool gram_ir_is_ban_tok(const GrammarIr *ir, int32_t tok_id)
+{
+  for (uint32_t i = 0; i < ir->n_bans; i++)
+    if (ir->ban_tokens[i] == tok_id)
+      return true;
+  return false;
+}
+
+void gram_ir_finalize_runtime(GrammarIr *ir)
+{
+  for (uint32_t i = 0; i < ir->n_forbids; i++)
+  {
+    memset(ir->forbids[i].fail, 0, sizeof ir->forbids[i].fail);
+    if (ir->forbids[i].len > 0 && ir->forbids[i].len <= GRAM_MAX_FORBID_LEN &&
+        ir->forbids[i].off <= ir->n_bytes && ir->forbids[i].len <= ir->n_bytes - ir->forbids[i].off)
+      gram_kmp_build(ir->bytes + ir->forbids[i].off, ir->forbids[i].len, ir->forbids[i].fail);
+  }
+  uint64_t h = gram_fnv1a_init();
+  const uint8_t hdr[4] = {ir->mode, ir->trig_kind, ir->trig_ban_stops ? 1 : 0, 0};
+  h = gram_fnv1a_update(h, hdr, sizeof hdr);
+  h = gram_fnv1a_update(h, &ir->root_rule, sizeof ir->root_rule);
+  h = gram_fnv1a_update(h, &ir->n_trig, sizeof ir->n_trig);
+  if (ir->n_trig)
+    h = gram_fnv1a_update(h, ir->trig_toks, ir->n_trig * sizeof *ir->trig_toks);
+  h = gram_fnv1a_update(h, &ir->n_stops, sizeof ir->n_stops);
+  if (ir->n_stops)
+    h = gram_fnv1a_update(h, ir->stop_tokens, ir->n_stops * sizeof *ir->stop_tokens);
+  h = gram_fnv1a_update(h, &ir->n_bans, sizeof ir->n_bans);
+  if (ir->n_bans)
+    h = gram_fnv1a_update(h, ir->ban_tokens, ir->n_bans * sizeof *ir->ban_tokens);
+  h = gram_fnv1a_update(h, &ir->n_rules, sizeof ir->n_rules);
+  if (ir->n_rules)
+    h = gram_fnv1a_update(h, ir->rules, ir->n_rules * sizeof *ir->rules);
+  h = gram_fnv1a_update(h, &ir->n_alts, sizeof ir->n_alts);
+  if (ir->n_alts)
+    h = gram_fnv1a_update(h, ir->alts, ir->n_alts * sizeof *ir->alts);
+  h = gram_fnv1a_update(h, &ir->n_elems, sizeof ir->n_elems);
+  for (uint32_t i = 0; i < ir->n_elems; i++)
+  {
+    const uint32_t e[3] = {ir->elems[i].kind, ir->elems[i].a, ir->elems[i].b};
+    h = gram_fnv1a_update(h, e, sizeof e);
+  }
+  h = gram_fnv1a_update(h, &ir->n_bytes, sizeof ir->n_bytes);
+  if (ir->n_bytes)
+    h = gram_fnv1a_update(h, ir->bytes, ir->n_bytes);
+  h = gram_fnv1a_update(h, &ir->n_classes, sizeof ir->n_classes);
+  if (ir->n_classes)
+    h = gram_fnv1a_update(h, ir->classes, ir->n_classes * sizeof *ir->classes);
+  h = gram_fnv1a_update(h, &ir->n_forbids, sizeof ir->n_forbids);
+  for (uint32_t i = 0; i < ir->n_forbids; i++)
+  {
+    const uint32_t f[2] = {ir->forbids[i].off, ir->forbids[i].len};
+    h = gram_fnv1a_update(h, f, sizeof f);
+  }
+  ir->hash = h;
+}
+
+uint64_t grammar_ir_hash(const GrammarIr *ir) { return ir ? ir->hash : 0; }
+
+void grammar_ir_destroy(GrammarIr *ir)
+{
+  if (!ir)
+    return;
+  free(ir->rules);
+  free(ir->alts);
+  free(ir->elems);
+  free(ir->bytes);
+  free(ir->classes);
+  free(ir->forbids);
+  free(ir);
+}
+
+/* ---- Validator (bounds + left-corner cycle check) ---- */
+
+static bool valid_tok_id(int32_t id, int32_t vocab) { return id >= 0 && (vocab <= 0 || id < vocab); }
+
+bool grammar_ir_validate(const GrammarIr *ir, int32_t vocab, char err[OSMOS_ERR])
+{
+  osmos_clear(err);
+  if (!ir)
+    return osmos_fail(err, "grammar: null IR"), false;
+  if (ir->mode != GRAM_MODE_CFG && ir->mode != GRAM_MODE_BAN)
+    return osmos_fail(err, "grammar: unknown mode %u", ir->mode), false;
+  if (ir->trig_kind != GRAM_TRIG_IMMEDIATE && ir->trig_kind != GRAM_TRIG_AFTER_SEQ)
+    return osmos_fail(err, "grammar: unknown trigger kind %u", ir->trig_kind), false;
+  if (ir->n_trig > GRAM_MAX_TRIG_SEQS || ir->n_stops > GRAM_MAX_STOPS || ir->n_bans > GRAM_MAX_BANS ||
+      ir->n_rules > GRAM_MAX_RULES || ir->n_alts > GRAM_MAX_ALTS || ir->n_elems > GRAM_MAX_ELEMS ||
+      ir->n_bytes > GRAM_MAX_BYTES || ir->n_classes > GRAM_MAX_CLASSES || ir->n_forbids > GRAM_MAX_FORBIDS)
+    return osmos_fail(err, "grammar: IR exceeds safety limits"), false;
+
+  if (ir->trig_kind == GRAM_TRIG_AFTER_SEQ && ir->n_trig == 0)
+    return osmos_fail(err, "grammar: trigger sequence is empty"), false;
+  for (uint32_t i = 0; i < ir->n_trig; i++)
+    if (!valid_tok_id(ir->trig_toks[i], vocab))
+      return osmos_fail(err, "grammar: trigger token %d out of range", ir->trig_toks[i]), false;
+  for (uint32_t i = 0; i < ir->n_stops; i++)
+    if (!valid_tok_id(ir->stop_tokens[i], vocab))
+      return osmos_fail(err, "grammar: stop token %d out of range", ir->stop_tokens[i]), false;
+  for (uint32_t i = 0; i < ir->n_bans; i++)
+    if (!valid_tok_id(ir->ban_tokens[i], vocab))
+      return osmos_fail(err, "grammar: ban token %d out of range", ir->ban_tokens[i]), false;
+
+  for (uint32_t i = 0; i < ir->n_forbids; i++)
+  {
+    const uint32_t off = ir->forbids[i].off, len = ir->forbids[i].len;
+    if (len == 0 || len > GRAM_MAX_FORBID_LEN || off > ir->n_bytes || len > ir->n_bytes - off)
+      return osmos_fail(err, "grammar: invalid forbid string %u", i), false;
+  }
+
+  if (ir->mode == GRAM_MODE_BAN)
+    return true;
+
+  if (ir->n_rules == 0 || ir->root_rule >= ir->n_rules)
+    return osmos_fail(err, "grammar: invalid root rule %u (n_rules=%u)", ir->root_rule, ir->n_rules), false;
+
+  for (uint32_t r = 0; r < ir->n_rules; r++)
+  {
+    const GramRule *ru = &ir->rules[r];
+    if (ru->n_alts == 0 || ru->alt_off > ir->n_alts || ru->n_alts > ir->n_alts - ru->alt_off)
+      return osmos_fail(err, "grammar: invalid rule %u alternatives", r), false;
+  }
+  for (uint32_t a = 0; a < ir->n_alts; a++)
+  {
+    const GramAlt *al = &ir->alts[a];
+    if (al->elem_off > ir->n_elems || al->n_elems > ir->n_elems - al->elem_off)
+      return osmos_fail(err, "grammar: invalid alt %u elements", a), false;
+  }
+  for (uint32_t i = 0; i < ir->n_elems; i++)
+  {
+    const GramElem e = ir->elems[i];
+    switch (e.kind)
+    {
+    case GRAM_LIT:
+      if (e.b == 0 || e.a > ir->n_bytes || e.b > ir->n_bytes - e.a)
+        return osmos_fail(err, "grammar: invalid literal at elem %u", i), false;
+      break;
+    case GRAM_BYTE_CLASS:
+    case GRAM_UTF8_STAR:
+    case GRAM_UTF8_CHAR:
+      if (e.a >= ir->n_classes)
+        return osmos_fail(err, "grammar: class index %u out of range", e.a), false;
+      break;
+    case GRAM_RULE:
+      if (e.a >= ir->n_rules)
+        return osmos_fail(err, "grammar: rule index %u out of range", e.a), false;
+      break;
+    case GRAM_TOK:
+    case GRAM_UNTIL_TOK:
+      if (!valid_tok_id((int32_t)e.a, vocab))
+        return osmos_fail(err, "grammar: token id %u out of range", e.a), false;
+      break;
+    case GRAM_FORBID_STAR:
+      if (e.a >= ir->n_forbids)
+        return osmos_fail(err, "grammar: forbid index %u out of range", e.a), false;
+      break;
+    default:
+      return osmos_fail(err, "grammar: unknown element kind %u", e.kind), false;
+    }
+  }
+
+  /* 1. Compute nullable[0..n_rules-1] fixed point */
+  uint8_t *nullable = calloc(ir->n_rules, 1);
+  uint8_t *color = calloc(ir->n_rules, 1);
+  typedef struct DfsItem
+  {
+    uint32_t rule;
+    uint32_t alt_i;
+    uint32_t elem_i;
+  } DfsItem;
+  DfsItem *stk = malloc(ir->n_rules * sizeof *stk);
+  if (!nullable || !color || !stk)
+  {
+    free(nullable), free(color), free(stk);
+    return osmos_fail(err, "grammar: out of memory"), false;
+  }
+
+  bool changed = true;
+  while (changed)
+  {
+    changed = false;
+    for (uint32_t r = 0; r < ir->n_rules; r++)
+    {
+      if (nullable[r])
+        continue;
+      const GramRule *ru = &ir->rules[r];
+      for (uint32_t ai = 0; ai < ru->n_alts; ai++)
+      {
+        const GramAlt *al = &ir->alts[ru->alt_off + ai];
+        bool alt_null = true;
+        for (uint32_t ei = 0; ei < al->n_elems; ei++)
+        {
+          const GramElem e = ir->elems[al->elem_off + ei];
+          const bool en = (e.kind == GRAM_UTF8_STAR || e.kind == GRAM_FORBID_STAR) ||
+                          (e.kind == GRAM_RULE && nullable[e.a]);
+          if (!en)
+          {
+            alt_null = false;
+            break;
+          }
+        }
+        if (alt_null)
+        {
+          nullable[r] = 1;
+          changed = true;
+          break;
+        }
+      }
+    }
+  }
+
+  /* 2. Iterative 3-color DFS over left-corner edges (detects direct & indirect left recursion and epsilon cycles) */
+  bool cycle = false;
+  for (uint32_t start = 0; start < ir->n_rules && !cycle; start++)
+  {
+    if (color[start] != 0)
+      continue;
+    uint32_t sp = 0;
+    color[start] = 1;
+    stk[sp++] = (DfsItem){start, 0, 0};
+    while (sp > 0 && !cycle)
+    {
+      DfsItem *top = &stk[sp - 1];
+      const GramRule *ru = &ir->rules[top->rule];
+      bool pushed = false;
+      while (top->alt_i < ru->n_alts)
+      {
+        const GramAlt *al = &ir->alts[ru->alt_off + top->alt_i];
+        if (top->elem_i >= al->n_elems)
+        {
+          top->alt_i++;
+          top->elem_i = 0;
+          continue;
+        }
+        const GramElem e = ir->elems[al->elem_off + top->elem_i];
+        top->elem_i++;
+        if (e.kind == GRAM_RULE)
+        {
+          const uint32_t dst = e.a;
+          const bool dst_null = nullable[dst] != 0;
+          if (!dst_null)
+          {
+            /* after handling dst, no further elements in this alt are left-corner reachable */
+            top->alt_i++;
+            top->elem_i = 0;
+          }
+          if (color[dst] == 1)
+          {
+            cycle = true;
+            break;
+          }
+          if (color[dst] == 0)
+          {
+            color[dst] = 1;
+            stk[sp++] = (DfsItem){dst, 0, 0};
+            pushed = true;
+            break;
+          }
+        }
+        else if (e.kind != GRAM_UTF8_STAR && e.kind != GRAM_FORBID_STAR)
+        {
+          /* non-nullable terminal ends left-corner reachability in this alt */
+          top->alt_i++;
+          top->elem_i = 0;
+        }
+      }
+      if (!pushed && !cycle)
+      {
+        color[top->rule] = 2;
+        sp--;
+      }
+    }
+  }
+
+  free(nullable), free(color), free(stk);
+  if (cycle)
+    return osmos_fail(err, "grammar: left-recursive or epsilon cycle in rules"), false;
+  return true;
+}
+
+/* ---- GrammarBuilder ---- */
+
+typedef struct BuildAlt
+{
+  GramElem *elems;
+  uint32_t n_elems;
+} BuildAlt;
+
+typedef struct BuildRule
+{
+  BuildAlt *alts;
+  uint32_t n_alts, cap_alts;
+} BuildRule;
+
+typedef struct BuildForbid
+{
+  uint32_t off, len;
+} BuildForbid;
+
+struct GrammarBuilder
+{
+  uint8_t mode;
+  uint8_t trig_kind;
+  bool trig_ban_stops;
+  int32_t root_rule;
+
+  uint32_t n_trig;
+  int32_t trig_toks[GRAM_MAX_TRIG_SEQS];
+
+  uint32_t n_stops;
+  int32_t stop_tokens[GRAM_MAX_STOPS];
+
+  uint32_t n_bans;
+  int32_t ban_tokens[GRAM_MAX_BANS];
+
+  BuildRule *rules;
+  uint32_t n_rules, cap_rules;
+  uint32_t total_alts, total_elems;
+
+  uint8_t *bytes;
+  uint32_t n_bytes, cap_bytes;
+
+  GramByteClass *classes;
+  uint32_t n_classes, cap_classes;
+
+  BuildForbid *forbids;
+  uint32_t n_forbids, cap_forbids;
+
+  bool failed;
+  char err[OSMOS_ERR];
+};
+
+static void bfail(GrammarBuilder *b, const char *why)
+{
+  if (b && !b->failed)
+  {
+    b->failed = true;
+    osmos_fail(b->err, "grammar: %s", why);
+  }
+}
+
+GrammarBuilder *gram_build_create(void)
+{
+  GrammarBuilder *b = calloc(1, sizeof *b);
+  if (b)
+  {
+    b->mode = GRAM_MODE_CFG;
+    b->trig_kind = GRAM_TRIG_IMMEDIATE;
+    b->root_rule = -1;
+  }
+  return b;
+}
+
+void gram_build_destroy(GrammarBuilder *b)
+{
+  if (!b)
+    return;
+  for (uint32_t r = 0; r < b->n_rules; r++)
+  {
+    for (uint32_t a = 0; a < b->rules[r].n_alts; a++)
+      free(b->rules[r].alts[a].elems);
+    free(b->rules[r].alts);
+  }
+  free(b->rules);
+  free(b->bytes);
+  free(b->classes);
+  free(b->forbids);
+  free(b);
+}
+
+bool gram_build_ok(const GrammarBuilder *b) { return b && !b->failed; }
+
+int32_t gram_build_rule(GrammarBuilder *b)
+{
+  if (!b || b->failed)
+    return -1;
+  if (b->n_rules >= GRAM_MAX_RULES)
+    return bfail(b, "rule limit exceeded"), -1;
+  if (b->n_rules == b->cap_rules)
+  {
+    const uint32_t nc = b->cap_rules ? b->cap_rules * 2u : 32u;
+    BuildRule *nr = realloc(b->rules, nc * sizeof *nr);
+    if (!nr)
+      return bfail(b, "out of memory"), -1;
+    b->rules = nr;
+    b->cap_rules = nc;
+  }
+  const int32_t id = (int32_t)b->n_rules++;
+  b->rules[id] = (BuildRule){0};
+  return id;
+}
+
+bool gram_build_set_mode(GrammarBuilder *b, GramMode mode, int32_t root_rule)
+{
+  if (!b || b->failed)
+    return false;
+  if (mode != GRAM_MODE_CFG && mode != GRAM_MODE_BAN)
+    return bfail(b, "invalid mode"), false;
+  b->mode = (uint8_t)mode;
+  b->root_rule = root_rule;
+  return true;
+}
+
+bool gram_build_set_trigger(GrammarBuilder *b, GramTrigKind kind, const int32_t *toks, uint32_t n_toks,
+                            bool ban_stops)
+{
+  if (!b || b->failed)
+    return false;
+  if (kind != GRAM_TRIG_IMMEDIATE && kind != GRAM_TRIG_AFTER_SEQ)
+    return bfail(b, "invalid trigger kind"), false;
+  if (n_toks > GRAM_MAX_TRIG_SEQS || (kind == GRAM_TRIG_AFTER_SEQ && (n_toks == 0 || !toks)))
+    return bfail(b, "invalid trigger sequence"), false;
+  for (uint32_t i = 0; i < n_toks; i++)
+    if (toks[i] < 0)
+      return bfail(b, "negative trigger token"), false;
+  b->trig_kind = (uint8_t)kind;
+  b->n_trig = n_toks;
+  b->trig_ban_stops = ban_stops;
+  for (uint32_t i = 0; i < n_toks; i++)
+    b->trig_toks[i] = toks[i];
+  return true;
+}
+
+bool gram_build_add_stop(GrammarBuilder *b, int32_t tok_id)
+{
+  if (!b || b->failed)
+    return false;
+  if (tok_id < 0)
+    return bfail(b, "negative stop token"), false;
+  for (uint32_t i = 0; i < b->n_stops; i++)
+    if (b->stop_tokens[i] == tok_id)
+      return true;
+  if (b->n_stops >= GRAM_MAX_STOPS)
+    return bfail(b, "stop token limit exceeded"), false;
+  b->stop_tokens[b->n_stops++] = tok_id;
+  return true;
+}
+
+bool gram_build_add_ban(GrammarBuilder *b, int32_t tok_id)
+{
+  if (!b || b->failed)
+    return false;
+  if (tok_id < 0)
+    return bfail(b, "negative ban token"), false;
+  for (uint32_t i = 0; i < b->n_bans; i++)
+    if (b->ban_tokens[i] == tok_id)
+      return true;
+  if (b->n_bans >= GRAM_MAX_BANS)
+    return bfail(b, "ban token limit exceeded"), false;
+  b->ban_tokens[b->n_bans++] = tok_id;
+  return true;
+}
+
+int32_t gram_build_add_class(GrammarBuilder *b, const GramByteClass *cls)
+{
+  if (!b || b->failed || !cls)
+    return -1;
+  for (uint32_t i = 0; i < b->n_classes; i++)
+    if (memcmp(&b->classes[i], cls, sizeof *cls) == 0)
+      return (int32_t)i;
+  if (b->n_classes >= GRAM_MAX_CLASSES)
+    return bfail(b, "byte class limit exceeded"), -1;
+  if (b->n_classes == b->cap_classes)
+  {
+    const uint32_t nc = b->cap_classes ? b->cap_classes * 2u : 16u;
+    GramByteClass *p = realloc(b->classes, nc * sizeof *p);
+    if (!p)
+      return bfail(b, "out of memory"), -1;
+    b->classes = p;
+    b->cap_classes = nc;
+  }
+  const int32_t idx = (int32_t)b->n_classes++;
+  b->classes[idx] = *cls;
+  return idx;
+}
+
+static bool append_bytes(GrammarBuilder *b, const char *s, size_t len, uint32_t *out_off)
+{
+  if (len == 0 || !s || len > GRAM_MAX_BYTES || b->n_bytes > GRAM_MAX_BYTES - (uint32_t)len)
+    return bfail(b, "byte pool limit exceeded"), false;
+  const uint32_t need = b->n_bytes + (uint32_t)len;
+  if (need > b->cap_bytes)
+  {
+    uint32_t nc = b->cap_bytes ? b->cap_bytes : 256u;
+    while (nc < need)
+      nc = nc > GRAM_MAX_BYTES / 2u ? GRAM_MAX_BYTES : nc * 2u;
+    uint8_t *p = realloc(b->bytes, nc);
+    if (!p)
+      return bfail(b, "out of memory"), false;
+    b->bytes = p;
+    b->cap_bytes = nc;
+  }
+  *out_off = b->n_bytes;
+  memcpy(b->bytes + b->n_bytes, s, len);
+  b->n_bytes = need;
+  return true;
+}
+
+int32_t gram_build_add_forbid(GrammarBuilder *b, const char *s, size_t len)
+{
+  if (!b || b->failed)
+    return -1;
+  if (!s || len == 0 || len > GRAM_MAX_FORBID_LEN)
+    return bfail(b, "invalid forbid string length"), -1;
+  for (uint32_t i = 0; i < b->n_forbids; i++)
+    if (b->forbids[i].len == len && memcmp(b->bytes + b->forbids[i].off, s, len) == 0)
+      return (int32_t)i;
+  if (b->n_forbids >= GRAM_MAX_FORBIDS)
+    return bfail(b, "forbid string limit exceeded"), -1;
+  uint32_t off = 0;
+  if (!append_bytes(b, s, len, &off))
+    return -1;
+  if (b->n_forbids == b->cap_forbids)
+  {
+    const uint32_t nc = b->cap_forbids ? b->cap_forbids * 2u : 8u;
+    BuildForbid *p = realloc(b->forbids, nc * sizeof *p);
+    if (!p)
+      return bfail(b, "out of memory"), -1;
+    b->forbids = p;
+    b->cap_forbids = nc;
+  }
+  const int32_t idx = (int32_t)b->n_forbids++;
+  b->forbids[idx] = (BuildForbid){off, (uint32_t)len};
+  return idx;
+}
+
+GramElem gram_build_lit(GrammarBuilder *b, const char *s, size_t len)
+{
+  uint32_t off = 0;
+  if (!b || b->failed || !append_bytes(b, s, len, &off))
+    return (GramElem){GRAM_LIT, 0, 0};
+  return (GramElem){GRAM_LIT, off, (uint32_t)len};
+}
+
+bool gram_build_add_alt(GrammarBuilder *b, int32_t rule_id, const GramElem *elems, uint32_t n_elems)
+{
+  if (!b || b->failed)
+    return false;
+  if (rule_id < 0 || (uint32_t)rule_id >= b->n_rules)
+    return bfail(b, "invalid rule id"), false;
+  if (b->total_alts >= GRAM_MAX_ALTS)
+    return bfail(b, "alternative limit exceeded"), false;
+  if (n_elems > GRAM_MAX_ELEMS || b->total_elems > GRAM_MAX_ELEMS - n_elems)
+    return bfail(b, "element limit exceeded"), false;
+  if (n_elems > 0 && !elems)
+    return bfail(b, "null elements"), false;
+  BuildRule *ru = &b->rules[rule_id];
+  if (ru->n_alts == ru->cap_alts)
+  {
+    const uint32_t nc = ru->cap_alts ? ru->cap_alts * 2u : 4u;
+    BuildAlt *na = realloc(ru->alts, nc * sizeof *na);
+    if (!na)
+      return bfail(b, "out of memory"), false;
+    ru->alts = na;
+    ru->cap_alts = nc;
+  }
+  GramElem *cp = NULL;
+  if (n_elems > 0)
+  {
+    cp = malloc(n_elems * sizeof *cp);
+    if (!cp)
+      return bfail(b, "out of memory"), false;
+    memcpy(cp, elems, n_elems * sizeof *cp);
+  }
+  ru->alts[ru->n_alts++] = (BuildAlt){cp, n_elems};
+  b->total_alts++;
+  b->total_elems += n_elems;
+  return true;
+}
+
+GrammarIr *gram_build_finish(GrammarBuilder *b, char err[OSMOS_ERR])
+{
+  osmos_clear(err);
+  if (!b)
+    return osmos_fail(err, "grammar: null builder"), NULL;
+  if (b->failed)
+  {
+    snprintf(err, OSMOS_ERR, "%s", b->err[0] ? b->err : "grammar: build failed");
+    return NULL;
+  }
+  GrammarIr *ir = calloc(1, sizeof *ir);
+  if (!ir)
+    return osmos_fail(err, "grammar: out of memory"), NULL;
+
+  ir->mode = b->mode;
+  ir->trig_kind = b->trig_kind;
+  ir->trig_ban_stops = b->trig_ban_stops;
+  ir->root_rule = b->root_rule >= 0 ? (uint32_t)b->root_rule : 0u;
+  ir->n_trig = b->n_trig;
+  memcpy(ir->trig_toks, b->trig_toks, sizeof ir->trig_toks);
+  ir->n_stops = b->n_stops;
+  memcpy(ir->stop_tokens, b->stop_tokens, sizeof ir->stop_tokens);
+  ir->n_bans = b->n_bans;
+  memcpy(ir->ban_tokens, b->ban_tokens, sizeof ir->ban_tokens);
+
+  ir->n_rules = b->n_rules;
+  ir->n_alts = b->total_alts;
+  ir->n_elems = b->total_elems;
+  ir->n_bytes = b->n_bytes;
+  ir->n_classes = b->n_classes;
+  ir->n_forbids = b->n_forbids;
+
+  bool ok = true;
+  if (ir->n_rules && !(ir->rules = calloc(ir->n_rules, sizeof *ir->rules)))
+    ok = false;
+  if (ok && ir->n_alts && !(ir->alts = calloc(ir->n_alts, sizeof *ir->alts)))
+    ok = false;
+  if (ok && ir->n_elems && !(ir->elems = calloc(ir->n_elems, sizeof *ir->elems)))
+    ok = false;
+  if (ok && ir->n_bytes && !(ir->bytes = malloc(ir->n_bytes)))
+    ok = false;
+  if (ok && ir->n_classes && !(ir->classes = malloc(ir->n_classes * sizeof *ir->classes)))
+    ok = false;
+  if (ok && ir->n_forbids && !(ir->forbids = calloc(ir->n_forbids, sizeof *ir->forbids)))
+    ok = false;
+  if (!ok)
+  {
+    grammar_ir_destroy(ir);
+    return osmos_fail(err, "grammar: out of memory"), NULL;
+  }
+
+  uint32_t alt_pos = 0, elem_pos = 0;
+  for (uint32_t r = 0; r < b->n_rules; r++)
+  {
+    ir->rules[r] = (GramRule){alt_pos, b->rules[r].n_alts};
+    for (uint32_t a = 0; a < b->rules[r].n_alts; a++)
+    {
+      const BuildAlt *ba = &b->rules[r].alts[a];
+      ir->alts[alt_pos++] = (GramAlt){elem_pos, ba->n_elems};
+      if (ba->n_elems)
+      {
+        memcpy(ir->elems + elem_pos, ba->elems, ba->n_elems * sizeof *ir->elems);
+        elem_pos += ba->n_elems;
+      }
+    }
+  }
+  if (ir->n_bytes)
+    memcpy(ir->bytes, b->bytes, ir->n_bytes);
+  if (ir->n_classes)
+    memcpy(ir->classes, b->classes, ir->n_classes * sizeof *ir->classes);
+  for (uint32_t i = 0; i < ir->n_forbids; i++)
+    ir->forbids[i].off = b->forbids[i].off, ir->forbids[i].len = b->forbids[i].len;
+
+  gram_ir_finalize_runtime(ir);
+  if (!grammar_ir_validate(ir, 0, err))
+  {
+    grammar_ir_destroy(ir);
+    return NULL;
+  }
+  return ir;
+}

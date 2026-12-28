@@ -132,6 +132,13 @@ for line in sys.stdin:
         threading.Thread(target=answer, args=(rid, len(parts[-1].split(","))), daemon=True).start()
     elif line.startswith("IMG "):
         image(line)
+    elif line.startswith("GRAMMAR "):
+        parts = line.split(" ", 2)
+        rid = parts[1].split("=")[1]
+        if os.path.exists(os.path.join(D, "grammar_refuse")):
+            out(f"ERR {rid} fake grammar refused")
+        else:
+            out(f"GRAMMAR {rid} OK")
     elif line.startswith("STOP "):
         with lock:
             stopped.add(line.split()[1])

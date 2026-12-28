@@ -10,6 +10,7 @@
 
 #include "api.h"
 #include "dialect.h"
+#include "dialect_grammar.h"
 #include "osmos/err.h"
 #include "osmos/text/chat_qwen.h"
 
@@ -73,6 +74,9 @@ bool request_tools(const Json *body, size_t budget, Json **out, char err[OSMOS_E
       const Json *nm = fn->type == JSON_OBJECT ? json_get(fn, "name") : NULL;
       if (fn->type != JSON_OBJECT || !nm || nm->type != JSON_STRING || !nm->len || json_has_nul(nm))
         return json_free(arr), osmos_fail(err, "tools: function must be an object with a non-empty name");
+      const Json *st = json_get(fn, "strict");
+      if (st && st->type != JSON_NULL && st->type != JSON_TRUE && st->type != JSON_FALSE)
+        return json_free(arr), osmos_fail(err, "tools: function.strict must be true or false");
       arr->item[i] = json_clone_within(it, &rem, &budget_hit);
     }
     else
@@ -80,6 +84,9 @@ bool request_tools(const Json *body, size_t budget, Json **out, char err[OSMOS_E
       const Json *nm = json_get(it, "name");
       if (!nm || nm->type != JSON_STRING || !nm->len || json_has_nul(nm))
         return json_free(arr), osmos_fail(err, "tools: each tool needs a non-empty name");
+      const Json *st = json_get(it, "strict");
+      if (st && st->type != JSON_NULL && st->type != JSON_TRUE && st->type != JSON_FALSE)
+        return json_free(arr), osmos_fail(err, "tools: strict must be true or false");
       Json *wrap = json_new_container(JSON_OBJECT, 2, &rem, &budget_hit);
       if (wrap &&
           (!json_obj_put(wrap, "type", 4, json_new_string("function", 8, &rem, &budget_hit), &rem, &budget_hit) ||
@@ -116,7 +123,124 @@ bool request_format(const Json *body, JsonBuf *out, char err[OSMOS_ERR])
 void request_free(Request *r)
 {
   json_free(r->messages), json_free(r->tools), json_free(r->effort_value), json_free(r->response_format);
-  r->messages = r->tools = r->effort_value = r->response_format = NULL;
+  json_free(r->rf_schema), free(r->tool_choice_name);
+  r->messages = r->tools = r->effort_value = r->response_format = r->rf_schema = NULL;
+  r->tool_choice_name = NULL;
+}
+
+static bool parse_response_format(const Json *body, Request *r, char *err)
+{
+  const Json *rf = json_get(body, "response_format");
+  if (!rf || rf->type == JSON_NULL)
+    return r->rf_kind = RF_NONE, true;
+  if (rf->type != JSON_OBJECT)
+    return osmos_fail(err, "response_format: text, json_object or json_schema");
+  const Json *tv = json_get(rf, "type");
+  const bool has_t = tv && tv->type == JSON_STRING && !json_has_nul(tv);
+  if (has_t && json_eq(tv->s, tv->len, "text"))
+  {
+    static const char *const kTextKeys[] = {"type"};
+    if (!keys_allowed(rf, "response_format", kTextKeys, 1, err))
+      return false;
+    return r->rf_kind = RF_NONE, true;
+  }
+  if (has_t && json_eq(tv->s, tv->len, "json_object"))
+  {
+    static const char *const kObjKeys[] = {"type"};
+    if (!keys_allowed(rf, "response_format", kObjKeys, 1, err))
+      return false;
+    return r->rf_kind = RF_JSON_OBJECT, true;
+  }
+  if (has_t && json_eq(tv->s, tv->len, "json_schema"))
+  {
+    static const char *const kRfKeys[] = {"type", "json_schema"};
+    if (!keys_allowed(rf, "response_format", kRfKeys, 2, err))
+      return false;
+    const Json *js = json_get(rf, "json_schema");
+    if (!js || js->type != JSON_OBJECT)
+      return osmos_fail(err, "response_format: json_schema needs its schema (an object)");
+    static const char *const kJsKeys[] = {"name", "description", "schema", "strict"};
+    if (!keys_allowed(js, "response_format.json_schema", kJsKeys, 4, err))
+      return false;
+    const Json *nm = json_get(js, "name");
+    if (nm && nm->type != JSON_NULL && (nm->type != JSON_STRING || json_has_nul(nm)))
+      return osmos_fail(err, "response_format.json_schema.name: a string");
+    const Json *desc = json_get(js, "description");
+    if (desc && desc->type != JSON_NULL && (desc->type != JSON_STRING || json_has_nul(desc)))
+      return osmos_fail(err, "response_format.json_schema.description: a string");
+    const Json *st = json_get(js, "strict");
+    if (st && st->type != JSON_NULL && st->type != JSON_TRUE && st->type != JSON_FALSE)
+      return osmos_fail(err, "response_format.json_schema.strict: true or false");
+    const Json *schema = json_get(js, "schema");
+    if (!schema || schema->type != JSON_OBJECT)
+      return osmos_fail(err, "response_format: json_schema needs its schema (an object)");
+    size_t rem = r->tree_budget ? r->tree_budget : API_TREE_MAX;
+    bool budget_hit = false;
+    r->rf_schema = json_clone_within(schema, &rem, &budget_hit);
+    if (!r->rf_schema)
+      return osmos_fail(err, "response_format: %s", budget_hit ? "json: past its memory budget" : "out of memory");
+    r->rf_kind = RF_JSON_SCHEMA;
+    return true;
+  }
+  return osmos_fail(err, "response_format: text, json_object or json_schema");
+}
+
+static bool parse_tool_choice(const Json *body, const Dialect *d, Request *r, char *err)
+{
+  const Json *ptc = json_get(body, "parallel_tool_calls");
+  r->disable_parallel_tools = (ptc && ptc->type == JSON_FALSE);
+  const Json *choice = json_get(body, "tool_choice");
+  if (!choice || choice->type == JSON_NULL)
+    return r->tool_choice = TC_AUTO, true;
+
+  const Json *eff_tools = r->tools;
+  if (!eff_tools && d && d->arch && !strcmp(d->arch, "deepseek41") && r->messages &&
+      r->messages->type == JSON_ARRAY && r->messages->n > 0)
+    eff_tools = json_get(r->messages->item[0], "tools");
+  const bool has_tools = eff_tools && eff_tools->type == JSON_ARRAY && eff_tools->n > 0;
+
+  if (choice->type == JSON_STRING)
+  {
+    if (json_has_nul(choice))
+      return osmos_fail(err, "tool_choice: string holds a NUL byte");
+    if (json_eq(choice->s, choice->len, "auto"))
+      return r->tool_choice = TC_AUTO, true;
+    if (json_eq(choice->s, choice->len, "none"))
+      return r->tool_choice = TC_NONE, true;
+    if (json_eq(choice->s, choice->len, "required"))
+    {
+      if (!has_tools)
+        return osmos_fail(err, "tool_choice: 'required' requires at least one tool in tools");
+      return r->tool_choice = TC_REQUIRED, true;
+    }
+    return osmos_fail(err, "tool_choice: auto, none, required, or {\"type\": \"function\", \"function\": {\"name\": \"...\"}}");
+  }
+  if (choice->type == JSON_OBJECT)
+  {
+    static const char *const kTcKeys[] = {"type", "function"};
+    if (!keys_allowed(choice, "tool_choice", kTcKeys, 2, err))
+      return false;
+    const Json *ty = json_get(choice, "type"), *fn = json_get(choice, "function");
+    if (!ty || ty->type != JSON_STRING || !json_eq(ty->s, ty->len, "function") || !fn || fn->type != JSON_OBJECT)
+      return osmos_fail(err, "tool_choice: object form must be {\"type\": \"function\", \"function\": {\"name\": \"...\"}}");
+    static const char *const kFnKeys[] = {"name"};
+    if (!keys_allowed(fn, "tool_choice.function", kFnKeys, 1, err))
+      return false;
+    const Json *nm = json_get(fn, "name");
+    if (!nm || nm->type != JSON_STRING || !nm->len || json_has_nul(nm))
+      return osmos_fail(err, "tool_choice.function.name: a non-empty string");
+    if (!dialect_tools_have_name(d, eff_tools, nm->s, nm->len))
+      return osmos_fail(err, "tool_choice: unknown tool '%.*s' (not declared in tools)",
+                        (int)(nm->len < 64 ? nm->len : 64), nm->s);
+    r->tool_choice_name = malloc(nm->len + 1u);
+    if (!r->tool_choice_name)
+      return osmos_fail(err, "out of memory");
+    memcpy(r->tool_choice_name, nm->s, nm->len);
+    r->tool_choice_name[nm->len] = '\0';
+    r->tool_choice = TC_NAMED;
+    return true;
+  }
+  return osmos_fail(err, "tool_choice: auto, none, required, or {\"type\": \"function\", \"function\": {\"name\": \"...\"}}");
 }
 
 static bool sampled(const Json *v, double greedy)
@@ -463,7 +587,7 @@ bool request_read_with(const Json *body, const Dialect *d, bool fill_orphans, bo
     return osmos_fail(err, "seed: an integer, 0 or more");
   r->seed = seed && seed->type == JSON_INT ? (unsigned long long)seed_v : drawn_seed();
   r->sampled = r->temperature > 0;
-  const Json *stop = json_get(body, "stop"), *n = json_get(body, "n"), *choice = json_get(body, "tool_choice");
+  const Json *stop = json_get(body, "stop"), *n = json_get(body, "n");
   if (stop && stop->type != JSON_NULL && !(stop->type == JSON_ARRAY && !stop->n))
     return osmos_fail(err, "stop: stop strings are not built (the model's own end of turn ends it)");
   if (n && n->type != JSON_NULL && sampled(n, 1))
@@ -481,45 +605,33 @@ bool request_read_with(const Json *body, const Dialect *d, bool fill_orphans, bo
     return osmos_fail(err, "logprobs: log-probabilities are not built");
   const Json *tl = json_get(body, "tools");
   const bool no_tools = !tl || tl->type == JSON_NULL || (tl->type == JSON_ARRAY && !tl->n);
-  if (choice && !(choice->type == JSON_STRING && json_eq(choice->s, choice->len, "auto")) &&
-      choice->type != JSON_NULL &&
-      !(no_tools && choice->type == JSON_STRING && json_eq(choice->s, choice->len, "none")))
-    return osmos_fail(err, "tool_choice: auto only (a forced or a disabled call is not built)");
   if (!validate_thinking(body, d, ignore, r, err))
     return false;
-  if (!d->has_format)
-  {
-    JsonBuf rf = {0};
-    const bool rf_ok = request_format(body, &rf, err), formatted = rf.n > 0;
-    free(rf.p);
-    if (!rf_ok)
-      return false;
-    if (formatted)
-      return osmos_fail(err, "response_format: %s's template has no response format (text only)", d->arch);
-  }
+  if (!parse_response_format(body, r, err))
+    return request_free(r), false;
   loop_read_with(msgs, !no_tools, r->tree_budget, &r->loop);
   const Json *os = json_get(body, "osmos"), *fo = json_get(os, "fill_orphans");
   if (os && os->type != JSON_OBJECT && os->type != JSON_NULL)
-    return osmos_fail(err, "osmos: an object (its fill_orphans)");
+    return request_free(r), osmos_fail(err, "osmos: an object (its fill_orphans)");
   static const char *const kOsmosKeys[] = {"fill_orphans"};
   if (!keys_allowed(os, "osmos", kOsmosKeys, 1, err))
-    return false;
+    return request_free(r), false;
   if (fo && fo->type != JSON_TRUE && fo->type != JSON_FALSE && fo->type != JSON_NULL)
-    return osmos_fail(err, "osmos.fill_orphans: true or false");
+    return request_free(r), osmos_fail(err, "osmos.fill_orphans: true or false");
   const bool fill = fo && fo->type != JSON_NULL ? fo->type == JSON_TRUE : fill_orphans;
   LoopFillView fview;
   bool use_view = false;
   if (fill && r->loop.n_orphan_calls)
   {
     if (!loop_fill_view_create(body, r->tree_budget, &fview, err))
-      return false;
+      return request_free(r), false;
     use_view = true;
     r->loop.filled = true;
   }
   const bool read = d->read(d, use_view ? &fview.body : body, r, err);
   if (use_view)
     loop_fill_view_destroy(&fview);
-  if (!read)
+  if (!read || !parse_tool_choice(body, d, r, err))
     return request_free(r), false;
   /* validate both max_tokens and max_completion_tokens; max_completion_tokens takes precedence if set */
   unsigned mt_v = 0, mct_v = 0;

@@ -12,7 +12,9 @@
 #include "answer.h"
 #include "api.h"
 #include "api_util.h"
+#include "dialect_grammar.h"
 #include "osmos/err.h"
+#include "osmos/model/fnv.h"
 #include "prompt.h"
 #include "reply.h"
 #include "server.h"
@@ -271,6 +273,48 @@ ChatPrepErr chat_prepare(Api *a, int client_fd, Request *rq, bool count_only, Ru
   unsigned mark = 0;
   bool prompt_oom = false;
   int32_t *ids = count_only ? prompt_ids(a, rq, &n, &prompt_oom, err) : prompt_build(a, rq, &n, &mark, &prompt_oom, err);
+  char *gram_b64 = NULL;
+  size_t gram_b64_len = 0;
+  uint64_t gram_hash = 0;
+  bool gram_oom = false;
+  if (ids)
+  {
+    const Json *dc_tools = rq->tools;
+    if (!dc_tools && !strcmp(a->d->arch, "deepseek41") && rq->messages && rq->messages->type == JSON_ARRAY &&
+        rq->messages->n > 0)
+      dc_tools = json_get(rq->messages->item[0], "tools");
+    const DialectConstraint dc = {
+        .tool_choice = rq->tool_choice,
+        .tool_name = rq->tool_choice_name,
+        .disable_parallel_tools = rq->disable_parallel_tools,
+        .tools = dc_tools,
+        .rf_kind = rq->rf_kind,
+        .rf_schema = rq->rf_schema,
+        .prompt_opened_think = a->d->think_start ? dialect_prompt_opened_think(a->d, a->tok, ids, n) : false,
+        .forbid_thinking = (rq->mode == CHAT_PLAIN),
+    };
+    if (dialect_constraint_active(&dc))
+    {
+      GrammarIr *ir = dialect_grammar_build(a->d, a->tok, &dc, err);
+      if (!ir)
+      {
+        free(ids), ids = NULL;
+        if (strstr(err, "out of memory"))
+          gram_oom = true;
+      }
+      else
+      {
+        gram_hash = grammar_ir_hash(ir);
+        if (!count_only)
+        {
+          gram_b64 = grammar_ir_encode_b64(ir, &gram_b64_len, err);
+          if (!gram_b64)
+            free(ids), ids = NULL, gram_oom = true;
+        }
+        grammar_ir_destroy(ir);
+      }
+    }
+  }
   Run *pre = NULL;
   GenImg *spans = NULL;
   ImgErr img_err = IMG_OK;
@@ -293,7 +337,7 @@ ChatPrepErr chat_prepare(Api *a, int client_fd, Request *rq, bool count_only, Ru
     const bool have_ids = ids != NULL;
     if (pre)
       (void)engine_stop(&a->engine, pre), engine_release(&a->engine, pre);
-    free(ids), free(spans), api_images_free(&im);
+    free(gram_b64), free(ids), free(spans), api_images_free(&im);
     if (have_ids)
       return CHAT_PREP_OK;
     if (img_err == IMG_GONE)
@@ -306,11 +350,13 @@ ChatPrepErr chat_prepare(Api *a, int client_fd, Request *rq, bool count_only, Ru
       return CHAT_PREP_BUSY;
     if (img_err == IMG_LOADING)
       return CHAT_PREP_LOADING;
-    return prompt_oom || img_err == IMG_SERVER_ERR || img_err == IMG_OOM ? CHAT_PREP_SERVER_ERR : CHAT_PREP_BAD_REQ;
+    return prompt_oom || gram_oom || img_err == IMG_SERVER_ERR || img_err == IMG_OOM ? CHAT_PREP_SERVER_ERR
+                                                                                     : CHAT_PREP_BAD_REQ;
   }
   bool loading = img_err == IMG_LOADING, over = img_err == IMG_OVER;
-  const bool busy = img_err == IMG_BUSY, img_gone = img_err == IMG_GONE;
-  bool server_err = img_err == IMG_SERVER_ERR || img_err == IMG_OOM || prompt_oom;
+  bool busy = img_err == IMG_BUSY;
+  const bool img_gone = img_err == IMG_GONE;
+  bool server_err = img_err == IMG_SERVER_ERR || img_err == IMG_OOM || prompt_oom || gram_oom;
   const bool refused = img_err == IMG_REFUSED;
   if (ids)
   {
@@ -332,15 +378,43 @@ ChatPrepErr chat_prepare(Api *a, int client_fd, Request *rq, bool count_only, Ru
     else if ((rq->max_tokens && n + rq->max_tokens > lim) || (!rq->max_tokens && kvt && kvt < ctx))
       rq->max_tokens = (unsigned)(lim - n);
   }
+  if (ids && gram_b64)
+  {
+    if (!pre && !(pre = engine_open(&a->engine, err)))
+    {
+      free(ids), ids = NULL;
+      if (strstr(err, "not ready"))
+        loading = true;
+      else
+        server_err = true;
+    }
+    else
+    {
+      bool gsrv_err = false;
+      if (!engine_grammar(&a->engine, pre, gram_b64, gram_b64_len, &gsrv_err, err))
+      {
+        free(ids), ids = NULL;
+        if (gsrv_err)
+          server_err = true;
+        else if (strstr(err, "staged grammar limit"))
+          busy = true;
+      }
+    }
+  }
   if (ids && think.budget && !think.n_open && !dialect_prompt_opened_think(a->d, a->tok, ids, n))
     memset(&think, 0, sizeof think), think.close = -1, think.ban = -1;
   const Sampling samp = {rq->temperature, rq->top_p, rq->min_p, rq->seed, rq->top_k};
   const GenThink *tp = think.budget ? &think : NULL;
+  const bool has_gram = gram_b64 != NULL;
   Run *r = !ids ? NULL
-           : pre ? (engine_gen(&a->engine, pre, ids, n, rq->max_tokens, mark, rq->no_cache, &samp, tp, spans, im.n), pre)
+           : pre ? (engine_gen(&a->engine, pre, ids, n, rq->max_tokens, mark, rq->no_cache, &samp, tp, has_gram,
+                               spans, im.n),
+                    pre)
                  : engine_run(&a->engine, ids, n, rq->max_tokens, mark, rq->no_cache, &samp, tp, err);
-  const uint64_t phash =
+  uint64_t phash =
       r && rq->loop.has_assistant ? prompt_hash_ids(ids, n, &samp, rq->reasoning_budget_tokens, spans, im.n) : 0;
+  if (phash && gram_hash)
+    phash = fnv_u64(gram_hash, phash);
   if (ids && !r)
   {
     if (!strcmp(err, "out of memory") || !strcmp(err, "the engine exited"))
@@ -352,7 +426,7 @@ ChatPrepErr chat_prepare(Api *a, int client_fd, Request *rq, bool count_only, Ru
   }
   if (pre && !r)
     (void)engine_stop(&a->engine, pre), engine_release(&a->engine, pre);
-  free(ids), free(spans), api_images_free(&im);
+  free(gram_b64), free(ids), free(spans), api_images_free(&im);
   if (!r)
   {
     if (img_gone)

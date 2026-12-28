@@ -128,6 +128,19 @@ static void run_line(Engine *e, Run *r, const char *what, const char *l, char lo
     else
       engine_end_locked(e, r, "error", "malformed IMG line from engine");
   }
+  else if (!strcmp(what, "GRAMMAR"))
+  {
+    char status[8] = "";
+    if (sscanf(l, "GRAMMAR %lld %7s", &rid, status) == 2 && !strcmp(status, "OK"))
+    {
+      pthread_mutex_lock(&r->mu);
+      r->grammars++;
+      pthread_cond_broadcast(&r->cv);
+      pthread_mutex_unlock(&r->mu);
+    }
+    else
+      engine_end_locked(e, r, "error", "malformed GRAMMAR line from engine");
+  }
   else if (!strcmp(what, "PP") &&
            sscanf(l, "PP %lld %u %u %lf %lf %u %15s", &rid, &held, &total, &ms, &rate, &reused, via) >= 6)
   {
@@ -231,10 +244,10 @@ static void handle_line(Engine *e, char *l)
     return;
   }
   long long rid;
-  char what[8] = "";
+  char what[16] = "";
   char pp_log[192] = "";
   bool unmatched_err = false;
-  const bool has_rid = sscanf(l, "%7s %lld", what, &rid) == 2;
+  const bool has_rid = sscanf(l, "%15s %lld", what, &rid) == 2;
   pthread_mutex_lock(&e->mu);
   Run *r = has_rid ? engine_find_locked(e, rid) : NULL;
   if (r)

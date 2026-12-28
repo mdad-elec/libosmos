@@ -30,7 +30,7 @@ static void write_bpw(JsonBuf *b, const QuantPart *p)
 
 static void write_model_obj(Api *a, JsonBuf *b)
 {
-  char t[160];
+  char t[512];
   EngineSnapshot snap;
   engine_snapshot(&a->engine, &snap);
   const unsigned ctx = snap.max_ctx;
@@ -77,8 +77,15 @@ static void write_model_obj(Api *a, JsonBuf *b)
   }
   if (kvt)
     snprintf(t, sizeof t, ", \"kv_tokens\": %" PRIu64, kvt), json_puts(b, t);
-  snprintf(t, sizeof t, ", \"parallel\": %u, \"temperature\": %.9g, \"top_p\": %.9g, \"top_k\": %u, \"min_p\": %.9g}}",
-           a->parallel ? a->parallel : 1u, a->temperature, a->top_p, a->top_k, a->min_p);
+  const bool has_reason = a->d && a->d->think_end != NULL;
+  snprintf(t, sizeof t,
+           ", \"parallel\": %u, \"temperature\": %.9g, \"top_p\": %.9g, \"top_k\": %u, \"min_p\": %.9g, "
+           "\"capabilities\": {\"structured_outputs\": true, \"json_object\": true, \"json_schema\": true, "
+           "\"tool_calling\": true, \"tool_choice\": [\"none\", \"auto\", \"required\", \"function\"], "
+           "\"parallel_tool_calls\": true, \"strict_tools\": true, \"reasoning\": %s, \"reasoning_budget\": %s, "
+           "\"vision\": %s, \"anthropic_messages\": true}}}",
+           a->parallel ? a->parallel : 1u, a->temperature, a->top_p, a->top_k, a->min_p,
+           has_reason ? "true" : "false", has_reason ? "true" : "false", a->vision.on ? "true" : "false");
   json_puts(b, t);
 }
 

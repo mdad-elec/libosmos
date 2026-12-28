@@ -106,6 +106,56 @@ static bool sample_lane_rows(Multi *m, const Entry *e, const int32_t *toks, int3
 {
   Server *sv = m->sv;
   Lane *ln = e->ln;
+  if (ln->gram_st)
+  {
+    const int32_t mv = serve_grammar_mask_vocab(sv);
+    const uint32_t mw = ln->gram_mask_words;
+    if (!grammar_state_copy(ln->gram_tmp, ln->gram_st))
+      return osmos_fail(ln->c->err, "out of memory (grammar state copy)");
+    bool any_masked = false;
+    for (int i = 0; i <= e->k; i++)
+    {
+      uint32_t *rmask = ln->gram_mask + (size_t)i * mw;
+      bool unc = false;
+      uint32_t n_al = 0;
+      if (!grammar_state_mask(ln->gram_tmp, sv->gram.vt, mv, rmask, &unc, &n_al, ln->gram_cache))
+        return osmos_fail(ln->c->err, "grammar: mask computation failed");
+      if (!n_al)
+        return osmos_fail(ln->c->err, "grammar: dead state (0 allowed tokens)");
+      if (!unc)
+        any_masked = true;
+      if (sv->answer.blank && sv->n_eos > 0 &&
+          answer_unbegun(&sv->answer, ln->c->held.v, ln->c->held.n, toks + e->off, (uint32_t)i + 1))
+      {
+        bool changed = false;
+        n_al = serve_grammar_mask_clear_if_nonempty(rmask, mv, n_al, sv->eos, (uint32_t)sv->n_eos, &changed);
+        if (changed)
+          any_masked = true;
+      }
+      if (i < e->k && !grammar_state_accept(ln->gram_tmp, sv->gram.vt, toks[e->off + i + 1]))
+        return osmos_fail(ln->c->err, "grammar: internal draft state mismatch");
+    }
+    if (any_masked)
+    {
+      const bool ok = osmos_sample_masked(sv->e, (uint32_t)e->off, (uint32_t)e->k + 1, &ln->g.samp, NULL, NULL,
+                                          (uint64_t)ln->c->held.n + 1, ln->gram_mask, mw, picks + e->off, ln->c->err);
+      if (ok)
+        return true;
+      if (e->k == 0)
+        return false;
+      for (int i = 0; i <= e->k; i++)
+      {
+        osmos_clear(ln->c->err);
+        const uint32_t *rmask = ln->gram_mask + (size_t)i * mw;
+        if (!osmos_sample_masked(sv->e, (uint32_t)(e->off + i), 1, &ln->g.samp, NULL, NULL,
+                                 (uint64_t)ln->c->held.n + 1 + (uint64_t)i, rmask, mw, &picks[e->off + i], ln->c->err))
+          return false;
+        if (i < e->k && picks[e->off + i] != toks[e->off + i + 1])
+          break;
+      }
+      return true;
+    }
+  }
   const bool sampled = osmos_sampled(&ln->g.samp);
   bool batch_ok = batch_done;
   if (!batch_ok)
@@ -156,6 +206,27 @@ static bool sample_forced_post(Multi *m, const Entry *e, const int32_t *toks, in
     if (!dup)
       ban[n_ban++] = sv->eos[i];
   }
+  if (ln->gram_st)
+  {
+    const int32_t mv = serve_grammar_mask_vocab(sv);
+    if (!grammar_state_copy(ln->gram_tmp, ln->gram_st))
+      return osmos_fail(ln->c->err, "out of memory (grammar state copy)");
+    for (int i = 1; i <= e->k; i++)
+      (void)grammar_state_accept(ln->gram_tmp, sv->gram.vt, toks[e->off + i]);
+    bool unc = false;
+    uint32_t n_al = 0;
+    if (!grammar_state_mask(ln->gram_tmp, sv->gram.vt, mv, ln->gram_mask, &unc, &n_al, ln->gram_cache))
+      return osmos_fail(ln->c->err, "grammar: mask computation failed");
+    if (!n_al)
+      return osmos_fail(ln->c->err, "grammar: dead state after thinking budget cutoff");
+    if (!unc)
+    {
+      if (n_ban > 0)
+        (void)serve_grammar_mask_clear_if_nonempty(ln->gram_mask, mv, n_al, ban, n_ban, NULL);
+      return osmos_sample_masked(sv->e, row, 1, &ln->g.samp, NULL, NULL, pos_key, ln->gram_mask, ln->gram_mask_words,
+                                 pick_out, ln->c->err);
+    }
+  }
   bool ok;
   if (n_ban > 0)
     ok = osmos_sample_except(sv->e, row, &ln->g.samp, pos_key, ban, n_ban, pick_out, ln->c->err);
@@ -184,6 +255,8 @@ static bool settle_prepare(Multi *m, const Entry *e, const int32_t *toks, const 
   {
     const int32_t x = toks[e->off + i];
     emit_tok_q(m, ln, x), ln->produced++, *emitted = true;
+    if (ln->gram_st)
+      (void)grammar_state_accept(ln->gram_st, m->sv->gram.vt, x);
     kept_acc = i;
     end = server_eos(m->sv, x) ? "stop" : ln->produced >= ln->limit ? "length" : NULL;
     if (!end)
@@ -243,7 +316,12 @@ static void settle_forced(Multi *m, const Entry *e, const int32_t *toks, const i
     return;
   }
   for (int i = 1; i <= e->k; i++)
-    emit_tok_q(m, ln, toks[e->off + i]), ln->produced++, ln->think_force_pos++, *emitted = true;
+  {
+    const int32_t x = toks[e->off + i];
+    emit_tok_q(m, ln, x), ln->produced++, ln->think_force_pos++, *emitted = true;
+    if (ln->gram_st)
+      (void)grammar_state_accept(ln->gram_st, m->sv->gram.vt, x);
+  }
   if (e->k == (int)e->rem_force)
   {
     if (ln->g.think_multi)
@@ -336,21 +414,39 @@ void round_all(Multi *m)
   slack = draft_width_budget(&sv->draft_widths, (uint32_t)n, rows, kd, cap, cf[0], OSMOS_MAX_BLOCK, slack);
   draft_rank_alloc((uint32_t)n, kd, cap, cf[0], OSMOS_MAX_BLOCK, slack, take);
   round_trim_draft_pages(m, go, n, need1 + force_extra_p, cf, take);
+  /* Trim speculative drafts at the first grammar-disallowed token (0-ULP equivalent to full verify + mask reject) */
+  for (int j = 0; j < n; j++)
+  {
+    Lane *ln = go[j];
+    if (!ln->gram_st || ln->think_st == THINK_FORCE || take[j] <= 0)
+      continue;
+    if (!grammar_state_copy(ln->gram_tmp, ln->gram_st))
+    {
+      take[j] = 0;
+      continue;
+    }
+    int valid = 0;
+    while (valid < take[j] && grammar_state_accept(ln->gram_tmp, sv->gram.vt, dr[j][valid]))
+      valid++;
+    take[j] = valid;
+  }
 
-  /* Stable-group normal lanes by sampling params (greedy first, then identical sampled groups, preserving relative
-     lane order), followed by THINK_FORCE lanes so normal sampling coalesces identically as before */
+  /* Stable-group normal unconstrained lanes by sampling params (greedy first, then identical sampled groups,
+     preserving relative lane order), followed by constrained & THINK_FORCE lanes so unconstrained sampling coalesces
+     identically as before */
   int order[MAX_LANES], n_ord = 0;
   bool placed[MAX_LANES] = {false};
   for (int j = 0; j < n; j++)
-    if (go[j]->think_st != THINK_FORCE && !osmos_sampled(&go[j]->g.samp))
+    if (go[j]->think_st != THINK_FORCE && !go[j]->gram_st && !osmos_sampled(&go[j]->g.samp))
       order[n_ord++] = j, placed[j] = true;
   for (int j = 0; j < n; j++)
   {
-    if (placed[j] || go[j]->think_st == THINK_FORCE)
+    if (placed[j] || go[j]->think_st == THINK_FORCE || go[j]->gram_st)
       continue;
     order[n_ord++] = j, placed[j] = true;
     for (int q = j + 1; q < n; q++)
-      if (!placed[q] && go[q]->think_st != THINK_FORCE && multi_same_samp_params(&go[j]->g.samp, &go[q]->g.samp))
+      if (!placed[q] && go[q]->think_st != THINK_FORCE && !go[q]->gram_st &&
+          multi_same_samp_params(&go[j]->g.samp, &go[q]->g.samp))
         order[n_ord++] = q, placed[q] = true;
   }
   for (int j = 0; j < n; j++)
@@ -385,7 +481,7 @@ void round_all(Multi *m)
   /* coalesce every contiguous run of normal greedy lanes OR same-parameter sampled lanes into one GPU launch */
   for (int j = 0; j < nin;)
   {
-    if (in[j].forced)
+    if (in[j].forced || in[j].ln->gram_st)
     {
       j++;
       continue;
@@ -394,7 +490,7 @@ void round_all(Multi *m)
     int end = j + 1;
     if (!sampled)
     {
-      while (end < nin && !in[end].forced && !osmos_sampled(&in[end].ln->g.samp))
+      while (end < nin && !in[end].forced && !in[end].ln->gram_st && !osmos_sampled(&in[end].ln->g.samp))
         end++;
       const uint32_t row0 = (uint32_t)in[j].off;
       const uint32_t rows = (uint32_t)(in[end - 1].off + in[end - 1].k + 1 - in[j].off);
@@ -405,7 +501,7 @@ void round_all(Multi *m)
     }
     else
     {
-      while (end < nin && !in[end].forced && osmos_sampled(&in[end].ln->g.samp) &&
+      while (end < nin && !in[end].forced && !in[end].ln->gram_st && osmos_sampled(&in[end].ln->g.samp) &&
              multi_same_samp_params(&in[j].ln->g.samp, &in[end].ln->g.samp))
         end++;
       if (end - j > 1)

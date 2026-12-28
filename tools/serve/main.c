@@ -233,6 +233,8 @@ int main(int argc, char **argv)
   sv.max_ctx = a.max_ctx, sv.max_tokens = a.max_tokens, sv.slot_shared = a.sf.shared;
   sv.draft_max = a.draft_max, sv.draft_cum = a.draft_cum, sv.ram_kept = a.ram_kept;
   memcpy(sv.eos, a.eos, sizeof sv.eos), sv.n_eos = a.n_eos;
+  if (a.model && !grammars_gguf_source(&sv.gram.src, a.model, err))
+    return die(err);
 
   const OsmosFiles files = {a.model, a.engram, a.overlay, a.lsa, a.adapter};
   int rc = 2;
@@ -483,5 +485,6 @@ cleanup:
   osmos_close(m);
   answer_rule_destroy(&sv.answer);
   images_destroy(&sv.img);
+  grammars_destroy(&sv.gram);
   return rc;
 }

@@ -18,18 +18,29 @@ using launches::st;
 // row with a NaN - the row split in kArgSplit slices, a block each (a vocabulary in one block waits on one block's
 // loads): a thread's values strided, the first of its own kept among equals; a thread that met
 // a NaN offers (+inf, -1), which block_argmax's rule - the greater, the lower index among equals - carries to the top
+__device__ inline bool mask_allows(const uint32_t* mrow, uint32_t i) {
+  return !mrow || (((mrow[i >> 5] >> (i & 31u)) & 1u) != 0u);
+}
+
+__device__ inline float masked_logit(const float* row, const uint32_t* mrow, uint32_t i) {
+  return mask_allows(mrow, i) ? row[i] : -INFINITY;
+}
+
 constexpr int kArgSplit = 64, kArgThreads = 256;
 constexpr int kArgNone = INT32_MAX;  // a thread, or a slice, with no value: after every index among equals
 __global__ __launch_bounds__(kArgThreads) void argmax_part_kernel(const float* x, uint32_t stride, uint32_t n,
+                                                                  const uint32_t* mask, uint32_t mask_stride,
                                                                   float* pv, int* pi) {
   __shared__ float lds[kArgThreads];
   __shared__ int ldi[kArgThreads];
   const float* row = x + (uint64_t) blockIdx.x * stride;
+  const uint32_t* mrow = mask ? mask + (uint64_t) blockIdx.x * mask_stride : nullptr;
   const uint32_t per = (n + kArgSplit - 1) / kArgSplit, lo = blockIdx.y * per, hi = lo + per < n ? lo + per : n;
   float bv = -INFINITY;
   int bi = kArgNone;
   bool nan = false;
   for (uint32_t i = lo + threadIdx.x; i < hi; i += kArgThreads) {
+    if (!mask_allows(mrow, i)) continue;
     const float c = row[i];
     if (c != c) nan = true;
     else if (bi == kArgNone || c > bv) bv = c, bi = (int) i;  // (i ascends a thread: equals keep the lower)
@@ -39,13 +50,13 @@ __global__ __launch_bounds__(kArgThreads) void argmax_part_kernel(const float* x
   if (!threadIdx.x) pv[blockIdx.x * kArgSplit + blockIdx.y] = bv, pi[blockIdx.x * kArgSplit + blockIdx.y] = best;
 }
 
-// a row's slices' bests merged by the same rule: its index (a slice's -1 the row's)
+// a row's slices' bests merged by the same rule: its index (a slice's -1 or all-masked kArgNone -> -1)
 __global__ __launch_bounds__(kArgSplit) void argmax_merge_kernel(const float* pv, const int* pi, int32_t* out) {
   __shared__ float lds[kArgSplit];
   __shared__ int ldi[kArgSplit];
   float v = pv[blockIdx.x * kArgSplit + threadIdx.x];
   const int best = block_argmax<kArgSplit>(&v, pi[blockIdx.x * kArgSplit + threadIdx.x], lds, ldi);
-  if (!threadIdx.x) out[blockIdx.x] = best;
+  if (!threadIdx.x) out[blockIdx.x] = (best == kArgNone) ? -1 : best;
 }
 
 __device__ inline void merge_top2(float& v1, int& i1, float& s1, float v2, int i2, float s2) {
@@ -209,7 +220,8 @@ __device__ inline uint32_t samp_sum_u32(uint32_t v, uint32_t* lds) {
 
 __global__ __launch_bounds__(kSampThreads) void sample_batch_small_kernel(const float* x, uint32_t n, uint32_t stride,
                                                                           float temp, float top_p, uint32_t top_k,
-                                                                          float min_p, SampU su, int32_t* out) {
+                                                                          float min_p, SampU su, const uint32_t* mask,
+                                                                          uint32_t mask_stride, int32_t* out) {
   __shared__ union {
     float f[kSampThreads];
     uint32_t u[kSampThreads];
@@ -219,6 +231,7 @@ __global__ __launch_bounds__(kSampThreads) void sample_batch_small_kernel(const 
   __shared__ int bad;
   const uint32_t row_id = blockIdx.x;
   const float* row = x + (uint64_t) row_id * stride;
+  const uint32_t* mrow = mask ? mask + (uint64_t) row_id * mask_stride : nullptr;
   const float u = su.v[row_id];
   const int t = threadIdx.x;
   const uint32_t per = (n + kSampThreads - 1) / kSampThreads;
@@ -227,7 +240,7 @@ __global__ __launch_bounds__(kSampThreads) void sample_batch_small_kernel(const 
   __syncthreads();
   float m = -INFINITY;
   for (uint32_t i = lo; i < hi; i++) {
-    const float c = row[i];
+    const float c = masked_logit(row, mrow, i);
     if (!(c < INFINITY)) bad = 1;
     else m = fmaxf(m, c);
   }
@@ -250,7 +263,7 @@ __global__ __launch_bounds__(kSampThreads) void sample_batch_small_kernel(const 
       const uint32_t mid = a + (b - a) / 2;
       const float tau = samp_from_ord(mid);
       uint32_t c = 0;
-      for (uint32_t i = lo; i < hi; i++) c += row[i] >= tau ? 1u : 0u;
+      for (uint32_t i = lo; i < hi; i++) c += masked_logit(row, mrow, i) >= tau ? 1u : 0u;
       if (samp_sum_u32(c, lds_u.u) >= top_k) a = mid;
       else b = mid;
     }
@@ -262,6 +275,7 @@ __global__ __launch_bounds__(kSampThreads) void sample_batch_small_kernel(const 
     const float tk = __uint_as_float(kb);
     float s = 0;
     for (uint32_t i = lo; i < hi; i++) {
+      if (!mask_allows(mrow, i)) continue;
       const float v = expf((row[i] - m) / temp);
       if (v >= tk) s += v;
     }
@@ -272,6 +286,7 @@ __global__ __launch_bounds__(kSampThreads) void sample_batch_small_kernel(const 
       const float tau = __uint_as_float(mid);
       float k = 0;
       for (uint32_t i = lo; i < hi; i++) {
+        if (!mask_allows(mrow, i)) continue;
         const float v = expf((row[i] - m) / temp);
         if (v >= tau) k += v;
       }
@@ -283,6 +298,7 @@ __global__ __launch_bounds__(kSampThreads) void sample_batch_small_kernel(const 
   const float tau = __uint_as_float(tb);
   float s = 0;
   for (uint32_t i = lo; i < hi; i++) {
+    if (!mask_allows(mrow, i)) continue;
     const float v = expf((row[i] - m) / temp);
     if (v >= tau) s += v;
   }
@@ -301,6 +317,7 @@ __global__ __launch_bounds__(kSampThreads) void sample_batch_small_kernel(const 
   float c = pre[t];
   int32_t last = -1;
   for (uint32_t i = lo; i < hi; i++) {
+    if (!mask_allows(mrow, i)) continue;
     const float v = expf((row[i] - m) / temp);
     if (v >= tau && v > 0) {
       last = (int32_t) i;
@@ -314,6 +331,7 @@ __global__ __launch_bounds__(kSampThreads) void sample_batch_small_kernel(const 
 }
 
 __global__ __launch_bounds__(kSampBlockThreads) void samp_max_kernel(const float* x, uint32_t n, uint32_t stride,
+                                                                     const uint32_t* mask, uint32_t mask_stride,
                                                                      SampState* st) {
   __shared__ float lm[kSampBlockThreads];
   __shared__ int lb[kSampBlockThreads];
@@ -324,10 +342,11 @@ __global__ __launch_bounds__(kSampBlockThreads) void samp_max_kernel(const float
   const uint32_t blo = blo64 < n ? (uint32_t) blo64 : n;
   const uint32_t bhi = bhi64 < n ? (uint32_t) bhi64 : n;
   const float* row = x + (uint64_t) r * stride;
+  const uint32_t* mrow = mask ? mask + (uint64_t) r * mask_stride : nullptr;
   float m = -INFINITY;
   int bad = 0;
   for (uint32_t i = blo + threadIdx.x; i < bhi; i += kSampBlockThreads) {
-    const float c = row[i];
+    const float c = masked_logit(row, mrow, i);
     if (!(c < INFINITY)) bad = 1;
     else m = fmaxf(m, c);
   }
@@ -372,6 +391,7 @@ __global__ __launch_bounds__(kSampBlocks) void samp_max_merge_kernel(uint32_t n,
 }
 
 __global__ __launch_bounds__(kSampBlockThreads) void samp_topk_hist_kernel(const float* x, uint32_t n, uint32_t stride,
+                                                                           const uint32_t* mask, uint32_t mask_stride,
                                                                            uint32_t shift, uint32_t bins,
                                                                            uint32_t pref_mask, SampState* st) {
   __shared__ uint32_t lh[kHistBins];
@@ -385,10 +405,11 @@ __global__ __launch_bounds__(kSampBlockThreads) void samp_topk_hist_kernel(const
   const uint32_t blo = blo64 < n ? (uint32_t) blo64 : n;
   const uint32_t bhi = bhi64 < n ? (uint32_t) bhi64 : n;
   const float* row = x + (uint64_t) r * stride;
+  const uint32_t* mrow = mask ? mask + (uint64_t) r * mask_stride : nullptr;
   const uint32_t prefix = st[r].prefix;
   const uint32_t bin_mask = bins - 1u;
   for (uint32_t i = blo + threadIdx.x; i < bhi; i += kSampBlockThreads) {
-    const uint32_t ord = samp_to_ord(row[i]);
+    const uint32_t ord = samp_to_ord(masked_logit(row, mrow, i));
     if ((ord & pref_mask) == prefix) atomicAdd(&lh[(ord >> shift) & bin_mask], 1u);
   }
   __syncthreads();
@@ -444,6 +465,7 @@ __global__ __launch_bounds__(kSampBlockThreads) void samp_topk_pick_kernel(uint3
 }
 
 __global__ __launch_bounds__(kSampBlockThreads) void samp_topp_hist_kernel(const float* x, uint32_t n, uint32_t stride,
+                                                                           const uint32_t* mask, uint32_t mask_stride,
                                                                            float temp, uint32_t shift,
                                                                            uint32_t pref_mask, double mass_scale,
                                                                            SampState* st) {
@@ -458,10 +480,12 @@ __global__ __launch_bounds__(kSampBlockThreads) void samp_topp_hist_kernel(const
   const uint32_t blo = blo64 < n ? (uint32_t) blo64 : n;
   const uint32_t bhi = bhi64 < n ? (uint32_t) bhi64 : n;
   const float* row = x + (uint64_t) r * stride;
+  const uint32_t* mrow = mask ? mask + (uint64_t) r * mask_stride : nullptr;
   const float m = st[r].m;
   const uint32_t kb = st[r].kb;
   const uint32_t prefix = st[r].prefix;
   for (uint32_t i = blo + threadIdx.x; i < bhi; i += kSampBlockThreads) {
+    if (!mask_allows(mrow, i)) continue;
     const float v = expf((row[i] - m) / temp);
     const uint32_t vb = __float_as_uint(v);
     if (vb >= kb && (vb & pref_mask) == prefix) {
@@ -521,6 +545,7 @@ __global__ __launch_bounds__(kSampBlockThreads) void samp_topp_pick_kernel(uint3
 }
 
 __global__ __launch_bounds__(kSampBlockThreads) void samp_sum_kernel(const float* x, uint32_t n, uint32_t stride,
+                                                                     const uint32_t* mask, uint32_t mask_stride,
                                                                      float temp, SampState* st) {
   __shared__ float p_lds[kSampLdsMax];
   const uint32_t b = blockIdx.x, r = blockIdx.y;
@@ -532,12 +557,18 @@ __global__ __launch_bounds__(kSampBlockThreads) void samp_sum_kernel(const float
   const uint32_t bhi = bhi64 < n ? (uint32_t) bhi64 : n;
   const uint32_t blen = bhi - blo;
   const float* row = x + (uint64_t) r * stride;
+  const uint32_t* mrow = mask ? mask + (uint64_t) r * mask_stride : nullptr;
   const float m = st[r].m;
   const float tau = __uint_as_float(st[r].tb);
   if (blen <= kSampLdsMax) {
     for (uint32_t j = threadIdx.x; j < blen; j += kSampBlockThreads) {
-      const float v = expf((row[blo + j] - m) / temp);
-      p_lds[j] = v >= tau ? v : 0.0f;
+      const uint32_t idx = blo + j;
+      if (!mask_allows(mrow, idx)) {
+        p_lds[j] = 0.0f;
+      } else {
+        const float v = expf((row[idx] - m) / temp);
+        p_lds[j] = v >= tau ? v : 0.0f;
+      }
     }
     __syncthreads();
     if (threadIdx.x < kSampSlices) {
@@ -555,6 +586,7 @@ __global__ __launch_bounds__(kSampBlockThreads) void samp_sum_kernel(const float
     const uint32_t hi = lo + per < bhi ? lo + per : bhi;
     float acc = 0.0f;
     for (uint32_t i = lo; i < hi; i++) {
+      if (!mask_allows(mrow, i)) continue;
       const float v = expf((row[i] - m) / temp);
       if (v >= tau) acc += v;
     }
@@ -562,7 +594,8 @@ __global__ __launch_bounds__(kSampBlockThreads) void samp_sum_kernel(const float
   }
 }
 
-__global__ __launch_bounds__(1) void samp_pick_kernel(const float* x, uint32_t n, uint32_t stride, float temp,
+__global__ __launch_bounds__(1) void samp_pick_kernel(const float* x, uint32_t n, uint32_t stride,
+                                                      const uint32_t* mask, uint32_t mask_stride, float temp,
                                                       SampU su, const SampState* st, int32_t* out) {
   if (threadIdx.x != 0) return;
   const uint32_t r = blockIdx.x;
@@ -571,6 +604,7 @@ __global__ __launch_bounds__(1) void samp_pick_kernel(const float* x, uint32_t n
     return;
   }
   const float* row = x + (uint64_t) r * stride;
+  const uint32_t* mrow = mask ? mask + (uint64_t) r * mask_stride : nullptr;
   const float m = st[r].m;
   const float tau = __uint_as_float(st[r].tb);
   const float u = su.v[r];
@@ -596,6 +630,7 @@ __global__ __launch_bounds__(1) void samp_pick_kernel(const float* x, uint32_t n
   float c = pre;
   int32_t last = -1;
   for (uint32_t i = lo; i < hi; i++) {
+    if (!mask_allows(mrow, i)) continue;
     const float v = expf((row[i] - m) / temp);
     if (v >= tau && v > 0) {
       last = (int32_t) i;
@@ -618,15 +653,21 @@ extern "C" uint64_t ops_argmax_margin_scratch(uint32_t rows) {
   return (uint64_t) rows * kArgSplit * (2 * sizeof(float) + sizeof(int));
 }
 
-extern "C" bool ops_argmax(const float* x, uint32_t n, uint32_t rows, uint32_t stride, int32_t* out, void* scratch,
-                           void* stream) {
+extern "C" bool ops_argmax_masked(const float* x, uint32_t n, uint32_t rows, uint32_t stride, const uint32_t* mask,
+                                  uint32_t mask_stride, int32_t* out, void* scratch, void* stream) {
   if (!x || !out || !scratch || !n || n >= (uint32_t) kArgNone || !rows || stride < n) return false;
+  if (mask && mask_stride < (n + 31u) / 32u) return false;
   float* pv = (float*) scratch;
   int* pi = (int*) (pv + (uint64_t) rows * kArgSplit);
-  argmax_part_kernel<<<dim3(rows, kArgSplit), kArgThreads, 0, st(stream)>>>(x, stride, n, pv, pi);
+  argmax_part_kernel<<<dim3(rows, kArgSplit), kArgThreads, 0, st(stream)>>>(x, stride, n, mask, mask_stride, pv, pi);
   if (!ok()) return false;
   argmax_merge_kernel<<<rows, kArgSplit, 0, st(stream)>>>(pv, pi, out);
   return ok();
+}
+
+extern "C" bool ops_argmax(const float* x, uint32_t n, uint32_t rows, uint32_t stride, int32_t* out, void* scratch,
+                           void* stream) {
+  return ops_argmax_masked(x, n, rows, stride, nullptr, 0, out, scratch, stream);
 }
 
 extern "C" bool ops_argmax_add_margin(const float* x, uint32_t x_stride, const float* a, uint32_t a_stride, uint32_t n,
@@ -666,16 +707,18 @@ extern "C" bool ops_sample(const float* x, uint32_t n, float temperature, float 
     return false;
   SampU su{};
   su.v[0] = u;
-  sample_batch_small_kernel<<<1, kSampThreads, 0, st(stream)>>>(x, n, n, temperature, top_p, top_k, min_p, su, out);
+  sample_batch_small_kernel<<<1, kSampThreads, 0, st(stream)>>>(x, n, n, temperature, top_p, top_k, min_p, su, nullptr,
+                                                                0u, out);
   return ok();
 }
 
-extern "C" bool ops_sample_batch(const float* x, uint32_t n, uint32_t rows, uint32_t stride, float temperature,
-                                 float top_p, uint32_t top_k, float min_p, const float* u, int32_t* out, void* scratch,
-                                 void* stream) {
+extern "C" bool ops_sample_masked_batch(const float* x, uint32_t n, uint32_t rows, uint32_t stride, float temperature,
+                                        float top_p, uint32_t top_k, float min_p, const float* u, const uint32_t* mask,
+                                        uint32_t mask_stride, int32_t* out, void* scratch, void* stream) {
   if (!x || !out || !u || !scratch || !n || n >= (uint32_t) INT32_MAX || !rows || stride < n || !(temperature > 0) ||
       !std::isfinite(temperature) || !(top_p > 0 && top_p <= 1) || !(min_p >= 0.0f && min_p <= 1.0f))
     return false;
+  if (mask && mask_stride < (n + 31u) / 32u) return false;
   for (uint32_t r = 0; r < rows; r++)
     if (!(u[r] >= 0.0f && u[r] < 1.0f)) return false;
   const hipStream_t s = st(stream);
@@ -686,51 +729,64 @@ extern "C" bool ops_sample_batch(const float* x, uint32_t n, uint32_t rows, uint
     SampU su{};
     for (uint32_t r = 0; r < nr; r++) su.v[r] = u[off + r];
     const float* xr = x + (uint64_t) off * stride;
+    const uint32_t* mr = mask ? mask + (uint64_t) off * mask_stride : nullptr;
     int32_t* orow = out + off;
     if (n <= 4096u) {
-      sample_batch_small_kernel<<<nr, kSampThreads, 0, s>>>(xr, n, stride, temperature, top_p, top_k, min_p, su, orow);
+      sample_batch_small_kernel<<<nr, kSampThreads, 0, s>>>(xr, n, stride, temperature, top_p, top_k, min_p, su, mr,
+                                                            mask_stride, orow);
       if (!ok()) return false;
       continue;
     }
     const dim3 grid_b(kSampBlocks, nr);
-    samp_max_kernel<<<grid_b, kSampBlockThreads, 0, s>>>(xr, n, stride, sst);
+    samp_max_kernel<<<grid_b, kSampBlockThreads, 0, s>>>(xr, n, stride, mr, mask_stride, sst);
     if (!ok()) return false;
     samp_max_merge_kernel<<<nr, kSampBlocks, 0, s>>>(n, top_k, top_p, min_p, sst);
     if (!ok()) return false;
     if (top_k && top_k < n) {
-      samp_topk_hist_kernel<<<grid_b, kSampBlockThreads, 0, s>>>(xr, n, stride, kPass1Shift, kHistBins, 0u, sst);
+      samp_topk_hist_kernel<<<grid_b, kSampBlockThreads, 0, s>>>(xr, n, stride, mr, mask_stride, kPass1Shift, kHistBins,
+                                                                 0u, sst);
       if (!ok()) return false;
       samp_topk_pick_kernel<<<nr, kSampBlockThreads, 0, s>>>(kPass1Shift, kHistBins, temperature, top_p, sst);
       if (!ok()) return false;
-      samp_topk_hist_kernel<<<grid_b, kSampBlockThreads, 0, s>>>(xr, n, stride, kPass2Shift, kHistBins, kPass1Mask, sst);
+      samp_topk_hist_kernel<<<grid_b, kSampBlockThreads, 0, s>>>(xr, n, stride, mr, mask_stride, kPass2Shift, kHistBins,
+                                                                 kPass1Mask, sst);
       if (!ok()) return false;
       samp_topk_pick_kernel<<<nr, kSampBlockThreads, 0, s>>>(kPass2Shift, kHistBins, temperature, top_p, sst);
       if (!ok()) return false;
-      samp_topk_hist_kernel<<<grid_b, kSampBlockThreads, 0, s>>>(xr, n, stride, 0u, kMassHistBins, kPass2Mask, sst);
+      samp_topk_hist_kernel<<<grid_b, kSampBlockThreads, 0, s>>>(xr, n, stride, mr, mask_stride, 0u, kMassHistBins,
+                                                                 kPass2Mask, sst);
       if (!ok()) return false;
       samp_topk_pick_kernel<<<nr, kSampBlockThreads, 0, s>>>(0u, kMassHistBins, temperature, top_p, sst);
       if (!ok()) return false;
     }
     if (top_p < 1.0f) {
-      samp_topp_hist_kernel<<<grid_b, kSampBlockThreads, 0, s>>>(xr, n, stride, temperature, kToppPass1Shift, 0u, mass_scale, sst);
+      samp_topp_hist_kernel<<<grid_b, kSampBlockThreads, 0, s>>>(xr, n, stride, mr, mask_stride, temperature,
+                                                                 kToppPass1Shift, 0u, mass_scale, sst);
       if (!ok()) return false;
       samp_topp_pick_kernel<<<nr, kSampBlockThreads, 0, s>>>(kToppPass1Shift, top_p, sst);
       if (!ok()) return false;
-      samp_topp_hist_kernel<<<grid_b, kSampBlockThreads, 0, s>>>(xr, n, stride, temperature, kPass2Shift, ~0u << kToppPass1Shift, mass_scale,
-                                                                 sst);
+      samp_topp_hist_kernel<<<grid_b, kSampBlockThreads, 0, s>>>(xr, n, stride, mr, mask_stride, temperature,
+                                                                 kPass2Shift, ~0u << kToppPass1Shift, mass_scale, sst);
       if (!ok()) return false;
       samp_topp_pick_kernel<<<nr, kSampBlockThreads, 0, s>>>(kPass2Shift, top_p, sst);
       if (!ok()) return false;
-      samp_topp_hist_kernel<<<grid_b, kSampBlockThreads, 0, s>>>(xr, n, stride, temperature, 0u, ~0u << kPass2Shift, mass_scale,
-                                                                 sst);
+      samp_topp_hist_kernel<<<grid_b, kSampBlockThreads, 0, s>>>(xr, n, stride, mr, mask_stride, temperature, 0u,
+                                                                 ~0u << kPass2Shift, mass_scale, sst);
       if (!ok()) return false;
       samp_topp_pick_kernel<<<nr, kSampBlockThreads, 0, s>>>(0u, top_p, sst);
       if (!ok()) return false;
     }
-    samp_sum_kernel<<<grid_b, kSampBlockThreads, 0, s>>>(xr, n, stride, temperature, sst);
+    samp_sum_kernel<<<grid_b, kSampBlockThreads, 0, s>>>(xr, n, stride, mr, mask_stride, temperature, sst);
     if (!ok()) return false;
-    samp_pick_kernel<<<nr, 1, 0, s>>>(xr, n, stride, temperature, su, sst, orow);
+    samp_pick_kernel<<<nr, 1, 0, s>>>(xr, n, stride, mr, mask_stride, temperature, su, sst, orow);
     if (!ok()) return false;
   }
   return true;
+}
+
+extern "C" bool ops_sample_batch(const float* x, uint32_t n, uint32_t rows, uint32_t stride, float temperature,
+                                 float top_p, uint32_t top_k, float min_p, const float* u, int32_t* out, void* scratch,
+                                 void* stream) {
+  return ops_sample_masked_batch(x, n, rows, stride, temperature, top_p, top_k, min_p, u, nullptr, 0u, out, scratch,
+                                 stream);
 }
