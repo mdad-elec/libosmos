@@ -10,6 +10,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 /* Hard DoS bounds enforced on both compile/build and wire IR decode */
 #define GRAM_MAX_RULES      8192u
@@ -90,6 +91,8 @@ static inline bool gram_class_has(const GramByteClass *c, unsigned byte)
   return byte < 256u && ((c->bits[byte >> 6] >> (byte & 63u)) & 1u) != 0;
 }
 
+GramByteClass gram_text_any(void); /* any character, as UTF-8 */
+
 typedef struct GramElem
 {
   uint8_t kind; /* GramElemKind */
@@ -113,6 +116,9 @@ typedef struct GramMaskCache GramMaskCache;
 
 /* ---- IR Builder ---- */
 
+/* the first failure is the builder's: every later call does nothing, and gram_build_finish says why. so an id need not be
+   checked where it is made, only gram_build_ok before a recursion that ends on one */
+
 GrammarBuilder *gram_build_create(void);
 void gram_build_destroy(GrammarBuilder *b);
 
@@ -128,6 +134,7 @@ int32_t gram_build_add_span(GrammarBuilder *b, const GramSpan *span);
 
 /* Append literal bytes to builder pool and return a GRAM_LIT element (b->failed set on OOM/cap) */
 GramElem gram_build_lit(GrammarBuilder *b, const char *s, size_t len);
+static inline GramElem gram_build_text(GrammarBuilder *b, const char *s) { return gram_build_lit(b, s, strlen(s)); }
 static inline GramElem gram_elem_class(int32_t class_idx) { return (GramElem){GRAM_BYTE_CLASS, (uint32_t)class_idx, 0}; }
 static inline GramElem gram_elem_rule(int32_t rule_id) { return (GramElem){GRAM_RULE, (uint32_t)rule_id, 0}; }
 static inline GramElem gram_elem_tok(int32_t tok_id) { return (GramElem){GRAM_TOK, (uint32_t)tok_id, 0}; }
@@ -150,8 +157,13 @@ static inline GramElem gram_elem_until_tok(int32_t tok_id) { return (GramElem){G
 int32_t gram_build_ws(GrammarBuilder *b);
 static inline GramElem gram_elem_span(int32_t span_idx) { return (GramElem){GRAM_SPAN, (uint32_t)span_idx, 0}; }
 
-/* Add an alternative (n_elems == 0 is epsilon) to rule_id in any order */
+/* a new alternative of rule_id, empty, and an element added to its last one */
+bool gram_build_alt(GrammarBuilder *b, int32_t rule_id);
+bool gram_build_put(GrammarBuilder *b, int32_t rule_id, GramElem e);
 bool gram_build_add_alt(GrammarBuilder *b, int32_t rule_id, const GramElem *elems, uint32_t n_elems);
+/* rule_id ::= the elements written out */
+#define GRAM_ALT(b, rule_id, ...)                                                                                      \
+  gram_build_add_alt(b, rule_id, (const GramElem[]){__VA_ARGS__}, sizeof((const GramElem[]){__VA_ARGS__}) / sizeof(GramElem))
 /* alternatives of a rule: the text s[0..len), then tail. shared prefixes are factored, so a set of n texts opens one
    parser stack a distinct next byte, not n */
 typedef struct GramLitAlt
@@ -163,6 +175,7 @@ typedef struct GramLitAlt
 } GramLitAlt;
 bool gram_build_add_lit_alts(GrammarBuilder *b, int32_t rule_id, const GramLitAlt *alts, size_t n);
 
+void gram_build_fail(GrammarBuilder *b, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 bool gram_build_ok(const GrammarBuilder *b);
 /* what failed the builder ("" when nothing has) */
 const char *gram_build_why(const GrammarBuilder *b);
@@ -203,7 +216,6 @@ int32_t vocab_trie_vocab(const VocabTrie *vt);
 
 GramMaskCache *gram_mask_cache_create(int32_t mask_vocab, uint32_t n_slots);
 void gram_mask_cache_destroy(GramMaskCache *cache);
-void gram_mask_cache_clear(GramMaskCache *cache);
 
 /* ---- Stateful Incremental Grammar Runner ---- */
 

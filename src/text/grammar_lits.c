@@ -17,67 +17,53 @@ static int cmp_alt(const void *a, const void *b)
   return (x > y) - (x < y);
 }
 
-static bool add_seq(GrammarBuilder *b, int32_t rule, const char *s, size_t len, const GramElem *tail, uint32_t n_tail)
+static void add_seq(GrammarBuilder *b, int32_t rule, const char *s, size_t len, const GramElem *tail, uint32_t n_tail)
 {
-  GramElem *seq = malloc((n_tail + 1u) * sizeof *seq);
-  if (!seq)
-    return false;
-  uint32_t n = 0;
+  gram_build_alt(b, rule);
   if (len)
-    seq[n++] = gram_build_lit(b, s, len);
-  if (n_tail)
-    memcpy(seq + n, tail, n_tail * sizeof *seq), n += n_tail;
-  const bool ok = gram_build_add_alt(b, rule, seq, n);
-  free(seq);
-  return ok;
+    gram_build_put(b, rule, gram_build_lit(b, s, len));
+  for (uint32_t i = 0; i < n_tail; i++)
+    gram_build_put(b, rule, tail[i]);
 }
 
 /* alts[0..n), sorted and alike in their first `at` bytes, as rule's alternatives from there on */
-static bool add_range(GrammarBuilder *b, int32_t rule, const GramLitAlt *const *alts, size_t n, size_t at)
+static void add_range(GrammarBuilder *b, int32_t rule, const GramLitAlt *const *alts, size_t n, size_t at)
 {
   size_t i = 0;
   for (; i < n && alts[i]->len == at; i++)
-    if (!add_seq(b, rule, NULL, 0, alts[i]->tail, alts[i]->n_tail))
-      return false;
-  while (i < n)
+    add_seq(b, rule, NULL, 0, alts[i]->tail, alts[i]->n_tail);
+  while (i < n && gram_build_ok(b))
   {
     size_t end = i + 1u;
     while (end < n && alts[end]->s[at] == alts[i]->s[at])
       end++;
     const GramLitAlt *first = alts[i], *last = alts[end - 1u];
     if (end - i == 1u)
-    {
-      if (!add_seq(b, rule, first->s + at, first->len - at, first->tail, first->n_tail))
-        return false;
-    }
+      add_seq(b, rule, first->s + at, first->len - at, first->tail, first->n_tail);
     else
     {
       size_t to = at + 1u;
       while (to < first->len && to < last->len && first->s[to] == last->s[to])
         to++;
       const int32_t rest = gram_build_rule(b);
-      if (rest < 0)
-        return false;
-      const GramElem e = gram_elem_rule(rest);
-      if (!add_seq(b, rule, first->s + at, to - at, &e, 1) || !add_range(b, rest, alts + i, end - i, to))
-        return false;
+      GRAM_ALT(b, rule, gram_build_lit(b, first->s + at, to - at), gram_elem_rule(rest));
+      add_range(b, rest, alts + i, end - i, to);
     }
     i = end;
   }
-  return true;
 }
 
 bool gram_build_add_lit_alts(GrammarBuilder *b, int32_t rule, const GramLitAlt *alts, size_t n)
 {
   if (!n)
-    return true;
+    return gram_build_ok(b);
   const GramLitAlt **order = malloc(n * sizeof *order);
   if (!order)
-    return false;
+    return gram_build_fail(b, "grammar: out of memory"), false;
   for (size_t i = 0; i < n; i++)
     order[i] = &alts[i];
   qsort(order, n, sizeof *order, cmp_alt);
-  const bool ok = add_range(b, rule, order, n, 0);
+  add_range(b, rule, order, n, 0);
   free(order);
-  return ok;
+  return gram_build_ok(b);
 }

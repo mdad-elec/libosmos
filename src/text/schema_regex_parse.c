@@ -27,7 +27,7 @@ void schema_rx_free(RxNode *n)
 
 static RxNode *rx_new(RxParser *p, RxKind kind)
 {
-  if (p->ctx->failed)
+  if (!gram_build_ok(p->ctx->b))
     return NULL;
   if (++p->n_nodes > SCHEMA_RX_MAX_NODES)
     return schema_fail(p->ctx, "schema: regex pattern is too complex"), NULL;
@@ -90,15 +90,9 @@ static void class_add_shorthand(GramByteClass *cls, char esc)
     gram_class_set(&tmp, '\f');
     gram_class_set(&tmp, '\v');
   }
-  if (neg)
-  {
-    tmp.bits[0] = ~tmp.bits[0];
-    tmp.bits[1] = ~tmp.bits[1];
-    gram_class_set(&tmp, 128u); /* non-ASCII valid UTF-8 */
-  }
-  cls->bits[0] |= tmp.bits[0];
-  cls->bits[1] |= tmp.bits[1];
-  cls->bits[2] |= tmp.bits[2];
+  const GramByteClass any = gram_text_any();
+  for (int i = 0; i < 3; i++)
+    cls->bits[i] |= neg ? tmp.bits[i] ^ any.bits[i] : tmp.bits[i];
 }
 
 /* Parse an escape after '\'. Returns: 1 = literal cp in *out_cp; 2 = shorthand class in *out_cls; 0 = error */
@@ -142,51 +136,30 @@ static int parse_escape(RxParser *p, bool in_class, uint32_t *out_cp, GramByteCl
     return schema_fail(p->ctx, "schema: unsupported regex word boundary '\\b'"), 0;
   case 'B':
     return schema_fail(p->ctx, "schema: unsupported regex word boundary '\\B'"), 0;
-  case '1':
-  case '2':
-  case '3':
-  case '4':
-  case '5':
-  case '6':
-  case '7':
-  case '8':
-  case '9':
-    return schema_fail(p->ctx, "schema: unsupported regex backreference '\\%c'", c), 0;
   case 'k':
     return schema_fail(p->ctx, "schema: unsupported regex named backreference '\\k'"), 0;
   case 'p':
   case 'P':
     return schema_fail(p->ctx, "schema: unsupported regex Unicode property escape '\\%c'", c), 0;
   case 'x':
-  {
-    if (p->pos + 2u > p->len)
-      return schema_fail(p->ctx, "schema: truncated '\\xHH' escape in regex"), 0;
-    const int h0 = hex_digit(p->s[p->pos]), h1 = hex_digit(p->s[p->pos + 1u]);
-    if (h0 < 0 || h1 < 0)
-      return schema_fail(p->ctx, "schema: invalid '\\xHH' escape in regex"), 0;
-    p->pos += 2u;
-    *out_cp = (uint32_t)((h0 << 4) | h1);
-    return 1;
-  }
   case 'u':
   {
-    if (p->pos + 4u > p->len)
-      return schema_fail(p->ctx, "schema: truncated '\\uHHHH' escape in regex"), 0;
     uint32_t v = 0;
-    for (int i = 0; i < 4; i++)
+    for (int i = c == 'x' ? 2 : 4; i > 0; i--, p->pos++)
     {
-      const int h = hex_digit(p->s[p->pos + (size_t)i]);
+      const int h = p->pos < p->len ? hex_digit(p->s[p->pos]) : -1;
       if (h < 0)
-        return schema_fail(p->ctx, "schema: invalid '\\uHHHH' escape in regex"), 0;
+        return schema_fail(p->ctx, "schema: invalid '\\%c' escape in regex", c), 0;
       v = (v << 4) | (uint32_t)h;
     }
-    p->pos += 4u;
     if (v >= 0xD800u && v <= 0xDFFFu)
       return schema_fail(p->ctx, "schema: surrogate codepoint in regex '\\u' escape"), 0;
     *out_cp = v;
     return 1;
   }
   default:
+    if (c >= '1' && c <= '9')
+      return schema_fail(p->ctx, "schema: unsupported regex backreference '\\%c'", c), 0;
     *out_cp = (uint8_t)c;
     return 1;
   }
@@ -194,102 +167,65 @@ static int parse_escape(RxParser *p, bool in_class, uint32_t *out_cp, GramByteCl
 
 static RxNode *parse_alt(RxParser *p);
 
+/* a class's next character, or its shorthand: as parse_escape */
+static int class_item(RxParser *p, uint32_t *cp, GramByteClass *cls)
+{
+  if (p->s[p->pos] == '\\')
+    return p->pos++, parse_escape(p, true, cp, cls);
+  const size_t n = utf8_decode((const unsigned char *)p->s + p->pos, p->len - p->pos, cp);
+  p->pos += n;
+  if (!n)
+    schema_fail(p->ctx, "schema: invalid UTF-8 in regex character class");
+  return n ? 1 : 0;
+}
+
+/* what follows a '[' */
 static RxNode *parse_char_class(RxParser *p)
 {
-  /* '[' already consumed */
-  bool neg = false;
-  if (p->pos < p->len && p->s[p->pos] == '^')
-    neg = true, p->pos++;
-
+  const bool neg = p->pos < p->len && p->s[p->pos] == '^';
+  p->pos += neg;
   GramByteClass cls;
   gram_class_clear(&cls);
-  bool first = true;
   bool closed = false;
-
-  while (p->pos < p->len)
+  for (bool first = true; p->pos < p->len && !closed; first = false)
   {
     if (!first && p->s[p->pos] == ']')
     {
-      p->pos++;
-      closed = true;
+      p->pos++, closed = true;
       break;
     }
-    first = false;
-
-    uint32_t cp1 = 0;
+    uint32_t from = 0, to = 0;
     GramByteClass sc;
-    int kind1 = 1;
-    if (p->s[p->pos] == '\\')
+    int kind = class_item(p, &from, &sc);
+    if (!kind)
+      return NULL;
+    if (kind == 2)
     {
-      p->pos++;
-      kind1 = parse_escape(p, true, &cp1, &sc);
-      if (!kind1)
-        return NULL;
-    }
-    else
-    {
-      const size_t n = utf8_decode((const unsigned char *)p->s + p->pos, p->len - p->pos, &cp1);
-      if (n == 0)
-        return schema_fail(p->ctx, "schema: invalid UTF-8 in regex character class"), NULL;
-      p->pos += n;
-    }
-
-    if (kind1 == 2)
-    {
-      cls.bits[0] |= sc.bits[0];
-      cls.bits[1] |= sc.bits[1];
-      cls.bits[2] |= sc.bits[2];
+      for (int i = 0; i < 3; i++)
+        cls.bits[i] |= sc.bits[i];
       continue;
     }
-
-    if (cp1 >= 0x80u)
+    if (from >= 0x80u)
       return schema_fail(p->ctx, "schema: non-ASCII character class '[...]' is not supported"), NULL;
-
-    /* Check range a-z */
+    to = from;
     if (p->pos + 1u < p->len && p->s[p->pos] == '-' && p->s[p->pos + 1u] != ']')
     {
-      p->pos++; /* consume '-' */
-      uint32_t cp2 = 0;
-      GramByteClass sc2;
-      int kind2 = 1;
-      if (p->s[p->pos] == '\\')
-      {
-        p->pos++;
-        kind2 = parse_escape(p, true, &cp2, &sc2);
-        if (!kind2)
-          return NULL;
-      }
-      else
-      {
-        const size_t n = utf8_decode((const unsigned char *)p->s + p->pos, p->len - p->pos, &cp2);
-        if (n == 0)
-          return schema_fail(p->ctx, "schema: invalid UTF-8 in regex range"), NULL;
-        p->pos += n;
-      }
-      if (kind2 != 1 || cp2 >= 0x80u || cp2 < cp1)
+      p->pos++;
+      kind = class_item(p, &to, &sc);
+      if (kind != 1 || to >= 0x80u || to < from)
         return schema_fail(p->ctx, "schema: invalid range in regex character class"), NULL;
-      gram_class_set_range(&cls, cp1, cp2);
     }
-    else
-      gram_class_set(&cls, cp1);
+    gram_class_set_range(&cls, from, to);
   }
 
   if (!closed)
     return schema_fail(p->ctx, "schema: unterminated '[' in regex pattern"), NULL;
 
-  if (neg)
-  {
-    cls.bits[0] = ~cls.bits[0];
-    cls.bits[1] = ~cls.bits[1];
-    if (gram_class_has(&cls, 128u))
-      gram_class_clr(&cls, 128u);
-    else
-      gram_class_set(&cls, 128u);
-  }
-
-  if (cls.bits[0] == 0 && cls.bits[1] == 0 && !gram_class_has(&cls, 128u))
+  const GramByteClass any = gram_text_any();
+  for (int i = 0; neg && i < 3; i++)
+    cls.bits[i] ^= any.bits[i];
+  if (!cls.bits[0] && !cls.bits[1] && !cls.bits[2])
     return schema_fail(p->ctx, "schema: empty character class in regex pattern"), NULL;
-
   RxNode *n = rx_new(p, RX_CLASS);
   if (n)
     n->cls = cls;
@@ -333,11 +269,9 @@ static RxNode *parse_atom(RxParser *p)
     RxNode *n = rx_new(p, RX_CLASS);
     if (!n)
       return NULL;
-    n->cls.bits[0] = ~UINT64_C(0);
-    n->cls.bits[1] = ~UINT64_C(0);
+    n->cls = gram_text_any();
     gram_class_clr(&n->cls, '\n');
     gram_class_clr(&n->cls, '\r');
-    gram_class_set(&n->cls, 128u);
     return n;
   }
   if (c == '\\')
@@ -376,70 +310,48 @@ static RxNode *parse_atom(RxParser *p)
   return n;
 }
 
+/* the number at p, or -1 */
+static int32_t parse_count(RxParser *p)
+{
+  if (p->pos >= p->len || !isdigit((unsigned char)p->s[p->pos]))
+    return -1;
+  uint32_t n = 0;
+  for (; p->pos < p->len && isdigit((unsigned char)p->s[p->pos]) && n <= SCHEMA_RX_MAX_QUANT; p->pos++)
+    n = n * 10u + (uint32_t)(p->s[p->pos] - '0');
+  if (n > SCHEMA_RX_MAX_QUANT)
+    schema_fail(p->ctx, "schema: regex quantifier exceeds limit %u", SCHEMA_RX_MAX_QUANT);
+  return (int32_t)n;
+}
+
+/* the quantifier at p, if there is one; hi -1: no end */
+static bool parse_quantifier(RxParser *p, int32_t *lo, int32_t *hi)
+{
+  const char c = p->pos < p->len ? p->s[p->pos] : '\0';
+  if (c == '*' || c == '+' || c == '?')
+  {
+    p->pos++;
+    *lo = c == '+', *hi = c == '?' ? 1 : -1;
+    return true;
+  }
+  if (c != '{' || p->pos + 1u >= p->len || !isdigit((unsigned char)p->s[p->pos + 1u]))
+    return false;
+  p->pos++;
+  *lo = *hi = parse_count(p);
+  const bool range = p->pos < p->len && p->s[p->pos] == ',';
+  if (range)
+    p->pos++, *hi = parse_count(p);
+  if (p->pos >= p->len || p->s[p->pos] != '}' || (range && *hi >= 0 && *hi < *lo))
+    schema_fail(p->ctx, "schema: invalid regex '{m,n}' quantifier");
+  p->pos++;
+  return true;
+}
+
 static RxNode *parse_quantified(RxParser *p)
 {
   RxNode *atom = parse_atom(p);
-  if (!atom)
-    return NULL;
-
-  while (p->pos < p->len)
+  int32_t lo = 0, hi = 0;
+  while (atom && parse_quantifier(p, &lo, &hi))
   {
-    const char c = p->s[p->pos];
-    int32_t lo = 0, hi = 0;
-    if (c == '*')
-      lo = 0, hi = -1, p->pos++;
-    else if (c == '+')
-      lo = 1, hi = -1, p->pos++;
-    else if (c == '?')
-      lo = 0, hi = 1, p->pos++;
-    else if (c == '{')
-    {
-      const size_t save = p->pos;
-      p->pos++;
-      if (p->pos >= p->len || !isdigit((unsigned char)p->s[p->pos]))
-      {
-        p->pos = save;
-        break;
-      }
-      uint32_t m = 0;
-      while (p->pos < p->len && isdigit((unsigned char)p->s[p->pos]))
-      {
-        m = m * 10u + (uint32_t)(p->s[p->pos++] - '0');
-        if (m > SCHEMA_RX_MAX_QUANT)
-          return schema_rx_free(atom), schema_fail(p->ctx, "schema: regex quantifier exceeds limit %u", SCHEMA_RX_MAX_QUANT), NULL;
-      }
-      lo = (int32_t)m;
-      if (p->pos < p->len && p->s[p->pos] == '}')
-        hi = lo, p->pos++;
-      else if (p->pos < p->len && p->s[p->pos] == ',')
-      {
-        p->pos++;
-        if (p->pos < p->len && p->s[p->pos] == '}')
-          hi = -1, p->pos++;
-        else
-        {
-          if (p->pos >= p->len || !isdigit((unsigned char)p->s[p->pos]))
-            return schema_rx_free(atom), schema_fail(p->ctx, "schema: malformed regex '{m,n}' quantifier"), NULL;
-          uint32_t mx = 0;
-          while (p->pos < p->len && isdigit((unsigned char)p->s[p->pos]))
-          {
-            mx = mx * 10u + (uint32_t)(p->s[p->pos++] - '0');
-            if (mx > SCHEMA_RX_MAX_QUANT)
-              return schema_rx_free(atom),
-                     schema_fail(p->ctx, "schema: regex quantifier exceeds limit %u", SCHEMA_RX_MAX_QUANT), NULL;
-          }
-          if (p->pos >= p->len || p->s[p->pos] != '}' || (int32_t)mx < lo)
-            return schema_rx_free(atom), schema_fail(p->ctx, "schema: invalid regex '{m,n}' quantifier"), NULL;
-          hi = (int32_t)mx;
-          p->pos++;
-        }
-      }
-      else
-        return schema_rx_free(atom), schema_fail(p->ctx, "schema: malformed regex '{...}' quantifier"), NULL;
-    }
-    else
-      break;
-
     /* Optional lazy '?' modifier: identical language for full-string membership */
     if (p->pos < p->len && p->s[p->pos] == '?')
       p->pos++;

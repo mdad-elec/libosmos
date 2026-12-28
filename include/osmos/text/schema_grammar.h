@@ -51,8 +51,8 @@ typedef struct SchemaParamRules
 bool schema_compile_param_into(GrammarBuilder *b, const Json *root, const Json *schema, const SchemaTextFmt *fmt,
                                SchemaParamRules *out, char err[OSMOS_ERR]);
 
-/* schema with its $ref and allOf merged in, the caller's to free (NULL with err) */
-Json *schema_flatten(const Json *root, const Json *schema, char err[OSMOS_ERR]);
+/* schema with its $ref and allOf merged in, the caller's to free (NULL with err, and b failed) */
+Json *schema_flatten(GrammarBuilder *b, const Json *root, const Json *schema, char err[OSMOS_ERR]);
 
 typedef struct SchemaKey
 {

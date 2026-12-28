@@ -128,9 +128,8 @@ int32_t gram_build_ws(GrammarBuilder *b)
   gram_class_clear(&c);
   for (const char *s = " \t\n\r"; *s; s++)
     gram_class_set(&c, (uint8_t)*s);
-  const int32_t cls = gram_build_add_class(b, &c);
-  const GramSpan sp = {.cls = (uint32_t)cls, .forbid = -1, .max = GRAM_WS_MAX};
-  const int32_t span = cls < 0 ? -1 : gram_build_add_span(b, &sp), r = gram_build_rule(b);
-  const GramElem e = gram_elem_span(span);
-  return span >= 0 && r >= 0 && gram_build_add_alt(b, r, &e, 1) ? r : -1;
+  const GramSpan sp = {.cls = (uint32_t)gram_build_add_class(b, &c), .forbid = -1, .max = GRAM_WS_MAX};
+  const int32_t span = gram_build_add_span(b, &sp), r = gram_build_rule(b);
+  GRAM_ALT(b, r, gram_elem_span(span));
+  return r;
 }

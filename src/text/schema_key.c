@@ -29,7 +29,7 @@ static int key_next(const KeyCtx *k, int state, unsigned b)
 static int32_t rest_rule(KeyCtx *k, int state);
 
 /* rule takes one byte from state, none of `except`, then the rest */
-static bool add_other_bytes(KeyCtx *k, int32_t rule, int state, const GramByteClass *except)
+static void add_other_bytes(KeyCtx *k, int32_t rule, int state, const GramByteClass *except)
 {
   for (int to = 0; to < KEY_STATES; to++)
   {
@@ -39,44 +39,31 @@ static bool add_other_bytes(KeyCtx *k, int32_t rule, int state, const GramByteCl
     for (unsigned b = 0; b < 256u; b++)
       if (key_next(k, state, b) == to && !gram_class_has(except, b))
         gram_class_set(&c, b), any = true;
-    if (!any)
-      continue;
-    const int32_t ci = gram_build_add_class(k->ctx->b, &c), r = rest_rule(k, to);
-    const GramElem e[2] = {gram_elem_class(ci), gram_elem_rule(r)};
-    if (ci < 0 || r < 0 || !gram_build_add_alt(k->ctx->b, rule, e, 2))
-      return false;
+    if (any)
+      GRAM_ALT(k->ctx->b, rule, gram_elem_class(gram_build_add_class(k->ctx->b, &c)), gram_elem_rule(rest_rule(k, to)));
   }
-  return true;
 }
 
 static int32_t rest_rule(KeyCtx *k, int state)
 {
-  if (k->rest[state] >= 0)
-    return k->rest[state];
   GrammarBuilder *b = k->ctx->b;
-  const int32_t r = gram_build_rule(b);
-  if (r < 0)
-    return -1;
-  k->rest[state] = r;
-  GramByteClass none;
+  if (k->rest[state] >= 0 || !gram_build_ok(b))
+    return k->rest[state];
+  const int32_t r = k->rest[state] = gram_build_rule(b);
+  GramByteClass none, plain = k->cls;
   gram_class_clear(&none);
   if (state)
-    return add_other_bytes(k, r, state, &none) ? r : -1;
-  GramByteClass plain = k->cls;
+    return add_other_bytes(k, r, state, &none), r;
   gram_class_clr(&plain, GRAM_CLASS_JSON_ESC);
-  const int32_t ci = gram_build_add_class(b, &plain);
-  if (ci < 0)
-    return -1;
-  GramElem run[2] = {gram_elem_utf8_star(ci)};
-  if (!gram_class_has(&k->cls, GRAM_CLASS_JSON_ESC))
-    return gram_build_add_alt(b, r, run, 1) ? r : -1;
-  const int32_t esc = gram_build_rule(b), after = rest_rule(k, KEY_ESC);
-  const GramElem e[2] = {gram_build_lit(b, "\\", 1), gram_elem_rule(after)};
-  run[1] = gram_elem_rule(esc);
-  return esc >= 0 && after >= 0 && gram_build_add_alt(b, esc, NULL, 0) && gram_build_add_alt(b, esc, e, 2) &&
-                 gram_build_add_alt(b, r, run, 2)
-             ? r
-             : -1;
+  GRAM_ALT(b, r, gram_elem_utf8_star(gram_build_add_class(b, &plain)));
+  if (gram_class_has(&k->cls, GRAM_CLASS_JSON_ESC))
+  {
+    const int32_t esc = gram_build_rule(b);
+    gram_build_put(b, r, gram_elem_rule(esc));
+    gram_build_alt(b, esc);
+    GRAM_ALT(b, esc, gram_build_text(b, "\\"), gram_elem_rule(rest_rule(k, KEY_ESC)));
+  }
+  return r;
 }
 
 /* the keys that begin with keys[0..n)'s shared first `at` bytes and are none of them */
@@ -84,16 +71,14 @@ static int32_t except_rule(KeyCtx *k, const SchemaKey *keys, size_t n, size_t at
 {
   GrammarBuilder *b = k->ctx->b;
   const int32_t r = gram_build_rule(b);
-  if (r < 0)
-    return -1;
   size_t i = 0;
   while (i < n && keys[i].len == at)
     i++;
-  if (!state && !i && !gram_build_add_alt(b, r, NULL, 0))
-    return -1;
+  if (!state && !i)
+    gram_build_alt(b, r);
   GramByteClass taken;
   gram_class_clear(&taken);
-  while (i < n)
+  while (i < n && gram_build_ok(b))
   {
     const unsigned c = (uint8_t)keys[i].s[at];
     size_t end = i;
@@ -102,15 +87,11 @@ static int32_t except_rule(KeyCtx *k, const SchemaKey *keys, size_t n, size_t at
     gram_class_set(&taken, c);
     const int to = key_next(k, state, c);
     if (to >= 0) /* else no key spelt so can be written here */
-    {
-      const int32_t sub = except_rule(k, keys + i, end - i, at + 1u, to);
-      const GramElem e[2] = {gram_build_lit(b, keys[i].s + at, 1), gram_elem_rule(sub)};
-      if (sub < 0 || !gram_build_add_alt(b, r, e, 2))
-        return -1;
-    }
+      GRAM_ALT(b, r, gram_build_lit(b, keys[i].s + at, 1), gram_elem_rule(except_rule(k, keys + i, end - i, at + 1u, to)));
     i = end;
   }
-  return add_other_bytes(k, r, state, &taken) ? r : -1;
+  add_other_bytes(k, r, state, &taken);
+  return r;
 }
 
 static int cmp_key(const void *a, const void *b)

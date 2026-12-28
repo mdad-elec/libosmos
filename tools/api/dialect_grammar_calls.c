@@ -35,19 +35,19 @@ static int32_t names(const Calls *c, AfterName after, const void *arg, const cha
   GramLitAlt *alts = calloc(n, sizeof *alts);
   GramElem *tail = calloc(n, sizeof *tail);
   const int32_t r = gram_build_rule(bc->b);
-  bool ok = alts && tail && r >= 0;
-  for (size_t i = 0; ok && i < n; i++)
+  if (!alts || !tail)
+    gram_build_fail(bc->b, "grammar: out of memory");
+  for (size_t i = 0; gram_build_ok(bc->b) && i < n; i++)
   {
     const ToolSpec *t = i < c->n_sel ? &c->tl->items[c->sel[i]] : NULL;
     const char *name = t ? t->name : also;
-    const int32_t rest = t ? after(bc, t, arg) : after_also;
-    ok = rest >= 0;
-    tail[i] = gram_elem_rule(rest);
+    tail[i] = gram_elem_rule(t ? after(bc, t, arg) : after_also);
     alts[i] = (GramLitAlt){.s = name, .len = strlen(name), .tail = &tail[i], .n_tail = 1};
   }
-  ok = ok && gram_build_add_lit_alts(bc->b, r, alts, n);
+  if (gram_build_ok(bc->b))
+    gram_build_add_lit_alts(bc->b, r, alts, n);
   free(alts), free(tail);
-  return ok ? r : -1;
+  return r;
 }
 
 /* one, or where calls may be parallel one or more of it, sep (a rule, or -1) between them */
@@ -56,23 +56,21 @@ static int32_t list(const Calls *c, int32_t one, int32_t sep)
   if (!c->parallel)
     return one;
   BuildCtx *bc = c->bc;
-  const int32_t more = gram_build_rule(bc->b);
-  DgSeq m = {0}, l = {0};
+  const int32_t more = dg_open(bc), r = dg_open(bc);
+  gram_build_alt(bc->b, more);
   if (sep >= 0)
-    dg_rule(&m, sep);
-  dg_rule(&m, one), dg_rule(&m, more);
-  dg_rule(&l, one), dg_rule(&l, more);
-  return dg_add(bc, more, &(DgSeq){0}) && dg_add(bc, more, &m) ? dg_rule_of(bc, &l) : -1;
+    dg_rule(bc, more, sep);
+  dg_rule(bc, more, one), dg_rule(bc, more, more);
+  dg_rule(bc, r, one), dg_rule(bc, r, more);
+  return r;
 }
 
-/* open mid close, a rule; -1 mid fails it */
+/* open mid close, a rule */
 static int32_t wrap(BuildCtx *bc, const char *open, int32_t mid, const char *close)
 {
-  DgSeq s = {0};
-  dg_tag(bc, &s, open);
-  dg_rule(&s, mid);
-  dg_tag(bc, &s, close);
-  return dg_rule_of(bc, &s);
+  const int32_t r = dg_open(bc);
+  dg_tag(bc, r, open), dg_rule(bc, r, mid), dg_tag(bc, r, close);
+  return r;
 }
 
 /* a family that writes its arguments as tags: what stands between the name, the parameters and the call's end */
@@ -113,16 +111,16 @@ static int32_t hy4_calls(const Calls *c)
   BuildCtx *bc = c->bc;
   const HchatTokens *ht = bc->d->hy4;
   if (!ht)
-    return osmos_fail(bc->err, "grammar: hy4 dialect missing template tokens"), -1;
+    return gram_build_fail(bc->b, "grammar: hy4 dialect missing template tokens"), -1;
   char named[256];
   if ((size_t)snprintf(named, sizeof named, "%s%s", ht->key_end, ht->value) >= sizeof named)
-    return osmos_fail(bc->err, "grammar: hy4 template tokens too long"), -1;
+    return gram_build_fail(bc->b, "grammar: hy4 template tokens too long"), -1;
   const TagCall call = {"", ht->call_end, {.open = ht->key, .named = named, .close = ht->value_end, .ws_between = true}};
-  const int32_t ws = dg_ws(bc), one = wrap(bc, ht->call, names(c, tag_call, &call, NULL, -1), "");
-  DgSeq s = {0};
-  dg_tag(bc, &s, ht->calls), dg_rule(&s, ws), dg_rule(&s, list(c, one, ws)), dg_rule(&s, ws);
-  dg_tag(bc, &s, ht->calls_end), dg_rule(&s, ws);
-  return dg_rule_of(bc, &s);
+  const int32_t ws = bc->r_ws, one = wrap(bc, ht->call, names(c, tag_call, &call, NULL, -1), "");
+  const int32_t s = dg_open(bc);
+  dg_tag(bc, s, ht->calls), dg_rule(bc, s, ws), dg_rule(bc, s, list(c, one, ws)), dg_rule(bc, s, ws);
+  dg_tag(bc, s, ht->calls_end), dg_rule(bc, s, ws);
+  return s;
 }
 
 /* <tool_call>\n<function=NAME>\n<parameter=K>\nV\n</parameter>\n..</function>\n</tool_call>.. */
@@ -131,12 +129,12 @@ static int32_t qwen_calls(const Calls *c)
   static const TagCall call = {
       ">", "</function>", {.open = "<parameter=", .named = ">\n", .no_name = ">", .close = "\n</parameter>", .ws_between = true}};
   BuildCtx *bc = c->bc;
-  const int32_t ws = dg_ws(bc), fn = wrap(bc, "<function=", names(c, tag_call, &call, NULL, -1), "");
-  DgSeq tc = {0}, s = {0};
-  dg_tag(bc, &tc, QCHAT_CALL_OPEN), dg_rule(&tc, ws), dg_rule(&tc, list(c, fn, ws)), dg_rule(&tc, ws);
-  dg_tag(bc, &tc, "</tool_call>");
-  dg_rule(&s, list(c, dg_rule_of(bc, &tc), ws)), dg_rule(&s, ws);
-  return dg_rule_of(bc, &s);
+  const int32_t ws = bc->r_ws, fn = wrap(bc, "<function=", names(c, tag_call, &call, NULL, -1), "");
+  const int32_t tc = dg_open(bc), s = dg_open(bc);
+  dg_tag(bc, tc, QCHAT_CALL_OPEN), dg_rule(bc, tc, ws), dg_rule(bc, tc, list(c, fn, ws)), dg_rule(bc, tc, ws);
+  dg_tag(bc, tc, "</tool_call>");
+  dg_rule(bc, s, list(c, tc, ws)), dg_rule(bc, s, ws);
+  return s;
 }
 
 /* \n\n<|DSML| calls>\n<|DSML| invoke name="NAME">\n<|DSML| parameter name="K" string="true">V</|DSML| parameter>\n..
@@ -152,10 +150,10 @@ static int32_t ds4_calls(const Calls *c)
                                 .typed = true}};
   BuildCtx *bc = c->bc;
   const int32_t one = wrap(bc, "<" CHAT_DSML " invoke name=\"", names(c, tag_call, &call, NULL, -1), "");
-  DgSeq s = {0};
-  dg_tag(bc, &s, "\n\n<" CHAT_DSML " calls>\n"), dg_rule(&s, list(c, one, -1));
-  dg_tag(bc, &s, "</" CHAT_DSML " calls>"), dg_rule(&s, dg_ws(bc));
-  return dg_rule_of(bc, &s);
+  const int32_t s = dg_open(bc);
+  dg_tag(bc, s, "\n\n<" CHAT_DSML " calls>\n"), dg_rule(bc, s, list(c, one, -1));
+  dg_tag(bc, s, "</" CHAT_DSML " calls>"), dg_rule(bc, s, bc->r_ws);
+  return s;
 }
 
 /* <function name="NAME"><param name="K">V</param>..</function>.. */
@@ -166,28 +164,28 @@ static int32_t mc5_calls(const Calls *c)
       "</function>",
       {.open = "<param name=\"", .named = "\">", .no_name = "\">", .close = "</param>", .ws_between = true, .cdata = true}};
   BuildCtx *bc = c->bc;
-  const int32_t ws = dg_ws(bc), one = wrap(bc, MCHAT_CALL_OPEN, names(c, tag_call, &call, NULL, -1), "");
-  DgSeq s = {0};
-  dg_rule(&s, list(c, one, ws)), dg_rule(&s, ws);
-  return dg_rule_of(bc, &s);
+  const int32_t ws = bc->r_ws, one = wrap(bc, MCHAT_CALL_OPEN, names(c, tag_call, &call, NULL, -1), "");
+  const int32_t s = dg_open(bc);
+  dg_rule(bc, s, list(c, one, ws)), dg_rule(bc, s, ws);
+  return s;
 }
 
 /* [TOOL_CALLS]NAME[ARGS]{..}.. */
 static int32_t m5_args(BuildCtx *bc, const ToolSpec *t, const void *arg)
 {
   (void)arg;
-  DgSeq s = {0};
-  dg_tag(bc, &s, M5CHAT_ARGS), dg_rule(&s, dg_ws(bc)), dg_rule(&s, json_args(bc, t));
-  return dg_rule_of(bc, &s);
+  const int32_t s = dg_open(bc);
+  dg_tag(bc, s, M5CHAT_ARGS), dg_rule(bc, s, bc->r_ws), dg_rule(bc, s, json_args(bc, t));
+  return s;
 }
 
 static int32_t m5_calls(const Calls *c)
 {
   BuildCtx *bc = c->bc;
-  const int32_t ws = dg_ws(bc), one = wrap(bc, M5CHAT_CALLS, names(c, m5_args, NULL, NULL, -1), "");
-  DgSeq s = {0};
-  dg_rule(&s, list(c, one, ws)), dg_rule(&s, ws);
-  return dg_rule_of(bc, &s);
+  const int32_t ws = bc->r_ws, one = wrap(bc, M5CHAT_CALLS, names(c, m5_args, NULL, NULL, -1), "");
+  const int32_t s = dg_open(bc);
+  dg_rule(bc, s, list(c, one, ws)), dg_rule(bc, s, ws);
+  return s;
 }
 
 /* <|message_model|>NAME<|content_invoke_tool_json|>{"name":"NAME","args":{..}}<|end_message|>.. */
@@ -197,25 +195,25 @@ static int32_t ink2_args(BuildCtx *bc, const ToolSpec *t, const void *arg)
   JsonBuf name = {0};
   json_dump_string(&name, t->name, strlen(t->name)), json_put(&name, "", 1);
   if (name.oom)
-    return free(name.p), osmos_fail(bc->err, "grammar: out of memory"), -1;
-  const int32_t ws = dg_ws(bc);
-  DgSeq s = {0};
-  dg_tag(bc, &s, ICHAT_CALL);
+    return free(name.p), gram_build_fail(bc->b, "grammar: out of memory"), -1;
+  const int32_t ws = bc->r_ws;
+  const int32_t s = dg_open(bc);
+  dg_tag(bc, s, ICHAT_CALL);
   const char *const parts[] = {"{", "\"name\"", ":", name.p, ",", "\"args\"", ":"};
   for (size_t i = 0; i < sizeof parts / sizeof parts[0]; i++)
-    dg_text(bc, &s, parts[i]), dg_rule(&s, ws);
-  dg_rule(&s, json_args(bc, t)), dg_rule(&s, ws), dg_text(bc, &s, "}"), dg_tag(bc, &s, ICHAT_END);
+    dg_text(bc, s, parts[i]), dg_rule(bc, s, ws);
+  dg_rule(bc, s, json_args(bc, t)), dg_rule(bc, s, ws), dg_text(bc, s, "}"), dg_tag(bc, s, ICHAT_END);
   free(name.p);
-  return dg_rule_of(bc, &s);
+  return s;
 }
 
 static int32_t ink2_calls(const Calls *c)
 {
   BuildCtx *bc = c->bc;
-  const int32_t ws = dg_ws(bc), one = wrap(bc, ICHAT_MODEL, names(c, ink2_args, NULL, NULL, -1), "");
-  DgSeq s = {0};
-  dg_rule(&s, list(c, one, ws)), dg_rule(&s, ws);
-  return dg_rule_of(bc, &s);
+  const int32_t ws = bc->r_ws, one = wrap(bc, ICHAT_MODEL, names(c, ink2_args, NULL, NULL, -1), "");
+  const int32_t s = dg_open(bc);
+  dg_rule(bc, s, list(c, one, ws)), dg_rule(bc, s, ws);
+  return s;
 }
 
 static const TagCall MUSE_CALL = {
@@ -227,11 +225,11 @@ static const TagCall MUSE_CALL = {
 static int32_t muse_block(const Calls *c, int32_t invoke)
 {
   BuildCtx *bc = c->bc;
-  const int32_t ws = dg_ws(bc);
-  DgSeq s = {0};
-  dg_tag(bc, &s, MUSECHAT_MSG), dg_rule(&s, ws), dg_tag(bc, &s, MUSECHAT_CALLS_OPEN), dg_rule(&s, ws);
-  dg_rule(&s, list(c, invoke, ws)), dg_rule(&s, ws), dg_tag(bc, &s, MUSECHAT_CALLS_CLOSE);
-  return dg_rule_of(bc, &s);
+  const int32_t ws = bc->r_ws;
+  const int32_t s = dg_open(bc);
+  dg_tag(bc, s, MUSECHAT_MSG), dg_rule(bc, s, ws), dg_tag(bc, s, MUSECHAT_CALLS_OPEN), dg_rule(bc, s, ws);
+  dg_rule(bc, s, list(c, invoke, ws)), dg_rule(bc, s, ws), dg_tag(bc, s, MUSECHAT_CALLS_CLOSE);
+  return s;
 }
 
 /* a call may name its tool after either recipient: what follows the name is built once, by tool */
@@ -252,9 +250,9 @@ static int32_t muse_rest(BuildCtx *bc, const ToolSpec *t, const void *arg)
 static int32_t muse_to(BuildCtx *bc, const ToolSpec *t, const void *arg)
 {
   const MuseCalls *m = arg;
-  DgSeq s = {0};
-  dg_tag(bc, &s, MUSECHAT_INVOKE_OPEN), dg_text(bc, &s, t->name), dg_rule(&s, muse_rest(bc, t, arg));
-  return muse_block(m->c, dg_rule_of(bc, &s));
+  const int32_t s = dg_open(bc);
+  dg_tag(bc, s, MUSECHAT_INVOKE_OPEN), dg_text(bc, s, t->name), dg_rule(bc, s, muse_rest(bc, t, arg));
+  return muse_block(m->c, s);
 }
 
 /* after " to=": NAME or "tool", its calls, then (parallel) further blocks */
@@ -269,9 +267,9 @@ static int32_t muse_calls(const Calls *c)
   const int32_t any = wrap(bc, MUSECHAT_INVOKE_OPEN, names(c, muse_rest, &m, NULL, -1), "");
   const int32_t one = names(c, muse_to, &m, "tool", muse_block(c, any));
   free(m.rest);
-  DgSeq next = {0};
-  dg_tag(bc, &next, MUSECHAT_EOM MUSECHAT_START "assistant to=");
-  return list(c, one, dg_rule_of(bc, &next));
+  const int32_t next = dg_open(bc);
+  dg_tag(bc, next, MUSECHAT_EOM MUSECHAT_START "assistant to=");
+  return list(c, one, next);
 }
 
 int32_t dg_compile_calls_block(BuildCtx *bc, const ToolList *tl, const int32_t *sel, size_t n_sel, bool parallel)

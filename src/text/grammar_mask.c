@@ -45,14 +45,6 @@ void gram_mask_cache_destroy(GramMaskCache *cache)
   free(cache);
 }
 
-void gram_mask_cache_clear(GramMaskCache *cache)
-{
-  if (!cache || !cache->slots)
-    return;
-  for (uint32_t i = 0; i < cache->n_slots; i++)
-    cache->slots[i].valid = false;
-}
-
 static uint64_t ban_state_hash(const GrammarState *st)
 {
   uint64_t h = gram_fnv1a_init();

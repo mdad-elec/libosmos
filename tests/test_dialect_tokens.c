@@ -316,6 +316,40 @@ static void strict_params(const Family *f, const Dialect *d, const Tokenizer *to
   }
 }
 
+/* what stands around a call: its required parameters, its white space, and no thinking where it is off */
+static void call_edges(const Family *f, const Dialect *d, const Tokenizer *tok)
+{
+  Json *tools = tools_of("{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"string\",\"pattern\":\"^[&a]+$\"}},"
+                         "\"required\":[\"x\"]}");
+  GrammarIr *ir = grammar_of(f, d, tok, tools, TC_REQUIRED);
+  Out none = {0}, amp = {0}, early = {0};
+  put_s(&none, f->head), put_s(&none, f->open), put_s(&none, f->close);
+  expect(f, "a call without its required parameter", !takes(tok, ir, none.p), none.p);
+  put_s(&amp, f->head), put_s(&amp, f->open), put_arg(&amp, f, "a&", true), put_s(&amp, f->close);
+  /* MiniCPM5 reads entities in bare text: an & stands in CDATA only */
+  expect(f, "a value with &", takes(tok, ir, amp.p) == (strcmp(f->name, "mc5") != 0), amp.p);
+  put_s(&early, f->head), put_s(&early, "\n "), put_s(&early, f->open), put_arg(&early, f, "a", true), put_s(&early, f->close);
+  if (!strcmp(f->name, "ds4"))
+    expect(f, "white space before the calls' own", !takes(tok, ir, early.p), early.p);
+  grammar_ir_destroy(ir), json_free(tools);
+
+  tools = tools_of("{\"type\":\"object\",\"properties\":{}}");
+  ir = grammar_of(f, d, tok, tools, TC_REQUIRED);
+  Out blank = {0};
+  put_s(&blank, f->head), put_s(&blank, f->open), put_s(&blank, "\n"), put_s(&blank, f->close);
+  if (!strcmp(f->name, "ds4"))
+    expect(f, "a call without parameters, as its template writes it", run(d, tok, ir, tools, blank.p, false).calls == 1, blank.p);
+  grammar_ir_destroy(ir);
+
+  char err[OSMOS_ERR] = "";
+  const DialectConstraint plain = {.tool_choice = TC_REQUIRED, .tools = tools, .forbid_thinking = true};
+  ir = dialect_grammar_build(d, tok, &plain, err);
+  assert(ir);
+  if (!strcmp(f->name, "mistral5") || !strcmp(f->name, "inkling2"))
+    expect(f, "thinking, where it is off", !takes(tok, ir, f->head) && !walk(tok, ir, none.p, false), none.p);
+  grammar_ir_destroy(ir), json_free(tools);
+}
+
 int main(void)
 {
   for (int i = 0; i < N_OF(FAMS); i++)
@@ -326,6 +360,7 @@ int main(void)
     Tokenizer *tok = family_tokenizer(&FAMS[i], d);
     native_calls(&FAMS[i], d, tok);
     strict_params(&FAMS[i], d, tok);
+    call_edges(&FAMS[i], d, tok);
     tokenizer_destroy(tok);
   }
   assert(n_refused);

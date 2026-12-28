@@ -188,6 +188,15 @@ static void test_caps(void)
   char *v = many("{", "\"p%d\": 1", 300, "}");
   assert(takes(ir, v) && !takes(ir, "{\"p0\": 1}"));
   grammar_ir_destroy(ir), free(v), free(both), free(s), free(req);
+
+  GrammarBuilder *b = gram_build_create();
+  assert(b);
+  for (uint32_t i = 0; i < GRAM_MAX_RULES; i++)
+    gram_build_rule(b);
+  assert(gram_build_ok(b));
+  gram_build_rule(b);
+  assert(!gram_build_ok(b) && strstr(gram_build_why(b), "too large"));
+  gram_build_destroy(b);
 }
 
 /* a vocabulary of every byte and of longer pieces, some ending inside a character or an escape */
@@ -286,8 +295,50 @@ static void test_whitespace(void)
   check(s, b, false);
 }
 
+/* a schema's own edges, each just inside and just outside */
+static void test_edges(void)
+{
+  static const struct
+  {
+    const char *schema, *in[4], *out[4];
+  } T[] = {
+      {"{\"type\":\"object\"}", {"{}", "{\"a\":{}}"}, {"{,}", "[]"}},
+      {"{\"type\":\"integer\"}", {"0", "-10"}, {"-0", "-01", "1.0"}},
+      {"{\"type\":\"number\"}", {"1e5", "-0.5E+07", "2e-1"}, {"1e", "1e+", ".5", "1."}},
+      {"{\"type\":\"string\"}", {"\"\\n\\u00E9x\\\"y\""}, {"\"\\x\"", "\"\\u00g0\""}},
+      {"{\"type\":\"integer\",\"maximum\":2000}", {"10", "2000", "-99999"}, {"00", "2001", "03"}},
+      {"{\"type\":\"integer\",\"minimum\":5,\"maximum\":2000}", {"5", "10", "999"}, {"4", "05", "012", "0012"}},
+      {"{\"type\":\"integer\",\"minimum\":1.5e1,\"maximum\":2e3}", {"15", "2000"}, {"14", "2001"}},
+      {"{\"type\":\"number\",\"minimum\":2,\"exclusiveMinimum\":2}", {"2.01", "3"}, {"2", "2.0"}},
+      {"{\"type\":\"number\",\"minimum\":-1.25,\"exclusiveMaximum\":0.5}", {"-1.25", "0.49", "0"}, {"-1.251", "0.5", "0.50"}},
+      {"{\"type\":\"number\",\"minimum\":1e-7,\"maximum\":2}",
+       {"0.0000001", "1", "2"}, {"0.00000001", "0", "2.1"}},
+      {"{\"type\":\"string\",\"pattern\":\"^a\"}", {"\"a\\nb\"", "\"ab\""}, {"\"b\"", "\"a\\x\""}},
+      {"{\"type\":\"array\",\"minItems\":2}", {"[1,2]", "[1,2,3]"}, {"[]", "[1]", "[1,2,]"}},
+      {"{\"type\":\"array\",\"minItems\":1,\"maxItems\":2}", {"[1]", "[1,2]"}, {"[]", "[1,2,3]"}},
+      {"{\"type\":\"array\",\"prefixItems\":[{\"type\":\"null\"}],\"items\":false}", {"[]", "[null]"}, {"[1]", "[null,1]"}},
+      {"{\"allOf\":[{\"minimum\":3},{\"minimum\":5,\"maximum\":9},{\"maximum\":7}]}", {"5", "7"}, {"4", "8"}},
+      {"{\"allOf\":[{\"enum\":[1,2,3]},{\"enum\":[4,3,2]}]}", {"2", "3"}, {"1", "4"}},
+      {"{\"allOf\":[{\"type\":\"number\"},{\"type\":[\"integer\",\"null\"]}]}", {"1"}, {"1.5", "null"}},
+      {"{\"allOf\":[{\"required\":[\"a\"]},{\"required\":[\"a\",\"b\"]}],\"type\":\"object\"}",
+       {"{\"a\":1,\"b\":2}"}, {"{\"a\":1}", "{\"b\":1}"}},
+      {"{\"type\":\"string\",\"pattern\":\"^a\\\\$\"}", {"\"a$\"", "\"a$b\""}, {"\"a\"", "\"a\\\\\""}},
+      {"{\"type\":\"string\",\"pattern\":\"^(a?b?)+$\"}", {"\"\"", "\"ab\"", "\"abba\""}, {"\"c\""}},
+      {"{\"type\":\"string\",\"pattern\":\"^(a?b?c?){2}$\"}", {"\"\"", "\"abcabc\"", "\"ca\""}, {"\"cba\""}},
+  };
+  for (size_t i = 0; i < N_OF(T); i++)
+    for (int k = 0; k < 4; k++)
+    {
+      if (T[i].in[k])
+        check(T[i].schema, T[i].in[k], true);
+      if (T[i].out[k])
+        check(T[i].schema, T[i].out[k], false);
+    }
+}
+
 int main(void)
 {
+  test_edges();
   test_whitespace();
   test_other_keys();
   test_merged_schemas();

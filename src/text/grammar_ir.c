@@ -1,6 +1,7 @@
 /* GrammarIr builder, left-recursion validator, and KMP setup (grammar.h) */
 #include "grammar_impl.h"
 
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -387,7 +388,7 @@ bool grammar_ir_validate(const GrammarIr *ir, int32_t vocab, char err[OSMOS_ERR]
 typedef struct BuildAlt
 {
   GramElem *elems;
-  uint32_t n_elems;
+  uint32_t n_elems, cap_elems;
 } BuildAlt;
 
 typedef struct BuildRule
@@ -443,13 +444,32 @@ struct GrammarBuilder
   char err[OSMOS_ERR];
 };
 
-static void bfail(GrammarBuilder *b, const char *why)
+void gram_build_fail(GrammarBuilder *b, const char *fmt, ...)
 {
-  if (b && !b->failed)
-  {
-    b->failed = true;
-    osmos_fail(b->err, "grammar: %s", why);
-  }
+  if (!b || b->failed)
+    return;
+  b->failed = true;
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(b->err, OSMOS_ERR, fmt, ap);
+  va_end(ap);
+}
+
+/* p with room for one more after n, or NULL: b failed, p as it was */
+static void *grown(GrammarBuilder *b, void *p, uint32_t n, uint32_t *cap, size_t size, uint32_t max, const char *what)
+{
+  if (!b || b->failed)
+    return NULL;
+  if (n >= max)
+    return gram_build_fail(b, "grammar: too large: more than %u %s", max, what), NULL;
+  if (n < *cap)
+    return p;
+  const uint32_t nc = *cap ? *cap * 2u : 4u;
+  void *q = realloc(p, nc * size);
+  if (!q)
+    return gram_build_fail(b, "grammar: out of memory"), NULL;
+  *cap = nc;
+  return q;
 }
 
 GrammarBuilder *gram_build_create(void)
@@ -505,22 +525,12 @@ bool gram_build_writes(const GrammarBuilder *b, int32_t first_rule, uint8_t byte
 
 int32_t gram_build_rule(GrammarBuilder *b)
 {
-  if (!b || b->failed)
+  BuildRule *v = grown(b, b->rules, b->n_rules, &b->cap_rules, sizeof *v, GRAM_MAX_RULES, "rules");
+  if (!v)
     return -1;
-  if (b->n_rules >= GRAM_MAX_RULES)
-    return bfail(b, "rule limit exceeded"), -1;
-  if (b->n_rules == b->cap_rules)
-  {
-    const uint32_t nc = b->cap_rules ? b->cap_rules * 2u : 32u;
-    BuildRule *nr = realloc(b->rules, nc * sizeof *nr);
-    if (!nr)
-      return bfail(b, "out of memory"), -1;
-    b->rules = nr;
-    b->cap_rules = nc;
-  }
-  const int32_t id = (int32_t)b->n_rules++;
-  b->rules[id] = (BuildRule){0};
-  return id;
+  b->rules = v;
+  v[b->n_rules] = (BuildRule){0};
+  return (int32_t)b->n_rules++;
 }
 
 bool gram_build_set_mode(GrammarBuilder *b, GramMode mode, int32_t root_rule)
@@ -528,7 +538,7 @@ bool gram_build_set_mode(GrammarBuilder *b, GramMode mode, int32_t root_rule)
   if (!b || b->failed)
     return false;
   if (mode != GRAM_MODE_CFG && mode != GRAM_MODE_BAN)
-    return bfail(b, "invalid mode"), false;
+    return gram_build_fail(b, "grammar: invalid mode"), false;
   b->mode = (uint8_t)mode;
   b->root_rule = root_rule;
   return true;
@@ -540,12 +550,12 @@ bool gram_build_set_trigger(GrammarBuilder *b, GramTrigKind kind, const int32_t 
   if (!b || b->failed)
     return false;
   if (kind != GRAM_TRIG_IMMEDIATE && kind != GRAM_TRIG_AFTER_SEQ)
-    return bfail(b, "invalid trigger kind"), false;
+    return gram_build_fail(b, "grammar: invalid trigger kind"), false;
   if (n_toks > GRAM_MAX_TRIG_SEQS || (kind == GRAM_TRIG_AFTER_SEQ && (n_toks == 0 || !toks)))
-    return bfail(b, "invalid trigger sequence"), false;
+    return gram_build_fail(b, "grammar: invalid trigger sequence"), false;
   for (uint32_t i = 0; i < n_toks; i++)
     if (toks[i] < 0)
-      return bfail(b, "negative trigger token"), false;
+      return gram_build_fail(b, "grammar: negative trigger token"), false;
   b->trig_kind = (uint8_t)kind;
   b->n_trig = n_toks;
   b->trig_ban_stops = ban_stops;
@@ -554,57 +564,42 @@ bool gram_build_set_trigger(GrammarBuilder *b, GramTrigKind kind, const int32_t 
   return true;
 }
 
+static bool add_token(GrammarBuilder *b, int32_t *toks, uint32_t *n, uint32_t max, int32_t id, const char *what)
+{
+  if (id < 0)
+    gram_build_fail(b, "grammar: negative %s token", what);
+  for (uint32_t i = 0; i < *n; i++)
+    if (toks[i] == id)
+      return !b->failed;
+  if (*n >= max)
+    gram_build_fail(b, "grammar: too large: more than %u %s tokens", max, what);
+  if (b->failed)
+    return false;
+  toks[(*n)++] = id;
+  return true;
+}
+
 bool gram_build_add_stop(GrammarBuilder *b, int32_t tok_id)
 {
-  if (!b || b->failed)
-    return false;
-  if (tok_id < 0)
-    return bfail(b, "negative stop token"), false;
-  for (uint32_t i = 0; i < b->n_stops; i++)
-    if (b->stop_tokens[i] == tok_id)
-      return true;
-  if (b->n_stops >= GRAM_MAX_STOPS)
-    return bfail(b, "stop token limit exceeded"), false;
-  b->stop_tokens[b->n_stops++] = tok_id;
-  return true;
+  return add_token(b, b->stop_tokens, &b->n_stops, GRAM_MAX_STOPS, tok_id, "stop");
 }
 
 bool gram_build_add_ban(GrammarBuilder *b, int32_t tok_id)
 {
-  if (!b || b->failed)
-    return false;
-  if (tok_id < 0)
-    return bfail(b, "negative ban token"), false;
-  for (uint32_t i = 0; i < b->n_bans; i++)
-    if (b->ban_tokens[i] == tok_id)
-      return true;
-  if (b->n_bans >= GRAM_MAX_BANS)
-    return bfail(b, "ban token limit exceeded"), false;
-  b->ban_tokens[b->n_bans++] = tok_id;
-  return true;
+  return add_token(b, b->ban_tokens, &b->n_bans, GRAM_MAX_BANS, tok_id, "ban");
 }
 
 int32_t gram_build_add_class(GrammarBuilder *b, const GramByteClass *cls)
 {
-  if (!b || b->failed || !cls)
-    return -1;
   for (uint32_t i = 0; i < b->n_classes; i++)
     if (memcmp(&b->classes[i], cls, sizeof *cls) == 0)
       return (int32_t)i;
-  if (b->n_classes >= GRAM_MAX_CLASSES)
-    return bfail(b, "byte class limit exceeded"), -1;
-  if (b->n_classes == b->cap_classes)
-  {
-    const uint32_t nc = b->cap_classes ? b->cap_classes * 2u : 16u;
-    GramByteClass *p = realloc(b->classes, nc * sizeof *p);
-    if (!p)
-      return bfail(b, "out of memory"), -1;
-    b->classes = p;
-    b->cap_classes = nc;
-  }
-  const int32_t idx = (int32_t)b->n_classes++;
-  b->classes[idx] = *cls;
-  return idx;
+  GramByteClass *v = grown(b, b->classes, b->n_classes, &b->cap_classes, sizeof *v, GRAM_MAX_CLASSES, "classes");
+  if (!v)
+    return -1;
+  b->classes = v;
+  v[b->n_classes] = *cls;
+  return (int32_t)b->n_classes++;
 }
 
 static bool append_bytes(GrammarBuilder *b, const char *s, size_t len, uint32_t *out_off)
@@ -613,7 +608,7 @@ static bool append_bytes(GrammarBuilder *b, const char *s, size_t len, uint32_t 
   if (s && len && seen->len == len && !memcmp(b->bytes + seen->off, s, len))
     return *out_off = seen->off, true;
   if (len == 0 || !s || len > GRAM_MAX_BYTES || b->n_bytes > GRAM_MAX_BYTES - (uint32_t)len)
-    return bfail(b, "byte pool limit exceeded"), false;
+    return gram_build_fail(b, "grammar: too large: more than %u bytes of text", GRAM_MAX_BYTES), false;
   const uint32_t need = b->n_bytes + (uint32_t)len;
   if (need > b->cap_bytes)
   {
@@ -622,7 +617,7 @@ static bool append_bytes(GrammarBuilder *b, const char *s, size_t len, uint32_t 
       nc = nc > GRAM_MAX_BYTES / 2u ? GRAM_MAX_BYTES : nc * 2u;
     uint8_t *p = realloc(b->bytes, nc);
     if (!p)
-      return bfail(b, "out of memory"), false;
+      return gram_build_fail(b, "grammar: out of memory"), false;
     b->bytes = p;
     b->cap_bytes = nc;
   }
@@ -635,51 +630,30 @@ static bool append_bytes(GrammarBuilder *b, const char *s, size_t len, uint32_t 
 
 int32_t gram_build_add_forbid(GrammarBuilder *b, const char *s, size_t len)
 {
-  if (!b || b->failed)
-    return -1;
-  if (!s || len == 0 || len > GRAM_MAX_FORBID_LEN)
-    return bfail(b, "invalid forbid string length"), -1;
+  if (len == 0 || len > GRAM_MAX_FORBID_LEN)
+    return gram_build_fail(b, "grammar: invalid forbid string length"), -1;
   for (uint32_t i = 0; i < b->n_forbids; i++)
     if (b->forbids[i].len == len && memcmp(b->bytes + b->forbids[i].off, s, len) == 0)
       return (int32_t)i;
-  if (b->n_forbids >= GRAM_MAX_FORBIDS)
-    return bfail(b, "forbid string limit exceeded"), -1;
-  uint32_t off = 0;
-  if (!append_bytes(b, s, len, &off))
+  BuildText *v = grown(b, b->forbids, b->n_forbids, &b->cap_forbids, sizeof *v, GRAM_MAX_FORBIDS, "forbidden texts");
+  if (!v)
     return -1;
-  if (b->n_forbids == b->cap_forbids)
-  {
-    const uint32_t nc = b->cap_forbids ? b->cap_forbids * 2u : 8u;
-    BuildText *p = realloc(b->forbids, nc * sizeof *p);
-    if (!p)
-      return bfail(b, "out of memory"), -1;
-    b->forbids = p;
-    b->cap_forbids = nc;
-  }
-  const int32_t idx = (int32_t)b->n_forbids++;
-  b->forbids[idx] = (BuildText){off, (uint32_t)len};
-  return idx;
+  b->forbids = v;
+  const GramElem e = gram_build_lit(b, s, len);
+  v[b->n_forbids] = (BuildText){e.a, e.b};
+  return b->failed ? -1 : (int32_t)b->n_forbids++;
 }
 
 int32_t gram_build_add_span(GrammarBuilder *b, const GramSpan *span)
 {
-  if (!b || b->failed || !span)
-    return -1;
   for (uint32_t i = 0; i < b->n_spans; i++)
     if (memcmp(&b->spans[i], span, sizeof *span) == 0)
       return (int32_t)i;
-  if (b->n_spans >= GRAM_MAX_SPANS)
-    return bfail(b, "span limit exceeded"), -1;
-  if (b->n_spans == b->cap_spans)
-  {
-    const uint32_t nc = b->cap_spans ? b->cap_spans * 2u : 8u;
-    GramSpan *p = realloc(b->spans, nc * sizeof *p);
-    if (!p)
-      return bfail(b, "out of memory"), -1;
-    b->spans = p;
-    b->cap_spans = nc;
-  }
-  b->spans[b->n_spans] = *span;
+  GramSpan *v = grown(b, b->spans, b->n_spans, &b->cap_spans, sizeof *v, GRAM_MAX_SPANS, "spans");
+  if (!v)
+    return -1;
+  b->spans = v;
+  v[b->n_spans] = *span;
   return (int32_t)b->n_spans++;
 }
 
@@ -691,40 +665,48 @@ GramElem gram_build_lit(GrammarBuilder *b, const char *s, size_t len)
   return (GramElem){GRAM_LIT, off, (uint32_t)len};
 }
 
-bool gram_build_add_alt(GrammarBuilder *b, int32_t rule_id, const GramElem *elems, uint32_t n_elems)
+bool gram_build_alt(GrammarBuilder *b, int32_t rule_id)
 {
-  if (!b || b->failed)
+  if (!gram_build_ok(b))
     return false;
   if (rule_id < 0 || (uint32_t)rule_id >= b->n_rules)
-    return bfail(b, "invalid rule id"), false;
-  if (b->total_alts >= GRAM_MAX_ALTS)
-    return bfail(b, "alternative limit exceeded"), false;
-  if (n_elems > GRAM_MAX_ELEMS || b->total_elems > GRAM_MAX_ELEMS - n_elems)
-    return bfail(b, "element limit exceeded"), false;
-  if (n_elems > 0 && !elems)
-    return bfail(b, "null elements"), false;
+    return gram_build_fail(b, "grammar: invalid rule id"), false;
   BuildRule *ru = &b->rules[rule_id];
-  if (ru->n_alts == ru->cap_alts)
-  {
-    const uint32_t nc = ru->cap_alts ? ru->cap_alts * 2u : 4u;
-    BuildAlt *na = realloc(ru->alts, nc * sizeof *na);
-    if (!na)
-      return bfail(b, "out of memory"), false;
-    ru->alts = na;
-    ru->cap_alts = nc;
-  }
-  GramElem *cp = NULL;
-  if (n_elems > 0)
-  {
-    cp = malloc(n_elems * sizeof *cp);
-    if (!cp)
-      return bfail(b, "out of memory"), false;
-    memcpy(cp, elems, n_elems * sizeof *cp);
-  }
-  ru->alts[ru->n_alts++] = (BuildAlt){cp, n_elems};
+  if (b->total_alts >= GRAM_MAX_ALTS)
+    return gram_build_fail(b, "grammar: too large: more than %u alternatives", GRAM_MAX_ALTS), false;
+  BuildAlt *v = grown(b, ru->alts, ru->n_alts, &ru->cap_alts, sizeof *v, GRAM_MAX_ALTS, "alternatives");
+  if (!v)
+    return false;
+  ru->alts = v;
+  v[ru->n_alts++] = (BuildAlt){0};
   b->total_alts++;
-  b->total_elems += n_elems;
   return true;
+}
+
+bool gram_build_put(GrammarBuilder *b, int32_t rule_id, GramElem e)
+{
+  if (!gram_build_ok(b))
+    return false;
+  if (rule_id < 0 || (uint32_t)rule_id >= b->n_rules || !b->rules[rule_id].n_alts)
+    return gram_build_fail(b, "grammar: no alternative to add to"), false;
+  BuildAlt *al = &b->rules[rule_id].alts[b->rules[rule_id].n_alts - 1u];
+  if (b->total_elems >= GRAM_MAX_ELEMS)
+    return gram_build_fail(b, "grammar: too large: more than %u elements", GRAM_MAX_ELEMS), false;
+  GramElem *v = grown(b, al->elems, al->n_elems, &al->cap_elems, sizeof *v, GRAM_MAX_ELEMS, "elements");
+  if (!v)
+    return false;
+  al->elems = v;
+  v[al->n_elems++] = e;
+  b->total_elems++;
+  return true;
+}
+
+bool gram_build_add_alt(GrammarBuilder *b, int32_t rule_id, const GramElem *elems, uint32_t n_elems)
+{
+  bool ok = gram_build_alt(b, rule_id);
+  for (uint32_t i = 0; ok && i < n_elems; i++)
+    ok = gram_build_put(b, rule_id, elems[i]);
+  return ok;
 }
 
 GrammarIr *gram_build_finish(GrammarBuilder *b, char err[OSMOS_ERR])

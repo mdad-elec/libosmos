@@ -40,33 +40,18 @@ typedef struct BuildCtx
   FamilyKind fam;
   char *err;
   int32_t r_ws;
-  int32_t c_utf8_all;
   int32_t r_any_params; /* the parameters of a tool that is not strict, one rule for all of them */
 } BuildCtx;
 
-/* a sequence of elements as it is written down; a tag is the model's own tokens: a special token inside it is that
-   token, never its spelling */
-#define DG_SEQ_MAX 40
-typedef struct DgSeq
-{
-  GramElem e[DG_SEQ_MAX];
-  uint32_t n;
-  bool bad; /* a rule that failed, or no room */
-} DgSeq;
-
-void dg_elem(DgSeq *s, GramElem e);
-void dg_rule(DgSeq *s, int32_t rule);
-void dg_text(BuildCtx *bc, DgSeq *s, const char *text);
-void dg_tag(BuildCtx *bc, DgSeq *s, const char *tag);
-bool dg_add(BuildCtx *bc, int32_t rule, const DgSeq *s);
-/* a rule of s alone, or -1 */
-int32_t dg_rule_of(BuildCtx *bc, const DgSeq *s);
+/* a rule with one empty alternative, and what is put at the end of a rule's last one. a tag is the model's own tokens: a
+   special token inside it is that token, never its spelling */
+int32_t dg_open(BuildCtx *bc);
+void dg_rule(BuildCtx *bc, int32_t to, int32_t rule);
+void dg_text(BuildCtx *bc, int32_t to, const char *text);
+void dg_tag(BuildCtx *bc, int32_t to, const char *tag);
 
 /* tag holds a special token: text cannot spell it */
 bool dg_tag_has_special(const BuildCtx *bc, const char *tag);
-int32_t dg_ws(BuildCtx *bc);
-/* text up to where close_tag would begin */
-int32_t dg_free_until_tag(BuildCtx *bc, const char *close_tag);
 
 /* how a dialect writes a parameter (dialect_grammar_params.c) */
 typedef struct DgParamFmt

@@ -209,7 +209,6 @@ uint64_t gram_fnv1a_update(uint64_t h, const void *data, size_t len);
 /* the character automaton (grammar_text.c): state 0 between characters, 1..7 inside UTF-8, 8..12 inside a JSON escape */
 int gram_text_next(const GramByteClass *cls, uint8_t state, uint8_t b); /* -1: b not allowed */
 void gram_text_bytes(const GramByteClass *cls, uint8_t state, GramByteClass *out);
-GramByteClass gram_text_any(void);
 
 void gram_dfa_reset(GramDfa *d, uint64_t ir_hash);
 void gram_dfa_free(GramDfa *d);

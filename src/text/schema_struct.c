@@ -29,211 +29,108 @@ bool schema_string_limits(SchemaCtx *ctx, const Json *schema, SchemaStringLimits
 
 int32_t schema_compile_string(SchemaCtx *ctx, const Json *schema)
 {
+  GrammarBuilder *b = ctx->b;
   SchemaStringLimits lim;
   if (!schema_string_limits(ctx, schema, &lim))
     return -1;
-  GramElem body[1];
-  uint32_t n = 1;
+  if (!lim.pattern && !lim.format && !lim.min && lim.max == GRAM_SPAN_UNBOUNDED)
+    return schema_prim(ctx, PRIM_STRING);
+  const int32_t r = gram_build_rule(b);
+  gram_build_alt(b, r);
+  gram_build_put(b, r, gram_build_text(b, "\""));
   if (lim.pattern || lim.format)
-  {
-    const int32_t in = lim.pattern ? schema_compile_pattern(ctx, lim.pattern->s, lim.pattern->len, false)
-                                   : schema_compile_format(ctx, lim.format->s, false);
-    if (in < 0)
-      return -1;
-    body[0] = gram_elem_rule(in);
-  }
-  else if (lim.max == 0)
-    n = 0;
-  else if (!lim.min && lim.max == GRAM_SPAN_UNBOUNDED)
-    return schema_r_string(ctx);
-  else
+    gram_build_put(b, r, gram_elem_rule(schema_compile_limited(ctx, &lim, false)));
+  else if (lim.max)
   {
     const GramByteClass chars = schema_jstr_class();
-    const int32_t ci = gram_build_add_class(ctx->b, &chars);
-    const GramSpan sp = {.cls = (uint32_t)ci, .forbid = -1, .min = lim.min, .max = lim.max};
-    const int32_t si = ci < 0 ? -1 : gram_build_add_span(ctx->b, &sp);
-    if (si < 0)
-      return -1;
-    body[0] = gram_elem_span(si);
+    const GramSpan sp = {.cls = (uint32_t)gram_build_add_class(b, &chars), .forbid = -1, .min = lim.min, .max = lim.max};
+    gram_build_put(b, r, gram_elem_span(gram_build_add_span(b, &sp)));
   }
-  const int32_t r = gram_build_rule(ctx->b);
-  GramElem e[3] = {gram_build_lit(ctx->b, "\"", 1)};
-  if (n)
-    e[1] = body[0];
-  e[1u + n] = gram_build_lit(ctx->b, "\"", 1);
-  return r >= 0 && gram_build_add_alt(ctx->b, r, e, 2u + n) ? r : -1;
+  gram_build_put(b, r, gram_build_text(b, "\""));
+  return r;
 }
 
 /* ---- Array Schema Compiler (items, prefixItems, minItems, maxItems) ---- */
 
+/* an array's items: the first ones by place (prefixItems, or items as a list), the rest by one schema */
+typedef struct Items
+{
+  const Json *places; /* NULL: none by place */
+  const Json *rest;   /* NULL: any value */
+  bool more;          /* items past the places are allowed */
+  uint32_t n, min, max; /* the places; GRAM_SPAN_UNBOUNDED: no max */
+} Items;
+
+static bool read_items(SchemaCtx *ctx, const Json *schema, Items *out)
+{
+  const Json *items = json_get(schema, "items"), *prefix = json_get(schema, "prefixItems");
+  const Json *min = json_get(schema, "minItems"), *max = json_get(schema, "maxItems");
+  *out = (Items){.max = GRAM_SPAN_UNBOUNDED, .more = true, .places = prefix};
+  if ((min && !schema_parse_nonneg_int(ctx, min, "minItems", SCHEMA_MAX_REPEAT, &out->min)) ||
+      (max && !schema_parse_nonneg_int(ctx, max, "maxItems", SCHEMA_MAX_REPEAT, &out->max)))
+    return false;
+  if (prefix && prefix->type != JSON_ARRAY)
+    return schema_fail(ctx, "schema: 'prefixItems' must be an array"), false;
+  if (!prefix && items && items->type == JSON_ARRAY)
+    out->places = items;
+  else if (items && items->type == JSON_OBJECT)
+    out->rest = items;
+  else if (items && items->type != JSON_TRUE && items->type != JSON_FALSE)
+    return schema_fail(ctx, "schema: 'items' must be a schema or boolean"), false;
+  out->n = out->places ? (uint32_t)out->places->n : 0;
+  out->more = !items || items->type != JSON_FALSE;
+  if (!out->more && out->n < out->max)
+    out->max = out->n;
+  if (out->min > out->max)
+    return schema_fail(ctx, "schema: minItems (%u) > effective maxItems (%u)", out->min, out->max), false;
+  if (out->n > SCHEMA_MAX_REPEAT)
+    return schema_fail(ctx, "schema: array tuple/bounds exceed limit %u", SCHEMA_MAX_REPEAT), false;
+  return true;
+}
+
+static int32_t item_rule(SchemaCtx *ctx, const Items *it, uint32_t i)
+{
+  if (i < it->n)
+    return schema_compile_node(ctx, it->places->item[i]);
+  return it->rest ? schema_compile_node(ctx, it->rest) : schema_prim(ctx, PRIM_VALUE);
+}
+
+/* rule ::= "," the i-th item, then rest */
+static void add_item(SchemaCtx *ctx, const Items *it, int32_t rule, uint32_t i, int32_t rest)
+{
+  const GramElem ws = gram_elem_rule(schema_prim(ctx, PRIM_WS));
+  GRAM_ALT(ctx->b, rule, ws, gram_build_text(ctx->b, ","), ws, gram_elem_rule(item_rule(ctx, it, i)), gram_elem_rule(rest));
+}
+
 int32_t schema_compile_array(SchemaCtx *ctx, const Json *schema)
 {
-  const Json *j_items = json_get(schema, "items");
-  const Json *j_prefix = json_get(schema, "prefixItems");
-  const Json *j_min = json_get(schema, "minItems");
-  const Json *j_max = json_get(schema, "maxItems");
-
-  uint32_t min_items = 0, max_items = 0;
-  bool has_max = false;
-  if (j_min && !schema_parse_nonneg_int(ctx, j_min, "minItems", SCHEMA_MAX_REPEAT, &min_items))
+  GrammarBuilder *b = ctx->b;
+  Items it;
+  if (!read_items(ctx, schema, &it))
     return -1;
-  if (j_max)
+  const bool open = it.max == GRAM_SPAN_UNBOUNDED;
+  if (!it.places && !it.rest && !it.min && open)
+    return schema_prim(ctx, PRIM_ARRAY);
+  /* from the end: what may follow the last item written on its own, then each before it, the first with no comma */
+  const uint32_t own = !open ? it.max : it.n > it.min ? it.n : it.min ? it.min : 1u;
+  int32_t rest = gram_build_rule(b);
+  gram_build_alt(b, rest);
+  if (open)
+    add_item(ctx, &it, rest, own, rest);
+  for (uint32_t i = own; i-- > 1u && gram_build_ok(b);)
   {
-    if (!schema_parse_nonneg_int(ctx, j_max, "maxItems", SCHEMA_MAX_REPEAT, &max_items))
-      return -1;
-    has_max = true;
+    const int32_t r = gram_build_rule(b);
+    if (i >= it.min)
+      gram_build_alt(b, r);
+    add_item(ctx, &it, r, i, rest);
+    rest = r;
   }
-
-  /* Support Draft 2020-12 prefixItems AND legacy Draft-07 tuple items: [...] */
-  const Json *tuple_arr = NULL;
-  const Json *rest_schema = NULL;
-  bool allow_rest = true;
-
-  if (j_prefix)
-  {
-    if (j_prefix->type != JSON_ARRAY)
-      return schema_fail(ctx, "schema: 'prefixItems' must be an array"), -1;
-    tuple_arr = j_prefix;
-    if (j_items)
-    {
-      if (j_items->type == JSON_FALSE)
-        allow_rest = false;
-      else if (j_items->type == JSON_TRUE)
-        allow_rest = true;
-      else if (j_items->type == JSON_OBJECT)
-        rest_schema = j_items;
-      else
-        return schema_fail(ctx, "schema: 'items' must be a schema or boolean"), -1;
-    }
-  }
-  else if (j_items)
-  {
-    if (j_items->type == JSON_ARRAY)
-      tuple_arr = j_items;
-    else if (j_items->type == JSON_FALSE)
-      allow_rest = false;
-    else if (j_items->type == JSON_TRUE)
-      allow_rest = true;
-    else if (j_items->type == JSON_OBJECT)
-      rest_schema = j_items;
-    else
-      return schema_fail(ctx, "schema: 'items' must be a schema, boolean, or array"), -1;
-  }
-
-  const uint32_t n_prefix = tuple_arr ? (uint32_t)tuple_arr->n : 0u;
-  if (!allow_rest)
-  {
-    if (!has_max || n_prefix < max_items)
-      max_items = n_prefix, has_max = true;
-  }
-  if (has_max && min_items > max_items)
-    return schema_fail(ctx, "schema: minItems (%u) > effective maxItems (%u)", min_items, max_items), -1;
-
-  /* Fast path: unconstrained array */
-  if (!tuple_arr && !rest_schema && allow_rest && min_items == 0 && !has_max)
-    return schema_r_array(ctx);
-
-  const int32_t ws = schema_r_ws(ctx);
-  if (ws < 0)
-    return -1;
-
-  int32_t r_rest = -1;
-  if (allow_rest && (!has_max || max_items > n_prefix))
-  {
-    r_rest = rest_schema ? schema_compile_node(ctx, rest_schema, -1) : schema_r_value(ctx);
-    if (r_rest < 0)
-      return -1;
-  }
-
-  /* Number of explicit positional slots to build before any unbounded tail */
-  uint32_t n_slots = min_items;
-  if (n_prefix > n_slots)
-    n_slots = n_prefix;
-  if (has_max && max_items > n_slots)
-    n_slots = max_items;
-  if (has_max && max_items < n_slots)
-    n_slots = max_items;
-  if (n_slots > SCHEMA_MAX_REPEAT)
-    return schema_fail(ctx, "schema: array tuple/bounds exceed limit %u", SCHEMA_MAX_REPEAT), -1;
-
-  int32_t *slot_rules = n_slots ? calloc(n_slots, sizeof *slot_rules) : NULL;
-  if (n_slots && !slot_rules)
-    return schema_fail(ctx, "schema: out of memory"), -1;
-  for (uint32_t i = 0; i < n_slots; i++)
-  {
-    slot_rules[i] = (i < n_prefix) ? schema_compile_node(ctx, tuple_arr->item[i], -1) : r_rest;
-    if (slot_rules[i] < 0)
-      return free(slot_rules), -1;
-  }
-
-  /* Build chain tail[i] for i = n_slots down to 0:
-   *   tail[i] matches remaining items from position i onward (comma BEFORE item i iff i > 0!) */
-  int32_t *tail = calloc((size_t)n_slots + 1u, sizeof *tail);
-  if (!tail)
-    return free(slot_rules), schema_fail(ctx, "schema: out of memory"), -1;
-  for (uint32_t i = 0; i <= n_slots; i++)
-  {
-    tail[i] = gram_build_rule(ctx->b);
-    if (tail[i] < 0)
-      return free(tail), free(slot_rules), -1;
-  }
-
-  /* Position n_slots: either empty (if has_max or !allow_rest) or unbounded repetition of r_rest */
-  if (!gram_build_add_alt(ctx->b, tail[n_slots], NULL, 0))
-    return free(tail), free(slot_rules), -1;
-  if (!has_max && allow_rest)
-  {
-    if (n_slots == 0)
-    {
-      /* No items yet: first item has no comma, subsequent items use r_more with comma */
-      const int32_t r_more = gram_build_rule(ctx->b);
-      if (r_more < 0)
-        return free(tail), free(slot_rules), -1;
-      const GramElem m_loop[5] = {gram_elem_rule(ws), gram_build_lit(ctx->b, ",", 1), gram_elem_rule(ws),
-                                  gram_elem_rule(r_rest), gram_elem_rule(r_more)};
-      const GramElem first[2] = {gram_elem_rule(r_rest), gram_elem_rule(r_more)};
-      if (!gram_build_add_alt(ctx->b, r_more, NULL, 0) || !gram_build_add_alt(ctx->b, r_more, m_loop, 5) ||
-          !gram_build_add_alt(ctx->b, tail[0], first, 2))
-        return free(tail), free(slot_rules), -1;
-    }
-    else
-    {
-      const GramElem loop[5] = {gram_elem_rule(ws), gram_build_lit(ctx->b, ",", 1), gram_elem_rule(ws),
-                                gram_elem_rule(r_rest), gram_elem_rule(tail[n_slots])};
-      if (!gram_build_add_alt(ctx->b, tail[n_slots], loop, 5))
-        return free(tail), free(slot_rules), -1;
-    }
-  }
-
-  for (uint32_t i = n_slots; i > 0; i--)
-  {
-    const uint32_t idx = i - 1u;
-    if (idx >= min_items)
-    {
-      if (!gram_build_add_alt(ctx->b, tail[idx], NULL, 0))
-        return free(tail), free(slot_rules), -1;
-    }
-    if (idx == 0)
-    {
-      const GramElem e[2] = {gram_elem_rule(slot_rules[0]), gram_elem_rule(tail[1])};
-      if (!gram_build_add_alt(ctx->b, tail[0], e, 2))
-        return free(tail), free(slot_rules), -1;
-    }
-    else
-    {
-      const GramElem e[5] = {gram_elem_rule(ws), gram_build_lit(ctx->b, ",", 1), gram_elem_rule(ws),
-                             gram_elem_rule(slot_rules[idx]), gram_elem_rule(tail[idx + 1u])};
-      if (!gram_build_add_alt(ctx->b, tail[idx], e, 5))
-        return free(tail), free(slot_rules), -1;
-    }
-  }
-
-  const int32_t r = gram_build_rule(ctx->b);
-  if (r < 0)
-    return free(tail), free(slot_rules), -1;
-  const GramElem arr_e[5] = {gram_build_lit(ctx->b, "[", 1), gram_elem_rule(ws), gram_elem_rule(tail[0]),
-                             gram_elem_rule(ws), gram_build_lit(ctx->b, "]", 1)};
-  const bool ok = gram_build_add_alt(ctx->b, r, arr_e, 5);
-  free(tail), free(slot_rules);
-  return ok ? r : -1;
+  const GramElem ws = gram_elem_rule(schema_prim(ctx, PRIM_WS));
+  const int32_t items = gram_build_rule(b), r = gram_build_rule(b);
+  if (!it.min)
+    gram_build_alt(b, items);
+  if (own)
+    GRAM_ALT(b, items, gram_elem_rule(item_rule(ctx, &it, 0)), gram_elem_rule(rest));
+  GRAM_ALT(b, r, gram_build_text(b, "["), ws, gram_elem_rule(items), ws, gram_build_text(b, "]"));
+  return r;
 }

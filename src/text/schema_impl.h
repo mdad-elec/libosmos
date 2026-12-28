@@ -31,43 +31,32 @@ typedef struct SchemaMemo
   int32_t rule;
 } SchemaMemo;
 
-/* the JSON primitive rules, made once a builder (gram_build_slots; -1: not yet) */
-typedef struct SchemaPrims
+/* a rule of JSON's grammar, made once a builder (schema_prim.c, which names its own others) */
+#define SCHEMA_PRIMS 26
+typedef enum SchemaPrim
 {
-  int32_t r_ws;
-  int32_t r_value;
-  int32_t r_object;
-  int32_t r_array;
-  int32_t r_string;
-  int32_t r_str_body;
-  int32_t r_str_any; /* unquoted zero-or-more JSON string chars (for unanchored regex) */
-  int32_t r_str_char;
-  int32_t r_esc;
-  int32_t r_number;
-  int32_t r_integer;
-  int32_t r_boolean;
-  int32_t r_null;
-  int32_t r_digit;      /* [0-9] */
-  int32_t r_digit19;    /* [1-9] */
-  int32_t r_digits;     /* [0-9]* */
-  int32_t r_digits1;    /* [0-9]+ */
-  int32_t r_zero_star;  /* 0* */
-  int32_t r_zero_plus;  /* 0+ */
-  int32_t r_frac_pos;   /* 0* [1-9] [0-9]* (strictly > 0 fractional digits) */
-  int32_t c_jstr_unesc; /* class index for unescaped JSON string chars */
-  int32_t c_utf8_all;   /* class index for all valid UTF-8 chars */
-} SchemaPrims;
-_Static_assert(sizeof(SchemaPrims) <= GRAM_BUILD_SLOTS * sizeof(int32_t), "SchemaPrims fits the builder's slots");
+  PRIM_WS = 'W',
+  PRIM_VALUE = 'V',
+  PRIM_OBJECT = 'O',
+  PRIM_ARRAY = 'A',
+  PRIM_STRING = 'S',
+  PRIM_CHARS = 'C', /* any characters of a string, no quotes around them */
+  PRIM_NUMBER = 'N',
+  PRIM_INTEGER = 'I',
+  PRIM_BOOLEAN = 'T',
+  PRIM_NULL = 'Z',
+  PRIM_DIGITS = 'D',   /* [0-9]* */
+  PRIM_FRACTION = 'F', /* (.[0-9]+)? */
+  PRIM_ZEROS = 'L',    /* 0* */
+  PRIM_NOT_ZERO = 'P', /* [0-9]*, not all zeros */
+} SchemaPrim;
+_Static_assert(SCHEMA_PRIMS <= GRAM_BUILD_SLOTS, "the rules fit the builder's slots");
 
 typedef struct SchemaCtx
 {
   GrammarBuilder *b;
   const Json *root;
-  char *err;
-  bool failed;
   uint32_t depth;
-
-  SchemaPrims *p;
 
   SchemaMemo memo[SCHEMA_MAX_MEMO];
   uint32_t n_memo;
@@ -77,13 +66,14 @@ typedef struct SchemaCtx
   size_t n_kept;
 } SchemaCtx;
 
-/* Error & recursive node driver (schema_grammar.c) */
-void schema_fail(SchemaCtx *ctx, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
-int32_t schema_compile_node(SchemaCtx *ctx, const Json *schema, int32_t target_rule);
-void schema_ctx_init(SchemaCtx *ctx, GrammarBuilder *b, const Json *root, char err[OSMOS_ERR]);
-void schema_ctx_free(SchemaCtx *ctx);
-/* an entry point's end: ctx freed, and err says why where rule < 0 */
-int32_t schema_ctx_end(SchemaCtx *ctx, int32_t rule);
+/* b fails with why; as every failure, the first stands */
+#define schema_fail(ctx, ...) gram_build_fail((ctx)->b, __VA_ARGS__)
+
+/* schema's rule (schema_grammar.c) */
+int32_t schema_compile_node(SchemaCtx *ctx, const Json *schema);
+void schema_ctx_init(SchemaCtx *ctx, GrammarBuilder *b, const Json *root);
+/* an entry point's end: ctx freed; rule, or -1 with why the builder failed */
+int32_t schema_ctx_end(SchemaCtx *ctx, int32_t rule, char err[OSMOS_ERR]);
 /* j, freed with ctx (NULL: out of memory, or the failure that made it NULL) */
 Json *schema_keep(SchemaCtx *ctx, Json *j);
 /* a copy of obj without kw, $defs and what only describes */
@@ -91,32 +81,10 @@ Json *schema_without(SchemaCtx *ctx, const Json *obj, const char *kw);
 /* the types schema's own keywords allow */
 bool schema_type_mask(SchemaCtx *ctx, const Json *schema, uint32_t *mask);
 
-/* Lazy RFC 8259 JSON primitive rules & const compiler (schema_prim.c) */
-int32_t schema_byte_range_class(SchemaCtx *ctx, unsigned lo, unsigned hi);
-int32_t schema_r_ws(SchemaCtx *ctx);
-int32_t schema_r_value(SchemaCtx *ctx);
-int32_t schema_r_object(SchemaCtx *ctx);
-int32_t schema_r_array(SchemaCtx *ctx);
-int32_t schema_r_string(SchemaCtx *ctx);
-int32_t schema_r_str_body(SchemaCtx *ctx);
-int32_t schema_r_str_any(SchemaCtx *ctx);
-int32_t schema_r_str_char(SchemaCtx *ctx);
-int32_t schema_r_esc(SchemaCtx *ctx);
-int32_t schema_r_number(SchemaCtx *ctx);
-int32_t schema_r_integer(SchemaCtx *ctx);
-int32_t schema_r_boolean(SchemaCtx *ctx);
-int32_t schema_r_null(SchemaCtx *ctx);
-int32_t schema_r_digit(SchemaCtx *ctx);
-int32_t schema_r_digit19(SchemaCtx *ctx);
-int32_t schema_r_digits(SchemaCtx *ctx);
-int32_t schema_r_digits1(SchemaCtx *ctx);
-int32_t schema_r_zero_star(SchemaCtx *ctx);
-int32_t schema_r_zero_plus(SchemaCtx *ctx);
-int32_t schema_r_frac_pos(SchemaCtx *ctx);
-int32_t schema_c_jstr_unesc(SchemaCtx *ctx);
+int32_t schema_prim(SchemaCtx *ctx, SchemaPrim prim);
 GramByteClass schema_jstr_class(void); /* a JSON string's characters, escapes among them */
-int32_t schema_c_utf8_all(SchemaCtx *ctx);
-int32_t schema_compile_json_const(SchemaCtx *ctx, const Json *v);
+/* v's JSON, added to rule's last alternative */
+void schema_put_const(SchemaCtx *ctx, int32_t rule, const Json *v);
 
 /* Keyword validation, $ref resolution, type masks, and allOf merger (schema_merge.c) */
 bool schema_is_meta_keyword(const char *k);
@@ -127,7 +95,7 @@ bool schema_json_matches_type_mask(const Json *v, uint32_t mask);
 bool schema_json_equal(const Json *a, const Json *b);
 bool schema_parse_nonneg_int(SchemaCtx *ctx, const Json *j, const char *kw, uint32_t max_val, uint32_t *out);
 Json *schema_json_clone(const Json *j);
-Json *schema_json_type_of_mask(uint32_t mask);
+Json *schema_json_type_of_mask(uint32_t mask); /* a "type" array */
 bool schema_json_obj_set(Json *obj, const char *key, Json *val);
 Json *schema_resolve_and_flatten(SchemaCtx *ctx, const Json *s, uint32_t depth);
 Json *schema_merge_two(SchemaCtx *ctx, const Json *a_raw, const Json *b_raw, uint32_t depth);
@@ -148,12 +116,10 @@ int32_t schema_compile_string(SchemaCtx *ctx, const Json *schema);
 int32_t schema_compile_object(SchemaCtx *ctx, const Json *schema);
 int32_t schema_compile_array(SchemaCtx *ctx, const Json *schema);
 
-/* Exact decimal integer & number range compilers (schema_int.c / schema_num.c) */
-int32_t schema_compile_integer(SchemaCtx *ctx, const Json *schema);
-int32_t schema_compile_number(SchemaCtx *ctx, const Json *schema);
+int32_t schema_compile_number(SchemaCtx *ctx, const Json *schema, bool integer); /* schema_num.c */
 
-/* Regular-expression pattern & format compiler (schema_regex.c) */
-/* raw_mode == false: matches JSON-escaped string content (WITHOUT surrounding quotes)
+/* schema_regex.c. raw_mode == false: matches JSON-escaped string content (WITHOUT surrounding quotes)
  * raw_mode == true:  matches raw unescaped UTF-8 string content */
 int32_t schema_compile_pattern(SchemaCtx *ctx, const char *pat, size_t len, bool raw_mode);
-int32_t schema_compile_format(SchemaCtx *ctx, const char *fmt, bool raw_mode);
+/* lim's pattern or format, the one it has */
+int32_t schema_compile_limited(SchemaCtx *ctx, const SchemaStringLimits *lim, bool raw_mode);
