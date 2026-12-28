@@ -982,6 +982,21 @@ static void check_bf16r_moe_parity() {
     CHECK(q4x_batch(f, sb, tb, 2, 0, err) && f->head.rows == 2);
     CHECK(q4x_greedy(f, 0, 4, got_c, err));
     CHECK(got_c[0] == ref_b[0] && got_c[1] == ref_b[1] && got_c[2] == ref_a[2] && got_c[3] == ref_a[3]);
+    // (d) a deferred row's score has the bits of the head as a step past the cap takes it: q4x_mat's
+    if (f->head.x16) {
+      const uint32_t V4 = 4u * (uint32_t) f->w->geo.n_vocab, D4 = (uint32_t) f->w->geo.n_embd;
+      CHECK(q4x_seq_reset(sa) && q4x_batch(f, sa, ta, 4, 0, err) && f->head.rows == 4);
+      float* full = nullptr;
+      CHECK(hipMalloc(&full, (size_t) V4 * 4) == hipSuccess);
+      CHECK(q4x_mat(f, f->w->output, V4 / 4, D4, f->head.xn, D4, 4, full, V4 / 4, false));
+      std::vector<float> want(V4), got(V4);
+      const float* lg = q4x_logits(f);
+      CHECK(lg && hipDeviceSynchronize() == hipSuccess);
+      CHECK(hipMemcpy(want.data(), full, want.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
+      CHECK(hipMemcpy(got.data(), lg, got.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
+      CHECK(std::memcmp(want.data(), got.data(), got.size() * 4) == 0 && hipFree(full) == hipSuccess);
+      std::printf("  Deferred rows' scores == the full head's (0-ULP): ok\n");
+    }
     q4x_seq_destroy(sa), q4x_seq_destroy(sb);
     std::printf("  Multi-step non-compact deferred head flush (0->2, 2->0, 0..3->0..1): ok\n");
   }

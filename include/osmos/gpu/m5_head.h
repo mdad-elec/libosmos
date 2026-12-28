@@ -21,6 +21,13 @@ uint64_t m5_head_scratch(uint32_t rows);
 bool m5_head_screen(uint32_t type, const void *w, const void *bounds, uint32_t V, uint32_t cols, const float *x,
                     uint32_t rows, float margin, float *y, void *scratch, uint32_t *kept, uint8_t *best, void *stream);
 
+/* the same screen for a head whose full scores are mm's (Q8_0, QUANT_BF16R; AMD alone, elsewhere no shape is) */
+bool m5_head_mm_shape(uint32_t type, uint32_t V, uint32_t cols);
+bool m5_head_mm_bounds(uint32_t type, const void *w, const void *q4, uint32_t V, uint32_t cols, void *bounds,
+                       void *stream);
+bool m5_head_mm_screen(uint32_t type, const void *w, const void *bounds, uint32_t V, uint32_t cols, const float *x,
+                       const void *x16, uint32_t rows, float margin, float *y, void *scratch, void *stream);
+
 /*
 m5_head_shape
   whether a head of this type and shape is screened: Q8_0 or BF16, V ids in whole slices and blocks (a multiple of 256
@@ -39,6 +46,11 @@ m5_head_scratch, m5_head_screen
   ids scored added to it. best, or NULL: [rows][V / 32] the place in every 32 ids of q4's greatest score, as
   bands_pick picks (osmos/gpu/bands.h), before it is written over. false: nothing or part of it queued - an argument missing, a margin under 0 or NaN, a shape
   not m5_head_shape's, a launch refused.
+
+m5_head_mm_bounds, m5_head_mm_screen
+  m5_head_bounds and m5_head_screen with mm_tokens' own score, its bits, for each id left: x16 is mm_x16's of the same
+  x (whole tiles, its overflow the caller's to check), y first mv_strided's through q4 of the F32 x. bounds of the
+  same size, but of mm's weights and with x's rounding to f16 in them: one's are not the other's.
 */
 
 #endif

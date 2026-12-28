@@ -155,10 +155,12 @@ typedef struct Q4xGraphShape
 typedef struct Q4xHead
 {
   void *q4;      /* Q4_0 copy of w->output [V][D]: borrowed from mtp_head when shared, else owned in bufs */
-  void *slab;    /* single GPU slab holding bounds, scratch, and xn (owned in bufs) */
+  void *slab;    /* single GPU slab holding bounds, scratch, xn and x16 (owned in bufs) */
   void *bounds;
   void *scratch;
   float *xn;     /* [M5_HEAD_MAX_ROWS * D] saved contiguous normalized hidden rows for deferred head */
+  void *x16;     /* xn as mm's f16, where the full head is mm's (m5_head_mm_screen); NULL: mv's */
+  void *x16s;    /* and a screen's that starts past row 0: tiles from its own first row */
   uint32_t rows; /* deferred kept rows from the last step (0 = already scored) */
   float have[M5_HEAD_MAX_ROWS];
 } Q4xHead;
@@ -463,8 +465,10 @@ uint64_t q4x_mtp_head_bytes(const Q4xForward *f);
 bool q4x_build_mtp_head(Q4xForward *f, char *err);
 uint64_t q4x_seq_vram_bytes(const Q4xForward *f);
 bool q4x_head_wants_raw_output(const Q4xForward *f);
+bool q4x_head_screens(const Q4xForward *f);
 bool q4x_head_make(Q4xForward *f, uint64_t budget, char *err);
 bool q4x_head_can_defer(const Q4xForward *f, uint32_t kept, bool compact, uint32_t row0, uint32_t ns, uint32_t sp0_t);
+bool q4x_head_keep(Q4xForward *f, uint32_t kept);
 void q4x_head_arm(Q4xForward *f, uint32_t kept);
 bool q4x_head_need(void *ctx, uint32_t slot, uint32_t n, float margin);
 /* the NPU's (hip_q4x_npu.c): a layer's share of n tokens' picks taken from its tables and packed (0: none); its gate and

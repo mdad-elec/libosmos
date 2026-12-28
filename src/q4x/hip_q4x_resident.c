@@ -229,7 +229,7 @@ static bool q4x_mtp_head_eligible(const Q4xForward *f, uint32_t *out_ty, uint32_
   if (!quant_known(ty))
     return false;
   uint32_t dv = 0u;
-  if ((f->mtp || f->df) && q4x_head_wants_raw_output(f))
+  if ((f->mtp || f->df) && q4x_head_screens(f))
     dv = V;
   else
   {

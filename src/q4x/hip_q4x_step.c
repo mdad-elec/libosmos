@@ -305,7 +305,7 @@ static bool head_proj(Q4xForward *f, const float *x, uint32_t n, float *y, bool 
 {
   const Q4xGeometry *g = &f->w->geo;
   const uint32_t V = (uint32_t)g->n_vocab, D = (uint32_t)g->n_embd;
-  if (f->head.q4)
+  if (f->head.q4 && !f->head.x16)
     return mv_strided(q4x_type(f, f->w->output), q4x_dev(f, f->w->output), V, D, x, D, n, y, V, f->s0);
   return q4x_mat(f, f->w->output, V, D, x, D, n, y, V, x16_ready);
 }
@@ -332,6 +332,8 @@ static bool head(Q4xForward *f, const uint32_t *sp_t, const uint32_t *sp_k, uint
         return false;
       dst += sp_k[s];
     }
+    if (!q4x_head_keep(f, total))
+      return false;
     if (!f->gs)
       q4x_head_arm(f, total);
     return true;
@@ -421,7 +423,7 @@ static bool end_mix_span(Q4xForward *f, uint32_t k0, uint32_t k, bool pending)
 {
   const Q4xWeights *w = f->w;
   const Q4xGeometry *g = &w->geo;
-  const bool out_x16 = !f->head.q4 && q4x_mm_takes(f, w->output, (uint32_t)g->n_vocab, (uint32_t)g->n_embd,
+  const bool out_x16 = (!f->head.q4 || f->head.x16) && q4x_mm_takes(f, w->output, (uint32_t)g->n_vocab, (uint32_t)g->n_embd,
                                                    (uint32_t)g->n_embd, (uint32_t)g->n_vocab);
   if (!k0 && k <= MM_MAX_TOKENS)
     return q4x_mix(f, w->out_hc_norm, w->out_hc_down, w->out_hc_up, NULL, k, pending, out_x16);

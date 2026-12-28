@@ -912,6 +912,22 @@ extern "C" bool mm_fits(uint32_t type, uint32_t rows, uint32_t cols) {
   }
 }
 
+extern "C" bool mm_split(uint32_t type, uint32_t cols, uint32_t* slab, uint32_t* waves) {
+  if (!slab || !waves) return false;
+  const auto put = [&](auto tag, auto) {
+    using S = typename decltype(tag)::S;
+    *slab = S::kSlab, *waves = S::kWaves;
+    return cols % S::kSlab == 0;
+  };
+  switch (type) {
+#define SPLIT(t) \
+  case quant::t: return cols && with_shape<quant::t>(cols, put);
+    MM_TYPES(SPLIT)
+#undef SPLIT
+    default: return false;
+  }
+}
+
 template <quant::Type T>
 bool gemm_runs(uint32_t rows, uint32_t cols, uint32_t n) {
   if (!fits<T>(rows, cols) || n <= kGemmMinTokens || n > MM_MAX_TOKENS) return false;

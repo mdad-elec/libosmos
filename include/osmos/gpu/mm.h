@@ -14,6 +14,9 @@
 #define MM_BF16_SPLIT (0x200u | QTYPE_BF16)
 bool mm_known(uint32_t type);
 bool mm_fits(uint32_t type, uint32_t rows, uint32_t cols);
+/* how a row's sum is split at every token count: waves parts, part p the slabs (slab values) p, p + waves .. in order,
+   the parts added from 0 up (a kernel giving mm's bits for a row alone: m5_head_mm.hip) */
+bool mm_split(uint32_t type, uint32_t cols, uint32_t *slab, uint32_t *waves);
 bool mm_gemm(uint32_t type, uint32_t rows, uint32_t cols, uint32_t n);
 uint32_t mm_col_tiles(uint32_t type, uint32_t n);
 bool mm_x16(const float *x, uint32_t xs, uint32_t n, uint32_t cols, void *x16, int32_t *overflow, void *stream);

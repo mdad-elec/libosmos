@@ -330,6 +330,8 @@ static void setup_cpu_q4(Hy4Forward *f, uint32_t ML, uint32_t E)
   const char *en = getenv("OSMOS_HY4_CPU");
   if (en && en[0] == '0' && en[1] == '\0')
     return;
+  if (!hy4_cpu_q4_has_vnni()) /* the pool's scalar path is some 20 times slower a layer: the GPU's instead */
+    return;
   const char *env = getenv("OSMOS_HY4_CPU_THREADS");
   if (env && env[0] == '0' && env[1] == '\0')
     return;

@@ -9,6 +9,8 @@ bool quant_dequant(uint32_t type, const void *src, uint64_t values, float *dst, 
 bool quant_dequant_f16(uint32_t type, const void *src, uint64_t values, void *dst, void *stream);
 bool quant_repack_q5k(const void *src, uint32_t rows, uint32_t cols, void *dst, void *stream);
 bool quant_repack_bf16r(const void *src, uint32_t rows, uint32_t cols, void *dst, void *stream);
+/* quant_repack_bf16r's rows (the first a whole 16 from the matrix's first) back in their order, as F32 */
+bool quant_dequant_bf16r(const void *src, uint32_t rows, uint32_t cols, float *dst, void *stream);
 bool quant_pack_q4_0(const float *src, uint64_t values, void *dst, void *stream);
 bool quant_pack_q8_0(uint32_t src_type, const void *src, uint32_t rows, uint32_t cols, void *dst, void *stream);
 bool quant_pack_q5k(uint32_t src_type, const void *src, uint32_t rows, uint32_t cols, const float *imatrix, void *dst,
