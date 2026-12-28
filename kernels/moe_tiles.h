@@ -22,8 +22,13 @@ constexpr int kPart = MM_TILE << (Q4X_TILE_RUNS - 1);  // an entry's most tokens
 constexpr uint32_t kPlaceInline = 256;
 __device__ inline int run_of(int c) { return c <= 16 ? 0 : c <= 32 ? 1 : c <= 64 ? 2 : 3; }
 
-__device__ inline bool tiles_block(const int32_t* ids, uint32_t n, uint32_t k, uint32_t n_exp, uint32_t dim,
-                                   uint32_t ff, const Q4xExpertTiles& t, const Q4xExpertBounds& bd) {
+#if defined(__CUDACC__)
+__device__ __attribute__((always_inline)) inline bool tiles_block(
+#else
+__device__ inline bool tiles_block(
+#endif
+    const int32_t* ids, uint32_t n, uint32_t k, uint32_t n_exp, uint32_t dim,
+    uint32_t ff, const Q4xExpertTiles& t, const Q4xExpertBounds& bd) {
   constexpr int T = MM_TILE, A = 2 + Q4X_TILE_RUNS;  // scanned: places, slots, each run's entries
   __shared__ int count[kMaxExperts], sc[A][kMaxExperts], live[A], bad;
   __shared__ int32_t s_ids[kPlaceInline];
@@ -45,7 +50,11 @@ __device__ inline bool tiles_block(const int32_t* ids, uint32_t n, uint32_t k, u
     }
   }
   __syncthreads();
-  auto fail_zero = [&]() {
+  auto fail_zero = [&]()
+#if defined(__CUDACC__)
+      __attribute__((always_inline))
+#endif
+  {
     for (uint32_t e = threadIdx.x; e < n_exp; e += kGroupThreads)
       t.off[e] = 0, t.off[n_exp + e] = 0, t.off[2 * n_exp + e] = 0;
     OSMOS_CUDA_UNROLL

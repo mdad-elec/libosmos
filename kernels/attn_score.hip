@@ -82,12 +82,14 @@ __device__ inline void index_score_body(
   const float* qp[QL];
   const uint8_t* kp[KL];  // a key row (kvfmt.h's, kfmt), read as kvload.h reads it
   int qi[QL], qd[QL], ki[KL], kd[KL];  // a load's slot (or row) and d in the stage
+  OSMOS_CUDA_UNROLL
   for (int j = 0; j < QL; j++) {
     const int i = threadIdx.x + j * kIxThreads;
     qi[j] = i / (KS / 4), qd[j] = i % (KS / 4) * 4;
     const uint32_t t = t0 + qi[j] / kIxHeads, h = qi[j] % kIxHeads;
     qp[j] = t < n_tok && h < heads ? q + ((uint64_t) t * heads + h) * hd + qd[j] : nullptr;
   }
+  OSMOS_CUDA_UNROLL
   for (int j = 0; j < KL; j++) {
     const int i = threadIdx.x + j * kIxThreads;
     ki[j] = i / (KS / 4), kd[j] = i % (KS / 4) * 4;
@@ -96,7 +98,9 @@ __device__ inline void index_score_body(
   }
   f4 qn[QL];
   kv::Raw kn[KL];  // the keys' bytes in flight, decoded when staged
+  OSMOS_CUDA_UNROLL
   for (int j = 0; j < QL; j++) qn[j] = qp[j] ? *(const f4*) qp[j] : f4{};
+  OSMOS_CUDA_UNROLL
   for (int j = 0; j < KL; j++) kn[j] = kp[j] ? kv::fetch4(kfmt, kp[j], hd, kd[j]) : kv::Raw{};
   f4 acc[kIxR][G] = {};
   // (FMA) the guard's bounds: each slot's and row's smallest nonzero |value| and largest, as uint bits (positive
@@ -106,7 +110,9 @@ __device__ inline void index_score_body(
   if constexpr (FMA) {
     for (uint32_t i = threadIdx.x; i < (uint32_t) kIxM; i += kIxThreads) q_lo[i] = 0x7F800000u, q_hi[i] = 0;
     for (uint32_t i = threadIdx.x; i < (uint32_t) kIxRows; i += kIxThreads) k_lo[i] = 0x7F800000u, k_hi[i] = 0;
+    OSMOS_CUDA_UNROLL
     for (int j = 0; j < QL; j++) qlo[j] = INFINITY, qhi[j] = 0.0f;
+    OSMOS_CUDA_UNROLL
     for (int j = 0; j < KL; j++) klo[j] = INFINITY, khi[j] = 0.0f;
   }
   const auto bound = [](float& lo, float& hi, float v) {
@@ -115,13 +121,17 @@ __device__ inline void index_score_body(
   };
   for (uint32_t d0 = 0; d0 < hd; d0 += KS) {
     __syncthreads();
+    OSMOS_CUDA_UNROLL
     for (int j = 0; j < QL; j++)
+      OSMOS_CUDA_UNROLL
       for (int e = 0; e < 4; e++) {
         qs[qd[j] + e][qi[j]] = qn[j][e];
         if constexpr (FMA) bound(qlo[j], qhi[j], qn[j][e]);
       }
+    OSMOS_CUDA_UNROLL
     for (int j = 0; j < KL; j++) {
       const f4 kj = kp[j] ? kv::decode4(kfmt, kn[j]) : f4{};
+      OSMOS_CUDA_UNROLL
       for (int e = 0; e < 4; e++) {
         ks[kd[j] + e][ki[j]] = kj[e];
         if constexpr (FMA) bound(klo[j], khi[j], kj[e]);
@@ -129,28 +139,38 @@ __device__ inline void index_score_body(
     }
     __syncthreads();
     if (d0 + KS < hd) {
+      OSMOS_CUDA_UNROLL
       for (int j = 0; j < QL; j++) qn[j] = qp[j] ? *(const f4*) (qp[j] + d0 + KS) : f4{};
+      OSMOS_CUDA_UNROLL
       for (int j = 0; j < KL; j++) kn[j] = kp[j] ? kv::fetch4(kfmt, kp[j], hd, kd[j] + d0 + KS) : kv::Raw{};
     }
 #pragma unroll
     for (int d = 0; d < KS; d++) {
       f4 a[kIxR / 4], b[G];
+      OSMOS_CUDA_UNROLL
       for (int i = 0; i < kIxR / 4; i++) a[i] = *(const f4*) &qs[d][ty * 4 + i * (kIxM / (kIxR / 4))];
+      OSMOS_CUDA_UNROLL
       for (int g = 0; g < G; g++) b[g] = *(const f4*) &ks[d][tx * 4 + g * (kIxRows / G)];
+      OSMOS_CUDA_UNROLL
       for (int i = 0; i < kIxR; i++) {
         const float av = a[i / 4][i % 4];
         if constexpr (FMA) {
+          OSMOS_CUDA_UNROLL
           for (int g = 0; g < G; g++)
+            OSMOS_CUDA_UNROLL
             for (int e = 0; e < 4; e++) acc[i][g][e] = __fmaf_rn(av, b[g][e], acc[i][g][e]);
         } else {
+          OSMOS_CUDA_UNROLL
           for (int g = 0; g < G; g++) acc[i][g] = acc[i][g] + f4{av, av, av, av} * b[g];
         }
       }
     }
   }
   if constexpr (FMA) {
+    OSMOS_CUDA_UNROLL
     for (int j = 0; j < QL; j++)
       atomicMin(&q_lo[qi[j]], __float_as_uint(qlo[j])), atomicMax(&q_hi[qi[j]], __float_as_uint(qhi[j]));
+    OSMOS_CUDA_UNROLL
     for (int j = 0; j < KL; j++)
       atomicMin(&k_lo[ki[j]], __float_as_uint(klo[j])), atomicMax(&k_hi[ki[j]], __float_as_uint(khi[j]));
   }
@@ -194,11 +214,26 @@ __device__ inline void index_score_body(
     const int tt = o / kIxRows, c = o % kIxRows;
     const uint32_t t = t0 + tt, r = GATHER ? row_of((uint32_t) c) : c0 + c;
     if (t >= n_tok || r == UINT32_MAX || r >= visible(pos, t, ratio) || r >= stride) continue;
+#if defined(__CUDACC__)
+    static_assert(kIxHeads == 32, "unrolled reduction tree assumes kIxHeads == 32");
+    float x16[16];
+#pragma unroll
+    for (int h = 0; h < 16; h++) x16[h] = vs[tt * kIxHeads + h][c] + vs[tt * kIxHeads + h + 16][c];
+    float x8[8];
+#pragma unroll
+    for (int h = 0; h < 8; h++) x8[h] = x16[h] + x16[h + 8];
+    float x4[4];
+#pragma unroll
+    for (int h = 0; h < 4; h++) x4[h] = x8[h] + x8[h + 4];
+    const float x2_0 = x4[0] + x4[2], x2_1 = x4[1] + x4[3];
+    score[(uint64_t) t * stride + r] = x2_0 + x2_1;
+#else
     float x[kIxHeads];
     for (int h = 0; h < kIxHeads; h++) x[h] = vs[tt * kIxHeads + h][c];
     for (int off = kIxHeads / 2; off > 0; off >>= 1)
       for (int h = 0; h < off; h++) x[h] = x[h] + x[h + off];
     score[(uint64_t) t * stride + r] = x[0];
+#endif
   }
 }
 

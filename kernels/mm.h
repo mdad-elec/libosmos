@@ -1928,6 +1928,7 @@ __global__ __launch_bounds__(kWave* S::kWaves) void kernel_gated_mean(const uint
   constexpr int kPer = (8 + S::kWaves - 1) / S::kWaves;
   constexpr bool kSmemSum = osmos_cuda && (CT * kPer >= 16);
   __shared__ float sum_s[kSmemSum ? S::kWaves : 1][kSmemSum ? CT : 1][kSmemSum ? kPer : 1][kSmemSum ? kWave : 1];
+  __shared__ float g_s[kSmemSum ? S::kWaves : 1][kSmemSum ? CT : 1][kSmemSum ? kPer : 1][kSmemSum ? kWave : 1];
   float sum_r[kSmemSum ? 1 : CT][kSmemSum ? 1 : kPer] = {};
   if constexpr (kSmemSum) {
 #pragma unroll
@@ -1938,29 +1939,68 @@ __global__ __launch_bounds__(kWave* S::kWaves) void kernel_gated_mean(const uint
   for (uint32_t s = 0; s < gm.hc; s++) {
     tile<T, S, CT, false>(w, s * gm.dim + d0, cols, x16, cols, c0, n, nullptr, 0, lds, {},
                           [&](int ct, int u, int j, uint32_t t, float g) {
-                            if (t < n) {
+                            if constexpr (kSmemSum) {
+                              g_s[wave][ct][u][lane] = g;
+                            } else if (t < n) {
                               const float v = gm.xn[((uint64_t) t * gm.hc + s) * gm.dim + d0 + osmos_acc_row(j)] * sigmoid(g);
-                              if constexpr (kSmemSum)
-                                sum_s[wave][ct][u][lane] += v;
-                              else
-                                sum_r[ct][u] += v;
+                              sum_r[ct][u] += v;
                             }
                           });
+    if constexpr (kSmemSum) {
+#if defined(__CUDACC__)
+#pragma unroll 1
+#endif
+      for (int ct = 0; ct < CT; ct++) {
+#if defined(__CUDACC__)
+#pragma unroll 1
+#endif
+        for (int u = 0; u < kPer; u++) {
+          const int j = wave + u * S::kWaves;
+          if (j >= 8) break;
+          const uint32_t t = c0 + (uint32_t) ct * kTile + (uint32_t) osmos_acc_col(j);
+          if (t < n) {
+            const float g = g_s[wave][ct][u][lane];
+            sum_s[wave][ct][u][lane] +=
+                gm.xn[((uint64_t) t * gm.hc + s) * gm.dim + d0 + (uint32_t) osmos_acc_row(j)] * sigmoid(g);
+          }
+        }
+      }
+    }
     __syncthreads();  // wave 0 done with the sums' LDS before the next stream's slabs
   }
+  if constexpr (kSmemSum) {
+#if defined(__CUDACC__)
+#pragma unroll 1
+#endif
+    for (int ct = 0; ct < CT; ct++)
+#if defined(__CUDACC__)
+#pragma unroll 1
+#endif
+      for (int u = 0; u < kPer; u++) {  // the rows this wave took (tile's kSpread)
+        const int j = wave + u * S::kWaves;
+        if (j >= 8) break;
+        const uint32_t t = c0 + ct * kTile + osmos_acc_col(j), d = d0 + osmos_acc_row(j);
+        if (t >= n) continue;
+        const float sv = sum_s[wave][ct][u][lane];
+        const float v = sv / (float) gm.hc;
+        gm.out[(uint64_t) t * gm.dim + d] = v;
+        if (gm.x16) x16_put(gm.x16, gm.row0 + t, d, gm.dim, v, gm.overflow);
+      }
+  } else {
 #pragma unroll
-  for (int ct = 0; ct < CT; ct++)
+    for (int ct = 0; ct < CT; ct++)
 #pragma unroll
-    for (int u = 0; u < kPer; u++) {  // the rows this wave took (tile's kSpread)
-      const int j = wave + u * S::kWaves;
-      if (j >= 8) break;
-      const uint32_t t = c0 + ct * kTile + osmos_acc_col(j), d = d0 + osmos_acc_row(j);
-      if (t >= n) continue;
-      const float sv = kSmemSum ? sum_s[wave][ct][u][lane] : sum_r[ct][u];
-      const float v = sv / (float) gm.hc;
-      gm.out[(uint64_t) t * gm.dim + d] = v;
-      if (gm.x16) x16_put(gm.x16, gm.row0 + t, d, gm.dim, v, gm.overflow);
-    }
+      for (int u = 0; u < kPer; u++) {  // the rows this wave took (tile's kSpread)
+        const int j = wave + u * S::kWaves;
+        if (j >= 8) break;
+        const uint32_t t = c0 + ct * kTile + osmos_acc_col(j), d = d0 + osmos_acc_row(j);
+        if (t >= n) continue;
+        const float sv = sum_r[ct][u];
+        const float v = sv / (float) gm.hc;
+        gm.out[(uint64_t) t * gm.dim + d] = v;
+        if (gm.x16) x16_put(gm.x16, gm.row0 + t, d, gm.dim, v, gm.overflow);
+      }
+  }
 }
 
 #if defined(__CUDACC__)

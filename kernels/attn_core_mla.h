@@ -1065,7 +1065,11 @@ __global__ __launch_bounds__(WAVES * 32) void mla_split_many_kernel(MlaBatch<N> 
   constexpr bool kWaveQ8 = WaveQ8 && WAVES >= kTileKeys;
   uint32_t pq[kWaveQ8 ? 1 : kQ8It];
   _Float16 pd[kWaveQ8 ? 1 : kQ8It];
+#if defined(__CUDACC__)
+  float pr0 = 0.0f, pr1 = 0.0f, pr2 = 0.0f, pr3 = 0.0f;
+#else
   float4 pr;
+#endif
   MlaQ8Wave wq;
   auto fetch_q8 = [&](uint32_t kt, uint32_t nt)
 #if defined(__CUDACC__)
@@ -1095,7 +1099,12 @@ __global__ __launch_bounds__(WAVES * 32) void mla_split_many_kernel(MlaBatch<N> 
       }
       if (threadIdx.x < nt * r4) {
         const uint32_t kk = threadIdx.x / r4, d = threadIdx.x % r4;
+#if defined(__CUDACC__)
+        const float4 rv = *(const float4*) (tk.cache + (uint64_t) srows[kbase + kk] * rb + (uint64_t) lb * 34 + 16 * d);
+        pr0 = rv.x, pr1 = rv.y, pr2 = rv.z, pr3 = rv.w;
+#else
         pr = *(const float4*) (tk.cache + (uint64_t) srows[kbase + kk] * rb + (uint64_t) lb * 34 + 16 * d);
+#endif
       }
     }
   };
@@ -1137,7 +1146,11 @@ __global__ __launch_bounds__(WAVES * 32) void mla_split_many_kernel(MlaBatch<N> 
       }
       if (threadIdx.x < nt * r4) {
         const uint32_t kk = threadIdx.x / r4, d = threadIdx.x % r4;
+#if defined(__CUDACC__)
+        *(float4*) &tile[kk][latent + 4 * d] = make_float4(pr0, pr1, pr2, pr3);
+#else
         *(float4*) &tile[kk][latent + 4 * d] = pr;
+#endif
       }
     }
     __syncthreads();
@@ -1182,7 +1195,8 @@ __global__ __launch_bounds__(WAVES * 32) void mla_split_many_kernel(MlaBatch<N> 
         const bool upper = (lane & 16u) != 0u;
 #pragma unroll
         for (uint32_t i = 0; i < 4; i++) {
-          const float send = upper ? a[hi][i] : a[hi][i + 4], keep = upper ? a[hi][i + 4] : a[hi][i];
+          const float v0 = a[hi][i], v1 = a[hi][i + 4];
+          const float send = upper ? v0 : v1, keep = upper ? v1 : v0;
           a[hi][i] = keep + __shfl_xor(send, 16, kLanes);
         }
       }
@@ -1190,13 +1204,15 @@ __global__ __launch_bounds__(WAVES * 32) void mla_split_many_kernel(MlaBatch<N> 
         const bool upper = (lane & 8u) != 0u;
 #pragma unroll
         for (uint32_t i = 0; i < 2; i++) {
-          const float send = upper ? a[hi][i] : a[hi][i + 2], keep = upper ? a[hi][i + 2] : a[hi][i];
+          const float v0 = a[hi][i], v1 = a[hi][i + 2];
+          const float send = upper ? v0 : v1, keep = upper ? v1 : v0;
           a[hi][i] = keep + __shfl_xor(send, 8, kLanes);
         }
       }
       {
         const bool upper = (lane & 4u) != 0u;
-        const float send = upper ? a[hi][0] : a[hi][1], keep = upper ? a[hi][1] : a[hi][0];
+        const float v0 = a[hi][0], v1 = a[hi][1];
+        const float send = upper ? v0 : v1, keep = upper ? v1 : v0;
         a[hi][0] = keep + __shfl_xor(send, 4, kLanes);
       }
 #else

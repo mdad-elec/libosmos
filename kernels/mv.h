@@ -1787,6 +1787,26 @@ __global__ __launch_bounds__(kWave* kWavesPerBlock) void gate_up_swiglu_kernel(
   const uint32_t whole = chunks / (kWave * U) * (kWave * U);
   for (uint32_t c0 = lane; c0 < whole; c0 += kWave * U) step<T, NT, 2, U>(base, rid, c0, xs, x, acc);
   for (uint32_t c0 = whole + lane; c0 < chunks; c0 += kWave) step<T, NT, 2, 1>(base, rid, c0, xs, x, acc);
+#if defined(__CUDACC__)
+  static_assert(NT <= kWave, "gate_up_swiglu_kernel: NT <= warp size");
+  float mg = 0.0f, mu = 0.0f;
+#pragma unroll
+  for (int t = 0; t < NT; t++) {
+    float g = acc[0][t], u = acc[1][t];
+    for (int o = kWave / 2; o > 0; o >>= 1) {
+      g += __shfl_xor(g, o, kWave);
+      u += __shfl_xor(u, o, kWave);
+    }
+    if (lane == t) mg = g, mu = u;
+  }
+  if (lane < NT) {
+    if constexpr (AddBias) {
+      mg += zg[(uint64_t) lane * zs + r];
+      mu += zu[(uint64_t) lane * zs + r];
+    }
+    y[(uint64_t) lane * ys + r] = (mg / (1.0f + expf(-mg))) * mu;
+  }
+#else
 #pragma unroll
   for (int t = 0; t < NT; t++) {
     float g = acc[0][t], u = acc[1][t];
@@ -1802,6 +1822,7 @@ __global__ __launch_bounds__(kWave* kWavesPerBlock) void gate_up_swiglu_kernel(
       y[(uint64_t) t * ys + r] = (g / (1.0f + expf(-g))) * u;
     }
   }
+#endif
 }
 
 template <quant::Type T, int P, int NW, bool AddBias = false>
@@ -1921,6 +1942,55 @@ __global__ __launch_bounds__(kWave* kWavesPerBlock) void wide_gate_up_swiglu_ker
     }
     __syncthreads();
   }
+#if defined(__CUDACC__)
+  if constexpr (P * NW <= kWave) {
+    float mg = 0.0f, mu = 0.0f;
+#pragma unroll
+    for (int p = 0; p < P; p++) {
+#pragma unroll
+      for (int t = 0; t < NW; t++) {
+        float g = acc[2 * p][t], u = acc[2 * p + 1][t];
+        for (int o = kWave / 2; o > 0; o >>= 1) {
+          g += __shfl_xor(g, o, kWave);
+          u += __shfl_xor(u, o, kWave);
+        }
+        if (lane == p * NW + t) mg = g, mu = u;
+      }
+    }
+    if (lane < P * NW) {
+      const uint32_t r = r0 + (uint32_t) (lane / NW), tok = t0 + (uint32_t) (lane % NW);
+      if (r < rows && tok < n_tok) {
+        if constexpr (AddBias) {
+          mg += zg[(uint64_t) tok * zs + r];
+          mu += zu[(uint64_t) tok * zs + r];
+        }
+        y[(uint64_t) tok * ys + r] = (mg / (1.0f + expf(-mg))) * mu;
+      }
+    }
+  } else {
+#pragma unroll
+    for (int p = 0; p < P; p++) {
+      const uint32_t r = r0 + p;
+      float mg = 0.0f, mu = 0.0f;
+#pragma unroll
+      for (int t = 0; t < NW; t++) {
+        float g = acc[2 * p][t], u = acc[2 * p + 1][t];
+        for (int o = kWave / 2; o > 0; o >>= 1) {
+          g += __shfl_xor(g, o, kWave);
+          u += __shfl_xor(u, o, kWave);
+        }
+        if (lane == t) mg = g, mu = u;
+      }
+      if (lane < NW && r < rows && t0 + (uint32_t) lane < n_tok) {
+        if constexpr (AddBias) {
+          mg += zg[(uint64_t) (t0 + (uint32_t) lane) * zs + r];
+          mu += zu[(uint64_t) (t0 + (uint32_t) lane) * zs + r];
+        }
+        y[(uint64_t) (t0 + (uint32_t) lane) * ys + r] = (mg / (1.0f + expf(-mg))) * mu;
+      }
+    }
+  }
+#else
 #pragma unroll
   for (int p = 0; p < P; p++) {
     const uint32_t r = r0 + p;
@@ -1940,6 +2010,7 @@ __global__ __launch_bounds__(kWave* kWavesPerBlock) void wide_gate_up_swiglu_ker
       }
     }
   }
+#endif
 }
 
 template <quant::Type T, int NT, int U, bool AddBias = false>

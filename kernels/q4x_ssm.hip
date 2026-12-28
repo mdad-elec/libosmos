@@ -695,6 +695,81 @@ __device__ __attribute__((always_inline)) inline void delta_split8_body(
   ring_load_32(ring + (uint64_t) cur * slot + wave_col0, lds_s, lane, 0, s);
   ring_load_32(ring + (uint64_t) cur * slot + wave_col0, lds_s, lane, 32, s + 32);
   const float scale = 1.0f / sqrtf((float) kHead);
+#if defined(__CUDACC__)
+  const uint32_t hot_end = n_tok > keep ? n_tok - keep : 0u;
+  uint32_t rs = cur;
+  const float* qp = qk + (uint64_t) kg * kHead + lane * 4u;
+  const float* kp = qk + (uint64_t) (k_heads + kg) * kHead + lane * 4u;
+  const float* vp = qkv + 2ull * k_heads * kHead + (uint64_t) h * kHead + j;
+  const float* gp = g + h;
+  const float* bp = b + h;
+  float nq0, nq1, nq2, nq3, nk0, nk1, nk2, nk3, nv, ng, nb;
+  {
+    const float4 qv = *(const float4*) qp;
+    const float4 kv = *(const float4*) kp;
+    nq0 = qv.x, nq1 = qv.y, nq2 = qv.z, nq3 = qv.w;
+    nk0 = kv.x, nk1 = kv.y, nk2 = kv.z, nk3 = kv.w;
+    nv = *vp;
+    ng = *gp, nb = *bp;
+  }
+  const float *qb = qs + r0, *kb = ks + r0;
+  // On CUDA: read ks directly from bank-conflict-free SMEM in pass 2 (saves 64 regs of kv[16]) and use a single
+  // loop so s[64] stays 100% in registers with 0 stack spills (exact same s[0..63] + s[64..127] sums -> 0-ULP).
+  for (uint32_t t = 0; t < n_tok; t++) {
+    *(float4*) (qs + qk_dst) = float4{nq0, nq1, nq2, nq3};
+    *(float4*) (ks + qk_dst) = float4{nk0, nk1, nk2, nk3};
+    const float v = nv, decay = expf(ng), beta = nb;
+    if (t + 1 < n_tok) {
+      qp += qkr, kp += qkr, vp += ch, gp += v_heads, bp += v_heads;
+      const float4 qv = *(const float4*) qp;
+      const float4 kv = *(const float4*) kp;
+      nq0 = qv.x, nq1 = qv.y, nq2 = qv.z, nq3 = qv.w;
+      nk0 = kv.x, nk1 = kv.y, nk2 = kv.z, nk3 = kv.w;
+      nv = *vp;
+      ng = *gp, nb = *bp;
+    }
+    osmos_wave_barrier();
+    float part = 0;
+#pragma unroll
+    for (int g8 = 0; g8 < kHalfRows; g8 += 8) {
+      const float4 k0 = *(const float4*) (kb + g8), k1 = *(const float4*) (kb + g8 + 4);
+      s[g8 + 0] *= decay, part += s[g8 + 0] * k0.x;
+      s[g8 + 1] *= decay, part += s[g8 + 1] * k0.y;
+      s[g8 + 2] *= decay, part += s[g8 + 2] * k0.z;
+      s[g8 + 3] *= decay, part += s[g8 + 3] * k0.w;
+      s[g8 + 4] *= decay, part += s[g8 + 4] * k1.x;
+      s[g8 + 5] *= decay, part += s[g8 + 5] * k1.y;
+      s[g8 + 6] *= decay, part += s[g8 + 6] * k1.z;
+      s[g8 + 7] *= decay, part += s[g8 + 7] * k1.w;
+    }
+    const float other = __shfl_xor(part, 1, 32);
+    const float dot = half ? other + part : part + other;
+    const float delta = (v - dot) * beta;
+    float po = 0;
+#pragma unroll
+    for (int g8 = 0; g8 < kHalfRows; g8 += 8) {
+      const float4 k0 = *(const float4*) (kb + g8), k1 = *(const float4*) (kb + g8 + 4);
+      const float4 q0 = *(const float4*) (qb + g8), q1 = *(const float4*) (qb + g8 + 4);
+      s[g8 + 0] += k0.x * delta, po += s[g8 + 0] * q0.x;
+      s[g8 + 1] += k0.y * delta, po += s[g8 + 1] * q0.y;
+      s[g8 + 2] += k0.z * delta, po += s[g8 + 2] * q0.z;
+      s[g8 + 3] += k0.w * delta, po += s[g8 + 3] * q0.w;
+      s[g8 + 4] += k1.x * delta, po += s[g8 + 4] * q1.x;
+      s[g8 + 5] += k1.y * delta, po += s[g8 + 5] * q1.y;
+      s[g8 + 6] += k1.z * delta, po += s[g8 + 6] * q1.z;
+      s[g8 + 7] += k1.w * delta, po += s[g8 + 7] * q1.w;
+    }
+    const float oo = __shfl_xor(po, 1, 32);
+    if (!half) out[((uint64_t) t * v_heads + h) * kHead + j] = (po + oo) * scale;
+    osmos_wave_barrier();
+    if (++rs >= slots) rs = 0u;
+    if (t >= hot_end) {
+      float* to_wave = ring + (uint64_t) rs * slot + wave_col0;
+      ring_store_32(to_wave, lds_s, lane, 0, s);
+      ring_store_32(to_wave, lds_s, lane, 32, s + 32);
+    }
+  }
+#else
   auto load = [&](uint32_t t, float4* qv, float4* kv, float* vv, float* gg, float* bb) {
     *qv = *(const float4*) (qk + t * qkr + (uint64_t) kg * kHead + lane * 4u);
     *kv = *(const float4*) (qk + t * qkr + (uint64_t) (k_heads + kg) * kHead + lane * 4u);
@@ -705,59 +780,6 @@ __device__ __attribute__((always_inline)) inline void delta_split8_body(
   float nv, ng, nb;
   load(0, &nq, &nk, &nv, &ng, &nb);
   const float *qb = qs + r0, *kb = ks + r0;
-  if constexpr (osmos_cuda) {
-    const uint32_t hot_end = n_tok > keep ? n_tok - keep : 0u;
-    uint32_t rs = cur;
-    // On CUDA: read ks directly from bank-conflict-free SMEM in pass 2 (saves 64 regs of kv[16]) and use a single
-    // loop so s[64] stays 100% in registers with 0 stack spills (exact same s[0..63] + s[64..127] sums -> 0-ULP).
-    for (uint32_t t = 0; t < n_tok; t++) {
-      *(float4*) (qs + qk_dst) = nq;
-      *(float4*) (ks + qk_dst) = nk;
-      const float v = nv, decay = expf(ng), beta = nb;
-      if (t + 1 < n_tok) load(t + 1, &nq, &nk, &nv, &ng, &nb);
-      osmos_wave_barrier();
-      float part = 0;
-#pragma unroll
-      for (int g8 = 0; g8 < kHalfRows; g8 += 8) {
-        const float4 k0 = *(const float4*) (kb + g8), k1 = *(const float4*) (kb + g8 + 4);
-        s[g8 + 0] *= decay, part += s[g8 + 0] * k0.x;
-        s[g8 + 1] *= decay, part += s[g8 + 1] * k0.y;
-        s[g8 + 2] *= decay, part += s[g8 + 2] * k0.z;
-        s[g8 + 3] *= decay, part += s[g8 + 3] * k0.w;
-        s[g8 + 4] *= decay, part += s[g8 + 4] * k1.x;
-        s[g8 + 5] *= decay, part += s[g8 + 5] * k1.y;
-        s[g8 + 6] *= decay, part += s[g8 + 6] * k1.z;
-        s[g8 + 7] *= decay, part += s[g8 + 7] * k1.w;
-      }
-      const float other = __shfl_xor(part, 1, 32);
-      const float dot = half ? other + part : part + other;
-      const float delta = (v - dot) * beta;
-      float po = 0;
-#pragma unroll
-      for (int g8 = 0; g8 < kHalfRows; g8 += 8) {
-        const float4 k0 = *(const float4*) (kb + g8), k1 = *(const float4*) (kb + g8 + 4);
-        const float4 q0 = *(const float4*) (qb + g8), q1 = *(const float4*) (qb + g8 + 4);
-        s[g8 + 0] += k0.x * delta, po += s[g8 + 0] * q0.x;
-        s[g8 + 1] += k0.y * delta, po += s[g8 + 1] * q0.y;
-        s[g8 + 2] += k0.z * delta, po += s[g8 + 2] * q0.z;
-        s[g8 + 3] += k0.w * delta, po += s[g8 + 3] * q0.w;
-        s[g8 + 4] += k1.x * delta, po += s[g8 + 4] * q1.x;
-        s[g8 + 5] += k1.y * delta, po += s[g8 + 5] * q1.y;
-        s[g8 + 6] += k1.z * delta, po += s[g8 + 6] * q1.z;
-        s[g8 + 7] += k1.w * delta, po += s[g8 + 7] * q1.w;
-      }
-      const float oo = __shfl_xor(po, 1, 32);
-      if (!half) out[((uint64_t) t * v_heads + h) * kHead + j] = (po + oo) * scale;
-      osmos_wave_barrier();
-      if (++rs >= slots) rs = 0u;
-      if (t >= hot_end) {
-        float* to_wave = ring + (uint64_t) rs * slot + wave_col0;
-        ring_store_32(to_wave, lds_s, lane, 0, s);
-        ring_store_32(to_wave, lds_s, lane, 32, s + 32);
-      }
-    }
-    return;
-  }
   const uint32_t hot_end = n_tok > keep ? n_tok - keep : 0u;
   uint32_t rs = cur;
   auto step = [&](uint32_t t, auto do_store) {
@@ -821,6 +843,7 @@ __device__ __attribute__((always_inline)) inline void delta_split8_body(
   };
   for (uint32_t t = 0; t < hot_end; t++) step(t, std::false_type{});
   for (uint32_t t = hot_end; t < n_tok; t++) step(t, std::true_type{});
+#endif
 }
 
 // batched delta_kernel across N independent runs (blockIdx.z the run): bit-exact with delta_kernel at any SPLIT
