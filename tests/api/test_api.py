@@ -4151,8 +4151,47 @@ class Audit0271Qwen38(Served, unittest.TestCase):
         self.assertNotIn(ids("SECRET_THOUGHT_Q38", QWEN), self.last_gen()[-1])
 
 
+class LooseSchema:
+    """a response_format the grammar can't hold, not strict: valid JSON where the prompt says the schema, else a 400"""
+    SCHEMA = {"type": "object", "properties": {"n": {"type": "integer"}}, "not": {"required": ["zzunheld"]}}
+
+    def loose(self, strict, schema=None, **kw):
+        js = {"name": "a", "schema": schema or self.SCHEMA}
+        if strict is not None:
+            js["strict"] = strict
+        return self.post({"messages": [{"role": "user", "content": "x"}],
+                          "response_format": {"type": "json_schema", "json_schema": js}, **kw})
+
+    def wire(self):
+        return [l.split()[-1] for l in self.log() if l.startswith("GRAMMAR rid=")][-1]
+
+    def falls_back(self, said):
+        self.ready()
+        for strict in (None, False):
+            self.reply(said)
+            r = self.loose(strict)
+            self.assertEqual(r.status, 200, r.read())
+            r.read()
+            self.assertIn("grammar=1", self.last_gen())
+            self.assertIn(ids("zzunheld", self.model), self.last_gen()[-1])
+            got = self.wire()
+            self.reply(said)
+            r = self.loose(strict, {"type": "object"})
+            self.assertEqual(r.status, 200, r.read())
+            r.read()
+            self.assertEqual(got, self.wire())
+        r = self.loose(True)
+        self.assertEqual(r.status, 400)
+        self.assertIn("not", r.read().decode())
+        # a strict tool is a promise of its own
+        r = self.loose(False, tools=[{"type": "function", "function": {
+            "name": "f", "strict": True, "parameters": {"type": "object", "not": {}}}}])
+        self.assertEqual(r.status, 400)
+        r.read()
+
+
 @unittest.skipUnless(os.path.exists(MODEL), "no DeepSeek first shard")
-class Audit0271DeepSeek(Served, unittest.TestCase):
+class Audit0271DeepSeek(LooseSchema, Served, unittest.TestCase):
     """0.27.1 (A6, A7): DeepSeek null reasoning_content fallback & enable_thinking/effort validation"""
     model = MODEL
 
@@ -4171,6 +4210,9 @@ class Audit0271DeepSeek(Served, unittest.TestCase):
         self.assertEqual(r.status, 200)
         r.read()
         self.assertIn(ids("DS_STEP_ONE", MODEL), self.last_gen()[-1])
+
+    def test_loose_schema(self):
+        self.falls_back('hm</think>{"n": 1}' + EOS)
 
 
 @unittest.skipUnless(os.path.exists(HY4), "no Hy4 first shard")
@@ -4783,7 +4825,7 @@ READ_TWICE = [
 
 
 @unittest.skipUnless(os.path.exists(MUSE), "no Muse-Glimmer-1.5 GGUF on this machine")
-class MuseGlimmerApi(Served, unittest.TestCase):
+class MuseGlimmerApi(LooseSchema, Served, unittest.TestCase):
     """Meta Muse-Glimmer-1.5 ATEM Harmony dialect end-to-end through osmos-api (streaming, ATEM tools, response_format)"""
     model = MUSE
 
@@ -4870,6 +4912,9 @@ class MuseGlimmerApi(Served, unittest.TestCase):
             r = self.post(body)
             self.assertEqual(r.status, 400, bad)
             r.read()
+
+    def test_2b_loose_schema(self):
+        self.falls_back(' to=self<|message|>ok<|eom|><|start|>assistant to=user<|message|>{"n": 1}<|eot|>')
 
     # test_6c for Muse: a special token's text in any client string (content, a part, a split across two parts, the
     # reasoning, a call's name and arguments, a tool's output, a tool's description and schema) is text - served, the
@@ -6324,6 +6369,9 @@ class ConstrainedApi(Served, unittest.TestCase):
                 "name": "bad", "schema": {"not": {"type": "string"}}}}}, "not"),
             ({"messages": msg, "response_format": {"type": "json_schema", "json_schema": {
                 "name": "bad", "schema": {"type": "string", "pattern": "(?=foo)bar"}}}}, "look"),
+            # not strict: this family's prompt never says the schema, so there is nothing to fall back on
+            ({"messages": msg, "response_format": {"type": "json_schema", "json_schema": {
+                "name": "bad", "strict": False, "schema": {"not": {"type": "string"}}}}}, "not"),
             ({"messages": msg, "tool_choice": "required"}, "tools"),
             ({"messages": msg, "tools": TOOLS, "tool_choice": {"type": "function", "function": {"name": "nope"}}},
              "nope"),

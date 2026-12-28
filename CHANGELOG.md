@@ -16,6 +16,8 @@ Resolves [#186](https://github.com/mrsirg97-rgb/libosmos/issues/186) (thanks to 
 
 - **Lengths are counted, not spelled out (`GRAM_SPAN`, `src/text/grammar_text.c`):** `minLength` / `maxLength` keep a count in the parser's state (up to 65,534 characters) and most of the vocabulary is decided by each token's character count. On Qwen4's vocabulary a cold mask in a `maxLength: 200` string takes `0.14 ms`; live on Strix Halo (Qwen4, drafted) such a schema runs at `85.9 tok/s` beside `83.8` without the limit, and a neighbouring stream is not held up.
 - **Whitespace ends:** at most 64 characters of it between two parts of a JSON answer. Where only the end was left, a small model wrote tabs to its token limit.
+- **What can't be held is refused, or said:** with `strict: true` a schema the grammar can't hold is an HTTP 400 that names why. Without it, DeepSeek and Muse (whose prompts say the schema) answer JSON of the schema's type and `osmos-api` logs the reason; the other families never show the model the schema, so there it is a 400 too.
+- **A named tool may be called several times** in one answer (three cities, three calls). OpenAI's guide says exactly one: send `parallel_tool_calls: false` for that.
 - **A cap reached is a refusal:** a schema with more than 256 choices open at one point, or more rules or bytes than a grammar holds, is an HTTP 400 that says so. Enum values and tool names share their prefixes, so 1,000 values or 128 strict tools of 6 parameters fit on every family.
 - **A declared property's value cannot come in as an additional one:** `additionalProperties` takes any key but the declared names.
 

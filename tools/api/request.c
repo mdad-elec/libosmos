@@ -180,6 +180,7 @@ static bool parse_response_format(const Json *body, Request *r, char *err)
     if (!r->rf_schema)
       return osmos_fail(err, "response_format: %s", budget_hit ? "json: past its memory budget" : "out of memory");
     r->rf_kind = RF_JSON_SCHEMA;
+    r->rf_strict = st && st->type == JSON_TRUE;
     return true;
   }
   return osmos_fail(err, "response_format: text, json_object or json_schema");

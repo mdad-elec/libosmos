@@ -228,6 +228,27 @@ size_t reply_reasoning_tokens(const Answer *s, const Request *rq)
   return rtoks;
 }
 
+/* dc's grammar. a response_format schema it can't hold, not asked to be strict, that the prompt says to the model: JSON
+   of the schema's type instead, and said in the log. any other is refused: nothing would tell the client */
+static GrammarIr *constraint_grammar(const Api *a, const Request *rq, DialectConstraint dc, bool count_only,
+                                     char err[OSMOS_ERR])
+{
+  GrammarIr *ir = dialect_grammar_build(a->d, a->tok, &dc, err);
+  if (ir || dc.rf_kind != RF_JSON_SCHEMA || rq->rf_strict || !a->d->has_format || strstr(err, "out of memory"))
+    return ir;
+  char why[OSMOS_ERR];
+  snprintf(why, sizeof why, "%s", err);
+  Json *type = (Json *)json_get(dc.rf_schema, "type");
+  char *key = "type";
+  size_t klen = 4;
+  const Json loose = {.type = JSON_OBJECT, .item = &type, .key = &key, .klen = &klen, .n = type ? 1 : 0};
+  dc.rf_schema = &loose;
+  ir = dialect_grammar_build(a->d, a->tok, &dc, err);
+  if (ir && !count_only)
+    fprintf(stderr, "osmos-api: a response_format not held (not strict: JSON only): %s\n", why);
+  return ir;
+}
+
 ChatPrepErr chat_prepare(Api *a, int client_fd, Request *rq, bool count_only, Run **run_out, size_t *n_out,
                          uint64_t *lim_out, char err[OSMOS_ERR])
 {
@@ -295,7 +316,7 @@ ChatPrepErr chat_prepare(Api *a, int client_fd, Request *rq, bool count_only, Ru
     };
     if (dialect_constraint_active(&dc))
     {
-      GrammarIr *ir = dialect_grammar_build(a->d, a->tok, &dc, err);
+      GrammarIr *ir = constraint_grammar(a, rq, dc, count_only, err);
       if (!ir)
       {
         free(ids), ids = NULL;

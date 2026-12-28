@@ -86,6 +86,7 @@ typedef struct Request
   char *tool_choice_name;      /* owned tool name when tool_choice == TC_NAMED (NULL otherwise) */
   bool disable_parallel_tools; /* OpenAI parallel_tool_calls: false / Anthropic disable_parallel_tool_use: true */
   RespFormatKind rf_kind;      /* RF_NONE / RF_JSON_OBJECT / RF_JSON_SCHEMA (grammar-enforced on all 9 families) */
+  bool rf_strict;              /* json_schema.strict: the schema is held or the request refused */
   Json *rf_schema;             /* owned JSON Schema object when rf_kind == RF_JSON_SCHEMA (NULL otherwise) */
   unsigned max_tokens;    /* 0: as many as the context leaves */
   unsigned reasoning_budget_tokens; /* hard cap on reasoning tokens before forcing close (0: unlimited) */
