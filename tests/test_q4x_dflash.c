@@ -307,7 +307,7 @@ static void df_cursor_tests(void)
   assert(!df_cursor_rewind(&c, ring, 105, g + 1)); /* rejected unseeded drafts: pos 105 > df.pos 100 */
   assert(c.gen == g_pre && c.lo == 0 && c.pos == 100);
   assert(df_cursor_rewind(&c, ring, 94, ++g)); /* explicit rollback discarding [94, 100) */
-  assert(c.gen != g_pre && c.lo == 0 && c.pos == 94 && c.hi == 100);
+  assert(c.gen != g_pre && c.lo == 0 && c.pos == 94 && c.hi == 94);
   /* Old mark taken at 100 before explicit rollback cannot match even after seeding new tokens past 100 */
   df_cursor_seed(&c, ring, 94, 110);
   assert(!df_cursor_mark_restore(&c, ring, 100, g_pre, ++g));
@@ -332,6 +332,72 @@ static void df_cursor_tests(void)
   df_cursor_seed(&c, ring, 100, 125);
   assert(!df_cursor_mark_restore(&c, ring, 120, lag, ++g));
   assert(c.lo == 120 && c.pos == 120 && c.hi == 120);
+
+  /* 7. Deep rollback past df_ring (Muse-Glimmer max_tokens >= 16384: 9031 -> 400 -> seed [400, 1000)) must reset hi so
+     subsequent seeds accumulate context instead of clamping lo == pos permanently, and clear seed_gen when emptied */
+  const uint32_t mg_ring = 2065;
+  df_cursor_reset(&c, 0, ++g);
+  df_cursor_seed(&c, mg_ring, 0, 9031);
+  c.seed_gen = 42;
+  assert(c.lo == 9031 - (int32_t)mg_ring && c.pos == 9031 && c.hi == 9031);
+  assert(df_cursor_rewind(&c, mg_ring, 400, ++g));
+  assert(c.lo == 400 && c.pos == 400 && c.hi == 400 && c.seed_gen == 0);
+  df_cursor_seed(&c, mg_ring, 400, 1000);
+  assert(c.lo == 400 && c.pos == 1000 && c.hi == 1000);
+  df_cursor_seed(&c, mg_ring, 1000, 1016);
+  assert(c.lo == 400 && c.pos == 1016 && c.hi == 1016);
+
+  /* 8. Shallow rewind preserves unoverwritten ring slots & seed_gen, survives chained rewind + new seeds, and exact
+     ring-slot model agrees with DfCursor [lo, pos) across deep/shallow rewinds */
+  df_cursor_reset(&c, 0, ++g);
+  df_cursor_seed(&c, mg_ring, 0, 3000);
+  c.seed_gen = 7;
+  assert(df_cursor_rewind(&c, mg_ring, 2500, ++g));
+  assert(c.lo == 3000 - (int32_t)mg_ring && c.pos == 2500 && c.hi == 2500 && c.seed_gen == 7);
+  assert(df_cursor_rewind(&c, mg_ring, 1500, ++g));
+  assert(c.lo == 3000 - (int32_t)mg_ring && c.pos == 1500 && c.hi == 1500 && c.seed_gen == 7);
+  df_cursor_seed(&c, mg_ring, 1500, 2000);
+  assert(c.lo == 3000 - (int32_t)mg_ring && c.pos == 2000 && c.hi == 2000);
+  df_cursor_seed(&c, mg_ring, 2000, 3200);
+  assert(c.lo == 3200 - (int32_t)mg_ring && c.pos == 3200 && c.hi == 3200);
+  {
+    /* Property check against an explicit ring-slot ownership array */
+    const uint32_t small_ring = 32;
+    int32_t slot_pos[32];
+    uint64_t slot_branch[32];
+    for (int32_t hi0 = 10; hi0 <= 120; hi0 += 22)
+    {
+      for (int32_t rw = 0; rw < hi0; rw += 13)
+      {
+        uint64_t branch = 1;
+        for (uint32_t s = 0; s < small_ring; s++)
+          slot_pos[s] = -1, slot_branch[s] = 0;
+        df_cursor_reset(&c, 0, ++g);
+        const int32_t f0 = df_seed_clamp_from(0, hi0, small_ring);
+        for (int32_t p = f0; p < hi0; p++)
+          slot_pos[(uint32_t)p % small_ring] = p, slot_branch[(uint32_t)p % small_ring] = branch;
+        df_cursor_seed(&c, small_ring, f0, hi0);
+        assert(df_cursor_rewind(&c, small_ring, rw, ++g));
+        assert(c.lo <= c.pos && c.pos == rw && c.hi == rw);
+        for (int32_t p = c.lo; p < c.pos; p++)
+          assert(slot_pos[(uint32_t)p % small_ring] == p && slot_branch[(uint32_t)p % small_ring] == branch);
+        const uint64_t old_branch = branch;
+        branch++;
+        const int32_t to2 = rw + 20;
+        const int32_t f2 = df_seed_clamp_from(rw, to2, small_ring);
+        for (int32_t p = f2; p < to2; p++)
+          slot_pos[(uint32_t)p % small_ring] = p, slot_branch[(uint32_t)p % small_ring] = branch;
+        df_cursor_seed(&c, small_ring, f2, to2);
+        assert(c.lo <= rw && c.pos == to2 && c.hi == to2 && c.pos - c.lo <= (int32_t)small_ring);
+        for (int32_t p = c.lo; p < c.pos; p++)
+        {
+          const uint32_t s = (uint32_t)p % small_ring;
+          assert(slot_pos[s] == p);
+          assert(p < rw ? slot_branch[s] == old_branch : slot_branch[s] == branch);
+        }
+      }
+    }
+  }
   printf("  DfCursor ring preservation, wrap, rollback, and lineage isolation: ok\n");
 }
 

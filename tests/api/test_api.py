@@ -3108,6 +3108,7 @@ class SamplingTopK(Sampling):
 @unittest.skipUnless(os.path.exists(MODEL), "no UD-IQ1_M first shard (the tokenizer's)")
 class Metrics(Served, unittest.TestCase):
     """0.21.1 (#85): GET /metrics Prometheus text exposition (vLLM-compatible names) from PP/DONE accounting"""
+    settings = {"prefill_step": "16k"}
 
     @staticmethod
     def parse_prom(text):
@@ -3144,6 +3145,8 @@ class Metrics(Served, unittest.TestCase):
             "vllm:request_generation_tokens_sum": "counter",
             "vllm:request_decode_time_seconds_sum": "counter",
             "vllm:prompt_tokens_cached_total": "counter",
+            "vllm:spec_decode_num_draft_tokens_total": "counter",
+            "vllm:spec_decode_num_accepted_tokens_total": "counter",
             "vllm:request_success_total": "counter",
             "vllm:num_requests_running": "gauge",
             "osmos_prompt_reuse_total": "counter",
@@ -3188,10 +3191,14 @@ class Metrics(Served, unittest.TestCase):
 
     def test_1_counters_and_running_gauge(self):
         self.ready()
+        argv = self.log()[0].split()
+        self.assertEqual(argv[argv.index("--max-tokens") + 1], "16384")
         m = 'model_name="osmos-test"'
-        # 1) stop with reused=3
+        # 1) stop with reused=3 and speculative draft counts 12/40
         with open(os.path.join(self.dir, "reused"), "w") as f:
             f.write("3")
+        with open(os.path.join(self.dir, "drafted"), "w") as f:
+            f.write("12 40")
         reply1 = "ok</think>Hello." + EOS
         n1 = len(ids(reply1, self.model).split(","))
         self.reply(reply1, finish="stop")
@@ -3199,10 +3206,13 @@ class Metrics(Served, unittest.TestCase):
         self.assertEqual(r.status, 200)
         p1 = json.loads(r.read())["usage"]["prompt_tokens"]
         os.remove(os.path.join(self.dir, "reused"))
+        os.remove(os.path.join(self.dir, "drafted"))
 
         s, _, _ = self.parse_prom(self.scrape()[2])
         self.assertEqual(s[f"vllm:request_prefill_kv_computed_tokens_sum{{{m}}}"], float(p1 - 3))
         self.assertEqual(s[f"vllm:prompt_tokens_cached_total{{{m}}}"], 3.0)
+        self.assertEqual(s[f"vllm:spec_decode_num_draft_tokens_total{{{m}}}"], 40.0)
+        self.assertEqual(s[f"vllm:spec_decode_num_accepted_tokens_total{{{m}}}"], 12.0)
         self.assertAlmostEqual(s[f"vllm:request_prefill_time_seconds_sum{{{m}}}"], 0.0125, places=6)
         self.assertEqual(s[f"vllm:request_generation_tokens_sum{{{m}}}"], float(n1))
         self.assertAlmostEqual(s[f"vllm:request_decode_time_seconds_sum{{{m}}}"], n1 * 0.01, places=6)
@@ -3308,6 +3318,17 @@ class Metrics(Served, unittest.TestCase):
         self.assertEqual(s[f'osmos_prompt_reuse_total{{{m},via="held"}}'], 1.0)
         self.assertEqual(s[f'osmos_prompt_reuse_total{{{m},via="none"}}'], 3.0)
         self.assertEqual(s[f"osmos_loop_stuck_total{{{m}}}"], 0.0)
+
+    def test_2_prefill_step_conflict_refused(self):
+        with tempfile.TemporaryDirectory(prefix="osmos_pstep_") as d:
+            cfg = os.path.join(d, "osmos.json")
+            with open(cfg, "w") as f:
+                json.dump({"pack": "test", "model": self.model, "max_context": 4096,
+                           "prefill_step": 4096, "max_tokens": 4096}, f)
+            r = subprocess.run([API, "--config", cfg, "--port", "0", "--engine", FAKE],
+                               capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("prefill_step", r.stderr)
 
 
 @unittest.skipUnless(os.path.exists(MODEL), "no UD-IQ1_M first shard (the tokenizer's)")

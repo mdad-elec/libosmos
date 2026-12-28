@@ -90,6 +90,7 @@ typedef struct Run
   unsigned pp_held, pp_seq;
   char via[16]; /* prompt reuse source from PP (held, rollback, prompt-point, user-point, slot, none) */
   double prompt_ms, decode_ms;
+  uint64_t draft_proposed, draft_accepted;
   unsigned imgs; /* IMG answers received for this run */
   unsigned img_grid[3];
   struct Run *next;
@@ -101,6 +102,8 @@ typedef struct EngineMetrics
   uint64_t prompt_tokens_computed;
   uint64_t prompt_tokens_cached;
   uint64_t generation_tokens;
+  uint64_t draft_proposed;
+  uint64_t draft_accepted;
   double prompt_seconds;
   double decode_seconds;
   uint64_t requests[METRIC_FINISH_COUNT];

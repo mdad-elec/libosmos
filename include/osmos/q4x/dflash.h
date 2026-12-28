@@ -186,6 +186,9 @@ static inline bool df_cursor_rewind(DfCursor *c, uint32_t ring, int32_t pos, uin
     if (wrap > (int64_t)c->lo)
       c->lo = wrap < (int64_t)c->pos ? (int32_t)wrap : c->pos;
   }
+  c->hi = pos;
+  if (c->lo == c->pos)
+    c->seed_gen = 0;
   c->gen = next_gen;
   return true;
 }
@@ -213,6 +216,8 @@ static inline bool df_cursor_mark_restore(DfCursor *c, uint32_t ring, int32_t po
   c->lo = (int32_t)lo;
   c->pos = pos;
   c->hi = pos;
+  if (c->lo == c->pos)
+    c->seed_gen = 0;
   c->gen = next_gen;
   return c->lo < c->pos;
 }

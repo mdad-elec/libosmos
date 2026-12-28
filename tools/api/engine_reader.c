@@ -85,7 +85,7 @@ static bool parse_tok_line(const char *s, long long *rid_out, int32_t *tok_out)
   return true;
 }
 
-static void run_line(Engine *e, Run *r, const char *what, const char *l, char pp_log[192])
+static void run_line(Engine *e, Run *r, const char *what, const char *l, char log_line[192])
 {
   if (r->done)
     return;
@@ -123,21 +123,53 @@ static void run_line(Engine *e, Run *r, const char *what, const char *l, char pp
     if (held < total) /* final PP (held >= total) emits no SSE progress comment; first T wakes the worker */
       pthread_cond_broadcast(&r->cv);
     pthread_mutex_unlock(&r->mu);
-    snprintf(pp_log, 192, "osmos-api: request %lld: a %u-token prompt, %u reused (%s), %u of %u read in %.1f s\n", rid,
+    snprintf(log_line, 192, "osmos-api: request %lld: a %u-token prompt, %u reused (%s), %u of %u read in %.1f s\n", rid,
              total, reused_c, via, computed, to_read, ms / 1e3);
   }
   else if (!strcmp(what, "DONE"))
   {
-    if (sscanf(l, "DONE %lld %lld %u %lf %lf %15s", &rid, &produced, &prompt, &pms, &dms, finish) == 6)
+    int pos = 0;
+    if (sscanf(l, "DONE %lld %lld %u %lf %lf %15s%n", &rid, &produced, &prompt, &pms, &dms, finish, &pos) == 6)
     {
+      uint64_t draft_acc = 0, draft_prop = 0;
+      const char *tail = l + pos;
+      while (*tail == ' ')
+        tail++;
+      if (*tail)
+      {
+        long long acc = -1, drafted = -1;
+        int end = 0;
+        if (sscanf(tail, "%lld %lld%n", &acc, &drafted, &end) != 2 || (tail[end] && tail[end] != ' ') || acc < 0 ||
+            drafted < 0 || acc > drafted)
+        {
+          engine_end_locked(e, r, "error", "malformed DONE line from engine");
+          return;
+        }
+        draft_acc = (uint64_t)acc, draft_prop = (uint64_t)drafted;
+      }
       pthread_mutex_lock(&r->mu);
       r->decode_ms = dms;
+      r->draft_accepted = draft_acc;
+      r->draft_proposed = draft_prop;
       if (!r->prompt_n)
         r->prompt_n = prompt;
       if (!r->pp_seq && isfinite(pms) && pms >= 0.0)
         r->prompt_ms = pms;
       pthread_mutex_unlock(&r->mu);
       engine_end_locked(e, r, finish, NULL);
+      if (draft_prop > 0 || (e->spec && produced > 0))
+      {
+        const double dsec = (dms > 0.0 && isfinite(dms)) ? dms / 1e3 : 0.0;
+        const double tok_s = dsec > 0.0 ? (double)produced / dsec : 0.0;
+        if (draft_prop > 0)
+          snprintf(log_line, 192,
+                   "osmos-api: request %lld: %lld tokens in %.1f s (%.1f tok/s), drafted %" PRIu64 "/%" PRIu64
+                   " accepted (%.0f%%)\n",
+                   rid, produced, dsec, tok_s, draft_acc, draft_prop, 100.0 * (double)draft_acc / (double)draft_prop);
+        else
+          snprintf(log_line, 192, "osmos-api: request %lld: %lld tokens in %.1f s (%.1f tok/s), drafted 0/0\n", rid,
+                   produced, dsec, tok_s);
+      }
     }
     else
       engine_end_locked(e, r, "error", "malformed DONE line from engine");

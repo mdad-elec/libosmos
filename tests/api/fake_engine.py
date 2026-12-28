@@ -48,6 +48,11 @@ def answer(rid, prompt_n):
     via = open(vp).read().strip() if os.path.exists(vp) else ("held" if reused > 0 else "none")
     cp = os.path.join(D, "chunks")
     chunks = int(open(cp).read()) if os.path.exists(cp) else 1
+    drp = os.path.join(D, "drafted")
+    draft_acc, draft_prop = (0, 0)
+    if os.path.exists(drp):
+        parts = open(drp).read().split()
+        draft_acc, draft_prop = int(parts[0]), int(parts[1])
     t0 = time.time()
     while time.time() - t0 < delay and not is_stopped(rid):
         time.sleep(0.01)
@@ -80,7 +85,7 @@ def answer(rid, prompt_n):
         time.sleep(pace)
     while finish == "hold" and not is_stopped(rid):
         time.sleep(0.01)
-    out(f"DONE {rid} {n} {prompt_n} 12.5 {n * 10.0} {'cancel' if finish == 'hold' else finish} 0 0 0 0 0")
+    out(f"DONE {rid} {n} {prompt_n} 12.5 {n * 10.0} {'cancel' if finish == 'hold' else finish} {draft_acc} {draft_prop} 0 0 0")
 
 
 def fnv(b):

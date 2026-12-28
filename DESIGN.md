@@ -10658,3 +10658,4 @@ Follow-up hardening and Strix Halo (`gfx1151`) optimization pass on top of PR #1
   - The merge with 16-byte loads: no faster (bound by the MALL).
   - F16 keys read straight to registers, no LDS: 172 VGPRs, window attention 40% slower at `S=4`.
   - Larger chunks would cut the partials' cost (a quarter of attention at 32K) but change the bits.
+- **DFlash2 deep-rollback fix (`include/osmos/q4x/dflash.h`):** `df_cursor_rewind` previously bumped `gen` and clamped `lo` against `hi - ring` without resetting `hi = pos` (unlike `df_cursor_mark_restore`). Because Muse-Glimmer sizes `swa_ring = window + max(max_tokens, 32)`, `max_tokens >= 16384` allowed in-place `LOC_ROLL` deeper than `df_ring`, leaving `hi` pinned at the abandoned tail so every later `df_cursor_seed` with `to <= old_hi - ring` clamped `lo == pos` (`nctx = 0` until reload). Resetting `hi = pos` after clamping `lo` restores `lo <= pos == hi` across all cursor transitions.

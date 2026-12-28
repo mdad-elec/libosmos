@@ -49,6 +49,7 @@ typedef struct Config
   double npu_share;
   unsigned max_context, parallel;
   unsigned max_tokens;
+  bool max_tokens_set, prefill_step_set;
   unsigned max_body_mb; /* optional request body cap in MiB (1..128; 0: default 32 MiB) */
   unsigned kv_tokens;
   double kv_gb;

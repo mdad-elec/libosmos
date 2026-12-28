@@ -589,6 +589,8 @@ static void test_cli(void)
   assert(serve_cli_parse((int)(sizeof ok5 / sizeof *ok5), ok5, &a, err) && a.int4_dense && !a.int4 && !a.sf.shared);
   char *ok6[] = {"osmos-serve", "--model", "/tmp/m.gguf", "--slot-shared"};
   assert(serve_cli_parse((int)(sizeof ok6 / sizeof *ok6), ok6, &a, err) && a.sf.shared);
+  char *ok7[] = {"osmos-serve", "--model", "/tmp/m.gguf", "--prefill-step=16k"};
+  assert(serve_cli_parse((int)(sizeof ok7 / sizeof *ok7), ok7, &a, err) && a.max_tokens == 16384);
   assert(w4a4_mat_bytes(16, 32) == W4A4_SUBTILE_BYTES && w4a4_mat_bytes(6656, 19968) == (6656ull / 16) * (19968ull / 32) * 288ull);
   assert(w4a4_mat_bytes(15, 32) == 0 && w4a4_mat_bytes(16, 48) == 0 && w4a4_mat_bytes(0, 32) == 0);
   assert(w4a4_act_q_bytes(4, 96) == 4 * 48 && w4a4_act_sx_bytes(4, 96) == 4 * 3 * sizeof(float));
@@ -616,6 +618,7 @@ static void test_cli(void)
       {"osmos-serve", "--model", "/tmp/m.gguf", "--int4-dense", "--no-int8", NULL},
       {"osmos-serve", "--model", "/tmp/m.gguf", "--int4", "--int4-dense", NULL},
       {"osmos-serve", "--model", "/tmp/m.gguf", "--stream-ngram", "--no-stream-ngram", NULL},
+      {"osmos-serve", "--model", "/tmp/m.gguf", "--prefill-step", "4096", "--max-tokens", "4096", NULL},
   };
   for (size_t i = 0; i < sizeof bad_cases / sizeof *bad_cases; i++)
   {
