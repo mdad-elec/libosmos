@@ -5,12 +5,6 @@
    - 16-lane fmaf accumulation + exact 16-lane XOR reduction tree ((0+8)+(4+12)) + ...
    - Exact lane_swiglu + cpu_q8_round into L1-packed h_lo/h_hi/h_sum8/h_d with 1 spinning barrier. */
 #define _GNU_SOURCE
-#if defined(__x86_64__) || defined(_M_X64)
-#include <immintrin.h>
-static inline void cpu_pause(void) { _mm_pause(); }
-#else
-static inline void cpu_pause(void) { sched_yield(); }
-#endif
 #include <pthread.h>
 #include <sched.h>
 #include <stdbool.h>
@@ -19,6 +13,12 @@ static inline void cpu_pause(void) { sched_yield(); }
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+static inline void cpu_pause(void) { _mm_pause(); }
+#else
+static inline void cpu_pause(void) { sched_yield(); }
+#endif
 
 #include "cuda_hy4_cpu_q4_128.h"
 #include "lane.h"
