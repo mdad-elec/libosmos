@@ -212,6 +212,8 @@ void test_gate_up_same_bits(uint32_t cols) {
     }
     CHECK(!fq4_gate_up_swiglu(&gp.m, &uw.m, R, cols, &in.a, n, &op.a, nullptr));
     CHECK(!fq4_gate_up_swiglu(&gw.m, &up.m, R, cols, &in.a, n, &op.a, nullptr));
+    const Fq4Mat bad_up = {up.m.w, 255u};
+    CHECK(!fq4_gate_up_swiglu(&gp.m, &bad_up, R, cols, &in.a, n, &op.a, nullptr));
   }
 }
 
@@ -264,6 +266,13 @@ int main() {
   Dev<uint8_t> src(h), dst(fq4_mat_bytes(0u, 32, 512));
   const Fq4Mat packed_bad = {dst.p, 120u};
   CHECK(!fq4_repack_q4k(src.p, 32, 512, &packed_bad, nullptr));
+  Dev<int8_t> aq(512);
+  Dev<float> sx(16), xs(2), y(32);
+  const Fq4Act act = {aq.p, sx.p, xs.p, 512u, 1u, nullptr};
+  CHECK(!fq4_mat(&packed_bad, 32, 512, &act, 1, y.p, 32, nullptr));
+  const Fq4Mat wide_ok = {dst.p, 0u};
+  CHECK(!fq4_gate_up_swiglu(&packed_bad, &packed_bad, 512, 512, &act, 1, &act, nullptr));
+  CHECK(!fq4_gate_up_swiglu(&wide_ok, &packed_bad, 512, 512, &act, 1, &act, nullptr));
 #else
   test_what_does_not_fit_stays_wide();
   for (uint32_t cols : {512u, 1024u, 6656u}) test_mat_same_bits(cols);

@@ -56,17 +56,17 @@ __device__ inline bool packs(float d, float dm) {
          ey - ex + kRatioBias < (1u << kExpBits);
 }
 
-// eight rows' scales as they load, and as the block's end needs them: the packed word waits in d's register
+// eight rows' scales as they load, and as the block's end needs them: raw words avoid float/sNaN punning on packed
 struct Scales8 {
-  float4 d0, d1, dm0, dm1;
+  uint4 d0, d1, dm0, dm1;
 };
 
 template <bool PACKED>
 __device__ inline Scales8 load8(const uint8_t* blk, uint32_t b, uint32_t hf) {
-  const float4* p = (const float4*) (blk + Layout<PACKED>::scales(b) + hf * 32u);
+  const uint4* p = (const uint4*) (blk + Layout<PACKED>::scales(b) + hf * 32u);
   Scales8 s = {p[0], p[1], {}, {}};
   if constexpr (!PACKED) {
-    const float4* q = (const float4*) (blk + Layout<PACKED>::scales(b) + kDmOff + hf * 32u);
+    const uint4* q = (const uint4*) (blk + Layout<PACKED>::scales(b) + kDmOff + hf * 32u);
     s.dm0 = q[0], s.dm1 = q[1];
   }
   return s;
@@ -74,32 +74,42 @@ __device__ inline Scales8 load8(const uint8_t* blk, uint32_t b, uint32_t hf) {
 
 template <bool PACKED>
 __device__ inline void finish8(const Scales8& s, uint32_t base, float (&d)[8], float (&dm)[8]) {
-  const float a[8] = {s.d0.x, s.d0.y, s.d0.z, s.d0.w, s.d1.x, s.d1.y, s.d1.z, s.d1.w};
-  const float m[8] = {s.dm0.x, s.dm0.y, s.dm0.z, s.dm0.w, s.dm1.x, s.dm1.y, s.dm1.z, s.dm1.w};
+  const uint32_t a[8] = {s.d0.x, s.d0.y, s.d0.z, s.d0.w, s.d1.x, s.d1.y, s.d1.z, s.d1.w};
+  if constexpr (PACKED) {
 #pragma unroll
-  for (int j = 0; j < 8; j++) {
-    if constexpr (PACKED)
-      unpack(__float_as_uint(a[j]), base, d[j], dm[j]);
-    else
-      d[j] = a[j], dm[j] = m[j];
+    for (int j = 0; j < 8; j++) unpack(a[j], base, d[j], dm[j]);
+  } else {
+    const uint32_t m[8] = {s.dm0.x, s.dm0.y, s.dm0.z, s.dm0.w, s.dm1.x, s.dm1.y, s.dm1.z, s.dm1.w};
+#pragma unroll
+    for (int j = 0; j < 8; j++) d[j] = __uint_as_float(a[j]), dm[j] = __uint_as_float(m[j]);
   }
 }
 
 // one row's
+struct RawScale {
+  uint32_t d, dm;
+};
+
 struct Scale {
   float d, dm;
 };
 
 template <bool PACKED>
-__device__ inline Scale load1(const uint8_t* blk, uint32_t b, uint32_t r) {
+__device__ inline RawScale load1(const uint8_t* blk, uint32_t b, uint32_t r) {
   const uint8_t* p = blk + Layout<PACKED>::scales(b) + ((r & 1u) * 8u + (r >> 1)) * 4u;
-  return {*(const float*) p, PACKED ? 0.0f : *(const float*) (p + kDmOff)};
+  uint32_t dm = 0u;
+  if constexpr (!PACKED) dm = *(const uint32_t*) (p + kDmOff);
+  return {*(const uint32_t*) p, dm};
 }
 
 template <bool PACKED>
-__device__ inline Scale finish1(Scale s, uint32_t base) {
-  if constexpr (PACKED) unpack(__float_as_uint(s.d), base, s.d, s.dm);
-  return s;
+__device__ inline Scale finish1(RawScale s, uint32_t base) {
+  Scale out;
+  if constexpr (PACKED)
+    unpack(s.d, base, out.d, out.dm);
+  else
+    out = {__uint_as_float(s.d), __uint_as_float(s.dm)};
+  return out;
 }
 
 }  // namespace fq4

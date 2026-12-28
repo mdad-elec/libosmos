@@ -3641,7 +3641,9 @@ extern "C" bool fq4_gate_up_swiglu(const Fq4Mat* gate, const Fq4Mat* up, uint32_
       !out_act->sx || !out_act->xsum || !n || !rows || !cols || rows % kGroup || cols % kGroup || in_act->cols != cols ||
       out_act->cols != rows || n > in_act->cap_rows || n > out_act->cap_rows)
     return false;
-  if (!gate->w || !up->w || !gate->base != !up->base || !base_ok(gate->base, cols / kGroup)) return false;
+  if (!gate->w || !up->w || !gate->base != !up->base || !base_ok(gate->base, cols / kGroup) ||
+      !base_ok(up->base, cols / kGroup))
+    return false;
   const uint32_t ob = rows / kGroup;
 #if defined(__CUDACC__)
   const void *wg = gate->w, *wu = up->w;

@@ -9,7 +9,8 @@ namespace attn_mg16 {
 constexpr uint32_t kOneLoaders = 4u;  // a lane: a quarter of a row's dims, 8 rows of K or V a wave
 constexpr uint32_t kOneThreads = (kOneLoaders + 2u) * 32u;
 constexpr uint32_t kOneQ41Steps = 4u, kOneF16Steps = 2u;  // a burst's steps: measured, deeper ones no faster
-static_assert(kOneQ41Steps * kStep <= kSmallChunk, "a burst stays in a page");
+static_assert(kSmallChunk % (kOneQ41Steps * kStep) == 0 && kSmallChunk % (kOneF16Steps * kStep) == 0,
+              "a burst stays in a page");
 
 // LDS alone ordered: __syncthreads would also wait for the loaders' bursts in flight
 __device__ inline void one_sync() {
