@@ -4,13 +4,26 @@
 
 Resolves [#186](https://github.com/mrsirg97-rgb/libosmos/issues/186) (thanks to `@contrapuntal` for reporting the `tool_choice` / `response_format` gaps and capability-discovery need, and `@SirGettinSick` for auditing the API gates and proposing the `/v1/models` `osmos.capabilities` shape) cleanly, generally, and deterministically across **all 9 supported model families** (`hy_v4_flash`, `qwen4exp` Qwen3.8/Qwen4, `lfm3`, `deepseek41`, `minicpm5_moe`, `mistral5`, `inkling2`/`inkling2_loop`, `muse-glimmer`) on both OpenAI `/v1/chat/completions` and Anthropic `/v1/messages`, with **0-byte / 0-ms overhead on unconstrained runs** and **100% 0-ULP bit-exact parity** (`plain == drafted`, `S=1 == S=4`) under speculative decoding (DFly2.1, DFlash2, inline MTP, DSpark).
 
+### What changes when you upgrade
+
+Chat without tools, and tools under `tool_choice: "auto"` with no `strict`, build no grammar: they run as in 0.38.6. Most of the rest was an HTTP 400 there (forced calls, `response_format` outside DeepSeek and Muse, structured outputs on `/v1/messages`). These requests were accepted before and now behave differently:
+
+| Request | 0.38.6 | 0.39.0 |
+|---|---|---|
+| A tool with `strict: true` | the flag was ignored | its schema is enforced; one that can't be held is a 400 naming why |
+| `parallel_tool_calls: false`, Anthropic `disable_parallel_tool_use: true` | accepted, not enforced | at most one call |
+| `response_format` on DeepSeek and Muse | only told to the model in its prompt | enforced; one that can't be held is a 400 with `strict: true`, else JSON of the schema's type |
+| Anthropic `tool_choice: none` | the tools were left out of the prompt | they stay in it, and a call is blocked |
+
+Some clients set `strict: true` on their own. If one starts to get a 400, the message names the keyword (`multipleOf`, for one): take it out of the tool's schema, or send the tool without `strict`.
+
 ### Byte-Level CFG Engine & Fail-Closed JSON Schema Compiler (`include/osmos/text/{grammar.h,schema_grammar.h}`, `src/text/{grammar*.c,grammar_impl.h,schema_*.c,schema*_impl.h}`)
 
 - **Zero-dependency byte-level CFG engine (`src/text/grammar{,_expand,_text,_dfa,_lits,_ir,_codec,_trie,_mask}.c`):**
   - Canonical tail-call-optimized stack-set engine (`GRAM_MAX_STACKS`, `GRAM_MAX_DEPTH`) with exact RFC 3629 UTF-8 byte automaton, KMP `GRAM_FORBID_STAR` substring exclusion, `GRAM_UNTIL_TOK`, trigger-wait (`GRAM_TRIG_AFTER_SEQ`) for prompt-opened thinking blocks, and `GRAM_MODE_BAN` for O(1) token/prefix banning.
   - Compressed Radix (Patricia) `VocabTrie` built lazily on the first constrained request, paired with precomputed exact fast-accept bitsets (`bs_all_utf8`, `bs_no_lt`, `bs_json_str`), trie-pruned DFS, and an exact-verified direct-mapped `GramMaskCache`.
   - Deterministic little-endian binary & strict RFC 4648 base64 codec (`grammar_ir_encode_b64` / `grammar_ir_decode_b64`) with bounded header/size validation and left-recursion rejection.
-- **Fail-closed JSON Schema → CFG compiler (`src/text/schema_{grammar,prim,merge,struct,object,key,param,int,num,regex,regex_parse}.c`):**
+- **Fail-closed JSON Schema → CFG compiler (`src/text/schema_{grammar,prim,merge,struct,object,key,param,num,regex,regex_parse}.c`):**
   - Supports `object` (canonical declared property order with `O(N)` 2-state suffix chain, `required`, `additionalProperties` bool/schema), `array` (`items`, Draft 2020-12 `prefixItems`, Draft-07 tuple `items`, `minItems`, `maxItems`), `string` (`minLength`, `maxLength`, regular-language `pattern`, standard `format`: `date`, `time`, `date-time`, `uuid`, `email`, `ipv4`, `uri`, `hostname`), exact decimal `integer` and floating-point `number` ranges (`minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`), `boolean`, `null`, type arrays, `const`, `enum`, `anyOf`, `oneOf`, `allOf` intersection/merging, and local RFC 6901 `$ref` (`$defs`/`definitions`, including recursive schemas).
   - Ignores descriptive metadata (`title`, `description`, `default`, `examples`, `$schema`, `$id`, `$comment`, `deprecated`, `readOnly`, `writeOnly`) and fails closed with HTTP 400 naming any unsupported keyword (`not`, `if`/`then`/`else`, lookaround/backref regex, external `$ref`, etc.).
 
@@ -42,7 +55,7 @@ Resolves [#186](https://github.com/mrsirg97-rgb/libosmos/issues/186) (thanks to 
 ### Verification
 
 - **Host C, ASan/UBSan/LSan & TSan (`make tests`, `make asan`, `make tsan`):** All host unit & safety tests pass with `-Wall -Wextra -Werror`, zero leaks, zero UB, and zero data races — including new `test_grammar`, `test_schema_grammar`, `test_dialect_grammar` (all 9 model families through their real parsers), expanded `test_gen`, `test_serve_safety` (including `GRAMMAR` protocol, draft-trim, and `VocabSource` tests), and `test_api_safety`.
-- **GPU & API Integration Suites (Strix Halo `gfx1151`):** `bin/gpu/test_argmax_gpu`, `bin/gpu/test_sample_mask_gpu` (added to `CUDA_TESTS` in `cuda.mk`), and `make api-test` (293/293 pass, 29 skipped for uninstalled Qwen3.8 shard) all pass.
+- **GPU & API Integration Suites (Strix Halo `gfx1151`):** `bin/gpu/test_argmax_gpu`, `bin/gpu/test_sample_mask_gpu` (added to `CUDA_TESTS` in `cuda.mk`), and `make api-test` (295 run, 28 skipped for shards not installed) all pass.
 - **Live Strix Halo GPU E2E (`bin/osmos-api` + `bin/osmos-serve`):** Verified across **Hy4.1-Flash-INT4** (DFly2.1 + plain: `osmos.capabilities`, `tool_choice=required`/`none`/named `strict: true`, `parallel_tool_calls=false`, KV prefix reuse `283/284` across `auto → none`, `json_object` & `json_schema` greedy + sampled + `reasoning_budget_tokens`, `S=4` 4/4 bit-exact match to `S=1`, Anthropic `/v1/messages` `output_config.format` + `strict` tool, fail-closed 400 on `not`, **0-ULP `plain == DFly2.1`**), **Muse-Glimmer-1.5-30B-INT4** (**0-ULP `plain == DFlash2`**), **Qwen4-35B-A3B-Q4_K_M** (**0-ULP `plain == MTP`**), and **NemoChonk-Nano-95B** (**0-ULP `plain == MTP`** on both `reasoning_effort: none` and `reasoning_effort: low + reasoning_budget_tokens: 32`).
 
 ## [0.38.7]: Muse-Glimmer-1.5 Decode Pass on Strix Halo (Plain `+4%` at 2K, `+8%` at 61K, 0-ULP)
