@@ -24,7 +24,7 @@ extern "C" {
 
 namespace {
 
-constexpr uint32_t kBlk = 144, kCanary = 0x5AA53CC3u;
+constexpr uint32_t kBlk = 144;
 constexpr int kExpLo = -14, kExpSpan = 8;     // d's binades, from f16's smallest
 constexpr int kRatioLo = -2, kRatioHi = 5;     // dm's over d's
 std::mt19937 rng(20261227);
@@ -85,11 +85,6 @@ struct Dev {
   }
 };
 
-template <class T>
-bool same(const std::vector<T>& a, const std::vector<T>& b) {
-  return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(T)) == 0;
-}
-
 uint32_t base_of(const std::vector<uint8_t>& q4k, uint32_t rows, uint32_t cols) {
   Dev<uint8_t> src(q4k);
   Dev<Fq4Scan> scan(std::vector<Fq4Scan>{FQ4_SCAN_INIT});
@@ -97,6 +92,14 @@ uint32_t base_of(const std::vector<uint8_t>& q4k, uint32_t rows, uint32_t cols) 
   const Fq4Scan got = scan.get()[0];
   CHECK(got.uniform == 1);
   return fq4_pack_base(&got, cols);
+}
+
+#if !defined(__CUDACC__)
+constexpr uint32_t kCanary = 0x5AA53CC3u;
+
+template <class T>
+bool same(const std::vector<T>& a, const std::vector<T>& b) {
+  return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(T)) == 0;
 }
 
 // a matrix in one layout, its bytes followed by a line the repack must leave alone
@@ -237,7 +240,12 @@ void test_what_does_not_fit_stays_wide() {
   Dev<uint8_t> src(h), dst(h.size());
   const Fq4Mat odd = {dst.p, 127u - 8u};
   CHECK(!fq4_repack_q4k(src.p, R * 2, C / 2, &odd, nullptr));
+  const Fq4Scan unscanned = FQ4_SCAN_INIT;
+  CHECK(fq4_pack_base(&unscanned, C) == 0u && fq4_pack_base(&unscanned, 0u) == 0u);
+  const Fq4Mat high_base = {dst.p, 255u};
+  CHECK(!fq4_repack_q4k(src.p, R, C, &high_base, nullptr));
 }
+#endif
 
 }  // namespace
 
@@ -249,7 +257,13 @@ int main() {
     return 77;
   }
 #if defined(__CUDACC__)
-  CHECK(base_of(random_q4k(32, 512), 32, 512) == 0u);
+  const std::vector<uint8_t> h = random_q4k(32, 512);
+  CHECK(base_of(h, 32, 512) == 0u);
+  const Fq4Scan unscanned = FQ4_SCAN_INIT;
+  CHECK(fq4_pack_base(&unscanned, 512u) == 0u);
+  Dev<uint8_t> src(h), dst(fq4_mat_bytes(0u, 32, 512));
+  const Fq4Mat packed_bad = {dst.p, 120u};
+  CHECK(!fq4_repack_q4k(src.p, 32, 512, &packed_bad, nullptr));
 #else
   test_what_does_not_fit_stays_wide();
   for (uint32_t cols : {512u, 1024u, 6656u}) test_mat_same_bits(cols);

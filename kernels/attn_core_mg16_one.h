@@ -52,11 +52,12 @@ struct OneLoader {
 #pragma unroll
     for (uint32_t s = 0; s < kSteps; s++) {
       const uint32_t off = s * kStep + r, key = kb + off;
-      const uint32_t* p = (const uint32_t*) (src + (SWA ? (uint64_t) (key % ring_slots) : base + off) * row);
       const bool seen = key >= sp.lo && key < sp.hi;
 #pragma unroll
       for (uint32_t i = 0; i < kWords; i++) b.w[s][i] = 0u;
       if (seen) {
+        const uint64_t row_idx = SWA ? phys_row(key, ring_slots, nullptr, 0u) : base + off;
+        const uint32_t* p = (const uint32_t*) (src + row_idx * row);
 #pragma unroll
         for (uint32_t i = 0; i < kWords; i++) b.w[s][i] = p[i];
       }

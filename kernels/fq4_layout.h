@@ -1,5 +1,7 @@
 // Where an FQ4 block's nibbles and scales are, in the wide and the packed layout (osmos/gpu/fq4.h).
 #pragma once
+#include <hip/hip_runtime.h>
+
 #include <cstdint>
 
 extern "C" {

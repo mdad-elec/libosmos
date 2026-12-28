@@ -1257,7 +1257,7 @@ __global__ __launch_bounds__(256) void fq4_gate_up_swiglu_split(
         sc = fq4::load8<PACKED>(wp + blk_off, b, hf);
       }
       float dv[8], dmv[8];
-        fq4::finish8<PACKED>(sc, base, dv, dmv);
+      fq4::finish8<PACKED>(sc, base, dv, dmv);
       float xsum_v[RN];
 #pragma unroll
       for (int rn = 0; rn < RN; rn++) xsum_v[rn] = sh.k.sXs[cur][(uint32_t) rn * kTile + lr];
@@ -3388,7 +3388,7 @@ constexpr bool kPacks = false;  // CUDA's own kernels read the wide layout
 constexpr bool kPacks = true;
 #endif
 
-static bool base_ok(uint32_t base, uint32_t nb) { return !base || (kPacks && nb % 2u == 0u); }
+static bool base_ok(uint32_t base, uint32_t nb) { return !base || (kPacks && base < 255u && nb % 2u == 0u); }
 
 template <class F>
 static auto with_layout(uint32_t base, F&& f) {
@@ -3487,7 +3487,9 @@ extern "C" bool fq4_scan_q4k(const void* q4k, uint32_t rows, uint32_t cols, Fq4S
 }
 
 extern "C" uint32_t fq4_pack_base(const Fq4Scan* scan, uint32_t cols) {
-  if (!scan || !scan->uniform || !scan->packs || !base_ok(scan->e_min, cols / kGroup)) return 0u;
+  if (!scan || !scan->uniform || !scan->packs || !cols || cols % kGroup || !scan->e_min || scan->e_min > scan->e_max ||
+      scan->e_max >= 255u || !base_ok(scan->e_min, cols / kGroup))
+    return 0u;
   return scan->e_max - scan->e_min < (1u << fq4::kExpBits) ? scan->e_min : 0u;
 }
 

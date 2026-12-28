@@ -151,6 +151,53 @@ void run_case(const Case& c) {
   std::printf("  %s: %u positions exact\n", c.name, n);
 }
 
+// windowed attention on an unringed linear cache (slots == 0) against a ring wider than every position
+void test_linear_swa() {
+  const std::vector<uint32_t> pos = {0, 15, 127, 2047, 2048, 2111, 2176};
+  const uint32_t rows = 2240u, ring = 4096u;
+  AttnCoreDesc d_lin{}, d_ring{};
+  d_lin.heads = kHeads, d_lin.kv_heads = kKvHeads, d_lin.dk = d_lin.dv = kDim;
+  d_lin.k_rows = d_lin.v_rows = ATTN_ROWS_F16, d_lin.window = kWindow, d_lin.slots = 0u, d_lin.page_size = 0u;
+  d_lin.scaling = 1.0f / std::sqrt((float) kDim), d_lin.term = ATTN_TERM_NONE, d_lin.sink = ATTN_SINK_NONE;
+  d_lin.gate = ATTN_GATE_VALUE, d_lin.block = ATTN_BLOCK_HEADS, d_lin.unit = ATTN_UNIT_HEADS;
+  d_lin.max_tokens = kStepTokens, d_lin.max_keys = ring;
+  d_ring = d_lin, d_ring.slots = ring;
+  Buf scr_lin(attn_core_scratch(&d_lin)), scr_ring(attn_core_scratch(&d_ring));
+  char err[OSMOS_ERR] = "";
+  AttnCore* lin = attn_core_create(&d_lin, scr_lin.p, scr_lin.bytes, err);
+  AttnCore* ref = attn_core_create(&d_ring, scr_ring.p, scr_ring.bytes, err);
+  CHECK(lin && ref);
+
+  const std::vector<uint8_t> hk = cache_rows(ATTN_ROWS_F16, rows, 21), hv = cache_rows(ATTN_ROWS_F16, rows, 22);
+  Buf k(hk.size()), v(hv.size());
+  k.put(hk.data()), v.put(hv.data());
+  std::mt19937 g(23);
+  std::vector<float> hq(kGroup * kRow), hg(kGroup * kRow);
+  for (float& x : hq) x = 2.0f * ((float) (g() & 0xFFFFu) / 32768.0f - 1.0f);
+  for (float& x : hg) x = 3.0f * ((float) (g() & 0xFFFFu) / 32768.0f - 1.0f);
+  Buf q(hq.size() * 4), gate(hg.size() * 4), out_lin(kRow * 4), out_grp(kGroup * kRow * 4);
+  q.put(hq.data()), gate.put(hg.data());
+
+  for (uint32_t p : pos) {
+    const uint32_t at = p % kGroup;
+    AttnStep sr{};
+    sr.q = (const float*) q.p, sr.n_tok = kGroup, sr.pos0 = p - at;
+    sr.keys.k = k.p, sr.keys.v = v.p, sr.keys.n_keys = p - at + kGroup;
+    sr.gate = (const float*) gate.p, sr.out = (float*) out_grp.p;
+    CHECK(attn_core_run(ref, &sr, nullptr));
+    AttnStep sl{};
+    sl.q = (const float*) q.p + at * kRow, sl.n_tok = 1, sl.pos0 = p;
+    sl.keys.k = k.p, sl.keys.v = v.p, sl.keys.n_keys = p + 1u;
+    sl.gate = (const float*) gate.p + at * kRow, sl.out = (float*) out_lin.p;
+    CHECK(attn_core_run(lin, &sl, nullptr));
+    CHECK(hipDeviceSynchronize() == hipSuccess);
+    const std::vector<float> got = out_lin.get<float>(), grp = out_grp.get<float>();
+    CHECK(!std::memcmp(got.data(), &grp[at * kRow], kRow * 4));
+  }
+  attn_core_destroy(ref), attn_core_destroy(lin);
+  std::printf("  window F16, linear (slots=0): %zu positions exact\n", pos.size());
+}
+
 }  // namespace
 
 int main() {
@@ -168,6 +215,7 @@ int main() {
   run_case({"window F16", ATTN_ROWS_F16, ATTN_GATE_VALUE, true, ring});
   run_case({"window F16, head gate", ATTN_ROWS_F16, ATTN_GATE_HEAD, true, near});
   run_case({"window Q4_1", ATTN_ROWS_Q4_1, ATTN_GATE_VALUE, true, ring});
+  test_linear_swa();
   std::printf("test_mg_attn_one_gpu ok\n");
   return 0;
 }

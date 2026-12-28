@@ -8,7 +8,8 @@
 static bool scan_one(MgForward *f, MgFq4Want *w, Fq4Scan *host, Fq4Scan *dev, char *err)
 {
   w->uniform = false, w->base = 0u;
-  if (!w->t || !w->src || w->t->type != QTYPE_Q4_K || (w->rows % FQ4_TILE_ROWS) || (w->cols % FQ4_GROUP))
+  if (!w->t || !w->src || w->t->type != QTYPE_Q4_K || !w->rows || !w->cols || (w->rows % FQ4_TILE_ROWS) ||
+      (w->cols % FQ4_GROUP))
     return true;
   *host = FQ4_SCAN_INIT;
   if (!fq4_scan_q4k(w->src, w->rows, w->cols, dev, f->st) || !gpu_stream_drain(f->st))
