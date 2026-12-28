@@ -10644,3 +10644,17 @@ Follow-up hardening and Strix Halo (`gfx1151`) optimization pass on top of PR #1
     - Tests: `test_m5_head_mm_gpu` compares 1 to 24 rows with `mm_tokens`: winners at the bound's edge, ties, and a head its copy holds exactly, where x's rounding alone decides. It fails without the f16 allowance, without the small-x constant, with a radius a tenth short, with the parts reversed, with the margin ignored and with a tile's rows misplaced. `test_q4x_safety_gpu` compares a deferred row with `q4x_mat`'s.
     - The `Q4_0` draft head has one kernel too, `mm_tokens`: `98,304 x 2,048` takes `0.494 ms` at 1 row (`mv_strided` `0.479`), `0.517` at 8 (`0.682`) and `0.537` at 16 (`1.127`). `test_mtp_q4x_gpu` drafts 9 and 16 sequences together against each alone, under the floors alone (the cost rule's depth depends on the lane count by design).
     - A hash check must run at `FIT_BUDGET_NOW`: at a fixed 60 GiB budget the screened head was not built, and the check compared the old path with itself.
+
+### v0.38.7: Muse-Glimmer-1.5 decode pass (Strix Halo `gfx1151`, 0-ULP)
+
+- **Where the ceiling is:** memory sustains 222-224 GB/s here. A plain token at short context takes 65.4 ms, about 65 of it reading weights; a verify of 16 tokens takes 67.4 ms. A steady draft round takes 11.6 ms, 9.6 of it reading (its first after a server starts takes 43 ms, once). What is left in drafted decode is acceptance, not kernels.
+- **FQ4's packed word:** `s = mant(d) | (exp(d) - base) << 10 | mant(dm) << 13 | (exp(dm) - exp(d) + 2) << 29`, `base` the matrix's lowest exponent of `d`. It needs an even number of blocks a row, `d` within 8 binades and `dm / d` within -2..5 binades; `fq4_scan_q4k` checks every block at load. gate and up share a layout (one kernel reads both). `fq4_pack_base` is 0 on CUDA.
+- **One-token attention:** a workgroup is 6 waves: 4 load and unpack, 1 scores, 1 sums. The loaders' barrier orders LDS alone (`one_sync`): `__syncthreads` also waits for loads in flight, which would undo the prefetch. V's loaders run a stage behind K's, so two buffers of values serve instead of three (LDS bounds how many workgroups are resident, which is what several streams need).
+- **Benches that misled:** one layer's matrices in a loop sit in the 32 MB MALL and flatter a smaller layout; rotate real layers. One-token attention's latency shows only where long chunks set the time: 64K took nearly what 128K did.
+- **Tried and rejected:**
+  - Verify and prefill attention as the same pipeline: slower at 16 tokens (global 64K 7.0 -> 9.7 ms, 13 layers).
+  - K and V shared by 32 queries: 6-8% at 32K, flat or slower at 64K and 262K.
+  - A larger partials cap than 1,920 chunks: up to 10% at 128K but noisy, slower at 4K-16K (partials leave the MALL).
+  - The merge with 16-byte loads: no faster (bound by the MALL).
+  - F16 keys read straight to registers, no LDS: 172 VGPRs, window attention 40% slower at `S=4`.
+  - Larger chunks would cut the partials' cost (a quarter of attention at 32K) but change the bits.

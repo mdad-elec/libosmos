@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.38.7]: Muse-Glimmer-1.5 Decode Pass on Strix Halo (Plain `+4%` at 2K, `+8%` at 61K, 0-ULP)
+
+Two kernel changes for `muse-glimmer-1.5` on AMD Strix Halo (`gfx1151`). Every token hash is `v0.38.5`'s, plain and drafted. CUDA keeps its FQ4 layout and its attention kernels.
+
+### FQ4's Scales in One Word (`include/osmos/gpu/fq4.h`, `kernels/{fq4.hip,fq4_layout.h,port.h}`, `src/mg/hip_mg_fq4.c`)
+
+- **Packed layout:** a block's `d` and `dm` share one `uint32` (their exact bits, exponents against the matrix's lowest), so a 16 x 512 tile pair takes 4,224 bytes instead of 4,352: 3% fewer bytes read a token. Each matrix is scanned at load and packed only when nothing is lost (412 of Muse's 417); the others keep the wide layout. A matrix is now an `Fq4Mat` handle (`w`, `base`), `base` 0 the wide one.
+- **One-token matrices on the verify kernel:** the separate `fq4_sudot4_kernel` could not keep up with memory and is gone. The integer-to-float step starts the matrix unit's sum at the bits of `1.5 x 2^23` and subtracts, the same bits for less work.
+
+### One-Token Attention as a Pipeline (`kernels/{attn_core_mg16.h,attn_core_mg16_one.h}`)
+
+- The `M=1` kernel waited on DRAM for each 16 keys, then unpacked, scored and summed them in turn. Now loader waves fetch bursts ahead and unpack, one wave takes `q . k` and the softmax, another `p . v` a step behind. Each sum's order is unchanged, so are its bits.
+- 13 global layers (`Q4_1`): 8K `1.10 -> 0.58 ms`, 64K `4.58 -> 2.1 ms` a token. 39 window layers: `0.96 -> 0.77 ms`. 135 VGPRs (217-242 before), 0 spills.
+
+### Verification
+
+- **A/B (`v0.38.5 -> v0.38.7`, 2,048-token prompts, two rounds in opposite order, every hash the same):**
+
+  | Streams | plain tok/s | drafted tok/s |
+  | --- | ---: | ---: |
+  | `S=1` | 14.6 -> **15.2** | 69.9 -> **71.6** |
+  | `S=2` | 29.7 -> **30.1** | 111.5 -> **113.9** |
+  | `S=4` | 57.4 -> **58.4** | 188.8 -> **189.4** |
+  | `S=8` | 108.1 -> **110.5** | 281.5 -> 280.8 |
+  | `S=1`, 61K prompt (one run) | 13.7 -> **14.8** | |
+
+- **Known cost:** four plain streams at 2K are 0.3% slower with the attention pipeline than without it (58.2 -> 58.0 tok/s): their window chunks outnumber the workgroups LDS holds at once. Four at 8K gain 0.4%.
+- **New tests:** `test_fq4_packed_gpu` (the packed layout against the wide one) and `test_mg_attn_one_gpu` (one token against the 16-token group, bit for bit, at step, burst, page, tier and ring edges past 128K keys), both checked with planted bugs.
+
 ## [0.38.6]: CUDA / Blackwell & Shared Qwen4 Optimization Pass — DeepSeek V4.1 (`+40–85%`), Hy4.1-Flash (`+88%` S=1 DFly2.1, `333 tok/s` S=8), NemoChonk Nano (`+10.4%` PP, `+4–8%` Decode), Qwen4 (`11.8K` PP, `+14–19%` Decode) & `-250` Kernel Spills
 
 Major **CUDA / Blackwell (`sm_120`)** optimization and spill-elimination release targeting **DeepSeek V4.1 (`ds4`)**, **Hy4.1-flash-INT4 (`hy4`)**, **NemoChonk-Nano-95B (`m5`)**, **Qwen4 (`q4x`)**, and VRAM expert loading, plus a **shared AMD+CUDA Qwen4 (`q4x`) optimization pass** (deferred `Q4_0`-screened LM head, shared `Q4_0` MTP/DFlash2 draft head, 2-GPU return-bounce elision, fused `E <= 512` routing, and W4A4/attention batching). All CUDA-only paths remain strictly guarded (`__CUDACC__`, `osmos_cuda`, `OSMOS_CUDA_UNROLL`, `!__HIP_PLATFORM_AMD__`, or `cuda.mk`-only units); **100% 0-ULP bit-exact parity** (`plain == drafted`, `S=1 == S=4 == S=8`, `1×GPU == 2×GPU`), **0 leaked GPU bytes**, and **`-250` fewer spilling CUDA kernels** (`443 → 193`, `0` new spills; only `131` real spills outside `62` untouched Payne-Hanek `cosf`/`sinf` cold paths).
