@@ -270,8 +270,9 @@ struct Q4xForward
   const void **exp_tab;         /* every expert resident: their addresses' device table [layer][tensor][expert] */
   const void **h_tab;           /* host mirror of exp_tab (whole, or Tier-0 VRAM pointers when streamed) */
   const void **mtp_exp_tab;     /* MTP head's experts' device table [tensor][expert] (for route_tok + q8_experts) */
-  void *mtp_head;               /* optional Q4_0 shortlist draft-only lm_head (NULL: use w->output) */
+  void *mtp_head;               /* optional Q4_0 draft-only lm_head shared by MTP & DFlash2 (NULL: use w->output) */
   uint32_t mtp_head_type;
+  uint32_t mtp_head_rows;
   bool exp_units;               /* the experts behind the store (q4x_weights_experts: none an overlay's) */
   bool whole;                   /* every expert resident in GPU/RAM (no NVMe membrane streaming) */
   uint32_t lanes;               /* planned concurrent sequence lanes (Q4xOptions.lanes; 0: 1) */
@@ -539,9 +540,10 @@ void q4x_mgpu_destroy_stages(Q4xForward *f);
 const Q4xForward *q4x_mgpu_stage_for_layer(const Q4xForward *f, int l, uint32_t *idx_out);
 bool q4x_mgpu_seq_create(Q4xForward *f, Q4xSeq *s, char err[OSMOS_ERR]);
 void q4x_mgpu_seq_destroy(Q4xSeq *s);
-bool q4x_mgpu_step(Q4xForward *f, const Q4xRun *r, uint32_t runs, uint32_t n, uint64_t pos_rows, char err[OSMOS_ERR]);
-bool q4x_mgpu_step_piped(Q4xForward *f, const Q4xRun *r, uint32_t runs, uint32_t n, uint64_t pos_rows,
-                         char err[OSMOS_ERR]);
+bool q4x_mgpu_step(Q4xForward *f, const Q4xRun *r, uint32_t runs, uint32_t n, uint64_t pos_rows, uint32_t ret_t0,
+                   uint32_t ret_k, char err[OSMOS_ERR]);
+bool q4x_mgpu_step_piped(Q4xForward *f, const Q4xRun *r, uint32_t runs, uint32_t n, uint64_t pos_rows, uint32_t ret_t0,
+                         uint32_t ret_k, char err[OSMOS_ERR]);
 
 /* hip_q4x_layers.c's, for hip_q4x_moe.c, hip_q4x_attn.c, hip_q4x_step.c, drafters */
 const float *q4x_fv(const Q4xForward *f, const GgufTensor *t);

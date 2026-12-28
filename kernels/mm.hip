@@ -1596,7 +1596,7 @@ bool group_crelu2_launch_shape(const void* const* wu, const int32_t* cnt, uint32
   return hipGetLastError() == hipSuccess;
 }
 
-#define MM_DENSE_SWIGLU_TYPES(F) F(kQ8_0) F(kQ5_KR) F(kBF16) F(kBF16R) F(kQ4_0) F(kQ6_K)
+#define MM_DENSE_SWIGLU_TYPES(F) F(kQ8_0) F(kQ5_KR) F(kBF16) F(kBF16R) F(kFP8_128) F(kQ4_0) F(kQ6_K)
 #define MM_DENSE_CRELU2_TYPES(F) F(kMXFP8) F(kQ8_0) F(kQ5_KR) F(kQ5_K) F(kBF16) F(kBF16R)
 
 constexpr int kSwiRm = 2, kSwiRn = 2, kSwiWr = 2, kSwiWc = 4;  // BM = 64, BN = 128
@@ -1643,9 +1643,9 @@ bool dense_swiglu_launch(const void* wg, const void* wu, uint32_t rows, uint32_t
     using S = typename decltype(tag)::S;
     if (cols % S::kSlab) return false;
 #if defined(__CUDACC__)
-    // On CUDA, BF16/BF16R <2,2,2,4> takes 246 regs (1 CTA/SM); <1,1,2,4> (BM=32, BN=64, 90 regs, 10 KB SMEM, STACK:0)
-    // raises occupancy to 2-3 CTAs/SM (+21% on 1536x3072 shared experts, +5.5% on 13824x3072 dense L0).
-    if constexpr (T == quant::kBF16 || T == quant::kBF16R) {
+    // On CUDA, BF16/BF16R/FP8_128/Q8_0 <2,2,2,4> takes 230-246 regs (1 CTA/SM); <1,1,2,4> (BM=32, BN=64, ~90-108 regs,
+    // 10 KB SMEM, STACK:0) raises occupancy to 2-3 CTAs/SM (+21% on shared experts, +5.5% on dense L0).
+    if constexpr (T == quant::kBF16 || T == quant::kBF16R || T == quant::kFP8_128 || T == quant::kQ8_0) {
       constexpr uint32_t BM = mm::kTile * 1 * 2, BN = mm::kTile * 1 * 4;
       mm::gemm_swiglu_kernel<T, S, 1, 1, 2, 4>
           <<<dim3(rows / BM, (n + BN - 1) / BN), 256, 0, s>>>((const uint8_t*) wg, (const uint8_t*) wu, rows, cols,
@@ -1653,9 +1653,9 @@ bool dense_swiglu_launch(const void* wg, const void* wu, uint32_t rows, uint32_t
       return hipGetLastError() == hipSuccess;
     }
 #else
-    // On HIP, BF16/BF16R <2,2,2,4> spills 12 B at 256 VGPRs (6 w/SIMD); <1,2,2,4> (BM=32, BN=128) keeps 1x weight
+    // On HIP, BF16/BF16R/FP8_128 <2,2,2,4> spills at 256 VGPRs (6 w/SIMD); <1,2,2,4> (BM=32, BN=128) keeps 1x weight
     // reads while halving acc VGPRs and LDS (16 KB, 0 spills, 10 w/SIMD -> 4 CTAs/WGP).
-    if constexpr (T == quant::kBF16 || T == quant::kBF16R) {
+    if constexpr (T == quant::kBF16 || T == quant::kBF16R || T == quant::kFP8_128) {
       constexpr uint32_t BM = mm::kTile * 1 * 2, BN = mm::kTile * 2 * 4;
       mm::gemm_swiglu_kernel<T, S, 1, 2, 2, 4>
           <<<dim3(rows / BM, (n + BN - 1) / BN), 256, 0, s>>>((const uint8_t*) wg, (const uint8_t*) wu, rows, cols,

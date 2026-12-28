@@ -562,6 +562,8 @@ __device__ __attribute__((always_inline)) inline void delta_body(
   };
   float nx[SPLIT], nv, ng, nb;
   load(0, nx, &nv, &ng, &nb);
+  const uint32_t hot_end = n_tok > keep ? n_tok - keep : 0u;
+  uint32_t rs = cur;
   for (uint32_t t = 0; t < n_tok; t++) {
     const int buf = t & 1;
 #pragma unroll
@@ -617,8 +619,9 @@ __device__ __attribute__((always_inline)) inline void delta_body(
       if (!half) out[((uint64_t) t * v_heads + h) * kHead + j] = out_v;
       osmos_wave_barrier();
     }
-    if (t >= n_tok - keep) {
-      float* to_wave = ring + (((uint64_t) cur + 1 + t) % slots) * slot + wave_col0;
+    if (++rs >= slots) rs = 0u;
+    if (t >= hot_end) {
+      float* to_wave = ring + (uint64_t) rs * slot + wave_col0;
       ring_store_32(to_wave, lds_s[wave], lane, 0, s);
       ring_store_32(to_wave, lds_s[wave], lane, 32, s + 32);
     }
@@ -659,6 +662,7 @@ __device__ __attribute__((always_inline)) inline void delta_split8_body(
   const float *qb = qs + r0, *kb = ks + r0;
   if constexpr (osmos_cuda) {
     const uint32_t hot_end = n_tok > keep ? n_tok - keep : 0u;
+    uint32_t rs = cur;
     // On CUDA: read ks directly from bank-conflict-free SMEM in pass 2 (saves 64 regs of kv[16]) and use a single
     // loop so s[64] stays 100% in registers with 0 stack spills (exact same s[0..63] + s[64..127] sums -> 0-ULP).
     for (uint32_t t = 0; t < n_tok; t++) {
@@ -700,14 +704,17 @@ __device__ __attribute__((always_inline)) inline void delta_split8_body(
       const float oo = __shfl_xor(po, 1, 32);
       if (!half) out[((uint64_t) t * v_heads + h) * kHead + j] = (po + oo) * scale;
       osmos_wave_barrier();
+      if (++rs >= slots) rs = 0u;
       if (t >= hot_end) {
-        float* to_wave = ring + (((uint64_t) cur + 1 + t) % slots) * slot + wave_col0;
+        float* to_wave = ring + (uint64_t) rs * slot + wave_col0;
         ring_store_32(to_wave, lds_s, lane, 0, s);
         ring_store_32(to_wave, lds_s, lane, 32, s + 32);
       }
     }
     return;
   }
+  const uint32_t hot_end = n_tok > keep ? n_tok - keep : 0u;
+  uint32_t rs = cur;
   auto step = [&](uint32_t t, auto do_store) {
     *(float4*) (qs + qk_dst) = nq;
     *(float4*) (ks + qk_dst) = nk;
@@ -760,13 +767,13 @@ __device__ __attribute__((always_inline)) inline void delta_split8_body(
     const float oo = __shfl_xor(po, 1, 32);
     if (!half) out[((uint64_t) t * v_heads + h) * kHead + j] = (po + oo) * scale;
     osmos_wave_barrier();
+    if (++rs >= slots) rs = 0u;
     if constexpr (decltype(do_store)::value) {
-      float* to_wave = ring + (((uint64_t) cur + 1 + t) % slots) * slot + wave_col0;
+      float* to_wave = ring + (uint64_t) rs * slot + wave_col0;
       ring_store_32(to_wave, lds_s, lane, 0, s);
       ring_store_32(to_wave, lds_s, lane, 32, s + 32);
     }
   };
-  const uint32_t hot_end = n_tok > keep ? n_tok - keep : 0u;
   for (uint32_t t = 0; t < hot_end; t++) step(t, std::false_type{});
   for (uint32_t t = hot_end; t < n_tok; t++) step(t, std::true_type{});
 }

@@ -45,62 +45,95 @@ __global__ __launch_bounds__(kThreads) void route_kernel(const float* logits, ui
   float sum = 0;
   for (uint32_t i = threadIdx.x; i < n_exp; i += kThreads) sum += (p[i] = expf(l[i] - m));
   const float inv = 1.0f / block_sum<kThreads>(sum, lds);
-  for (uint32_t i = threadIdx.x; i < n_exp; i += kThreads) p[i] *= inv;
+  for (uint32_t i = threadIdx.x; i < n_exp; i += kThreads) p[i] = pick_key(p[i] * inv);
   __syncthreads();
   if (threadIdx.x >= 32) return;
   const uint32_t lane = threadIdx.x;
-  float v[kRouteLane];
-  for (uint32_t r = 0; r < kRouteLane; r++) v[r] = lane + 32 * r < n_exp ? pick_key(p[lane + 32 * r]) : 0.0f;
   uint32_t taken = 0; /* a lane's experts taken, bit r: expert lane + 32 r */
-  float pick[kMaxK], total = 0;
+  float my_w = 0.0f, total = 0.0f;
   for (uint32_t j = 0; j < k; j++) {
-    float bv;
-    const int bi = wave_pick<kRouteLane>(v, n_exp, &taken, &bv);
-    pick[j] = bv, total += bv;
+    float bv = -INFINITY;
+    int bi = kPickNone;
+    for (uint32_t r = 0; r < kRouteLane; r++) {
+      const uint32_t e = lane + 32u * r;
+      if (e >= n_exp) break;
+      if (!(taken >> r & 1u)) {
+        const float pv = p[e];
+        if (bi == kPickNone || pv > bv) bv = pv, bi = (int) e;
+      }
+    }
+    for (int o = 16; o > 0; o >>= 1) {
+      const float ov = __shfl_xor(bv, o, 32);
+      const int oi = __shfl_xor(bi, o, 32);
+      if (oi != kPickNone && (bi == kPickNone || ov > bv || (ov == bv && oi < bi))) bv = ov, bi = oi;
+    }
+    if (bi != kPickNone && (uint32_t) bi % 32u == lane) taken |= 1u << ((uint32_t) bi / 32u);
+    total += bv;
+    if (lane == j) my_w = bv;
     if (!lane) ids[(uint64_t) t * k + j] = bi, rows[(uint64_t) t * k + j] = (int32_t) t;
   }
-  if (lane) return;
   const float div = fmaxf(total, kSumFloor);
-  for (uint32_t j = 0; j < k; j++) w[(uint64_t) t * k + j] = pick[j] / div;
+  if (lane < k) w[(uint64_t) t * k + lane] = my_w / div;
 }
 
-// single-wave softmax + top-k for n_exp <= 256: exact block_max<256> and block_sum<256> binary reduction trees in
+// single-wave softmax + top-k for n_exp <= 512: exact block_max<256> and block_sum<256> binary reduction trees in
 // registers (zero LDS, zero barriers), matching route_kernel bit for bit including ties and NaNs
-constexpr uint32_t kFusedExp = 256, kFusedPicks = 1024;
+constexpr uint32_t kFusedExp = 512, kFusedPicks = 1024;
 constexpr int kFusedBuckets = ROUTE_MAX_CHUNK, kFusedWords = kFusedBuckets / 4;
 static_assert(kFusedBuckets % 4 == 0, "four 16-bit counters a word");
 
 __device__ inline uint32_t rt_field(const uint64_t* w, int v) {
-  return (uint32_t) ((w[(v - 1) / 4] >> (((v - 1) % 4) * 16)) & 0xffff);
+  const int wi = (v - 1) >> 2, sh = ((v - 1) & 3) * 16;
+  uint64_t sel = 0;
+#pragma unroll
+  for (int i = 0; i < kFusedWords; i++)
+    if (wi == i) sel = w[i];
+  return (uint32_t) ((sel >> sh) & 0xffffu);
 }
 
-// 2-VGPR wave_route_256: lane j holds pick j (my_e, my_w) directly instead of 96-VGPR pid[32]/pw[32]/pick[32] arrays.
+// 2-VGPR wave_route<R> (R=8: E<=256, R=16: E<=512): lane j holds pick j (my_e, my_w) directly.
 // Exact block_max<256> and block_sum<256> binary trees in registers (0 LDS, 0 barriers), bit-identical to route_kernel.
-__device__ inline void wave_route_256(const float* l, uint32_t n_exp, uint32_t k, int32_t& my_e, float& my_w) {
+template <int R>
+__device__ inline void wave_route(const float* l, uint32_t n_exp, uint32_t k, int32_t& my_e, float& my_w) {
+  static_assert(R == 8 || R == 16, "R must be 8 (E<=256) or 16 (E<=512)");
   const uint32_t lane = threadIdx.x & 31u;
-  float xr[8];
+  float xr[R];
 #pragma unroll
-  for (uint32_t r = 0; r < 8; r++) {
+  for (uint32_t r = 0; r < (uint32_t) R; r++) {
     const uint32_t i = lane + 32u * r;
     xr[r] = i < n_exp ? l[i] : -INFINITY;
   }
-  float mv = fmaxf(fmaxf(fmaxf(fmaxf(-INFINITY, xr[0]), fmaxf(-INFINITY, xr[4])),
-                         fmaxf(fmaxf(-INFINITY, xr[2]), fmaxf(-INFINITY, xr[6]))),
-                   fmaxf(fmaxf(fmaxf(-INFINITY, xr[1]), fmaxf(-INFINITY, xr[5])),
-                         fmaxf(fmaxf(-INFINITY, xr[3]), fmaxf(-INFINITY, xr[7]))));
+  float mr[8];
+#pragma unroll
+  for (uint32_t r = 0; r < 8u; r++) {
+    float v = fmaxf(-INFINITY, xr[r]);
+    if constexpr (R == 16)
+      if (lane + 32u * (r + 8u) < n_exp) v = fmaxf(v, xr[r + 8u]);
+    mr[r] = v;
+  }
+  float mv = fmaxf(fmaxf(fmaxf(mr[0], mr[4]), fmaxf(mr[2], mr[6])),
+                   fmaxf(fmaxf(mr[1], mr[5]), fmaxf(mr[3], mr[7])));
   for (int s = 16; s > 0; s >>= 1) mv = fmaxf(mv, __shfl_down(mv, s, 32));
   const float m = __shfl(mv, 0, 32);
-  float pr[8];
+  float pr[R];
 #pragma unroll
-  for (uint32_t r = 0; r < 8; r++) {
+  for (uint32_t r = 0; r < (uint32_t) R; r++) {
     const uint32_t i = lane + 32u * r;
-    pr[r] = i < n_exp ? (0.0f + expf(xr[r] - m)) : 0.0f;
+    pr[r] = i < n_exp ? expf(xr[r] - m) : 0.0f;
   }
-  float sv = ((pr[0] + pr[4]) + (pr[2] + pr[6])) + ((pr[1] + pr[5]) + (pr[3] + pr[7]));
+  float sr[8];
+#pragma unroll
+  for (uint32_t r = 0; r < 8u; r++) {
+    float v = (lane + 32u * r < n_exp) ? (0.0f + pr[r]) : 0.0f;
+    if constexpr (R == 16)
+      if (lane + 32u * (r + 8u) < n_exp) v += pr[r + 8u];
+    sr[r] = v;
+  }
+  float sv = ((sr[0] + sr[4]) + (sr[2] + sr[6])) + ((sr[1] + sr[5]) + (sr[3] + sr[7]));
   for (int s = 16; s > 0; s >>= 1) sv += __shfl_down(sv, s, 32);
   const float inv = 1.0f / __shfl(sv, 0, 32);
 #pragma unroll
-  for (uint32_t r = 0; r < 8; r++) {
+  for (uint32_t r = 0; r < (uint32_t) R; r++) {
     const uint32_t i = lane + 32u * r;
     pr[r] = i < n_exp ? pick_key(pr[r] * inv) : 0.0f;
   }
@@ -109,7 +142,7 @@ __device__ inline void wave_route_256(const float* l, uint32_t n_exp, uint32_t k
   my_e = 0, my_w = 0.0f;
   for (uint32_t j = 0; j < k; j++) {
     float bv;
-    const int bi = wave_pick<8>(pr, n_exp, &taken, &bv);
+    const int bi = wave_pick<R>(pr, n_exp, &taken, &bv);
     total += bv;
     if (lane == j) my_e = bi, my_w = bv;
   }
@@ -117,25 +150,27 @@ __device__ inline void wave_route_256(const float* l, uint32_t n_exp, uint32_t k
   my_w /= div;
 }
 
-// Standalone wave_route_256 for q4x_route when n_exp <= 256 (0 LDS, 0 barriers; 8 tokens per 256-thread block)
-__global__ __launch_bounds__(kThreads) void route_wave256_kernel(const float* logits, uint32_t n_tok, uint32_t n_exp,
-                                                                 uint32_t k, int32_t* ids, float* w, int32_t* rows) {
+// Standalone wave_route for q4x_route when n_exp <= 512 (0 LDS, 0 barriers; 8 tokens per 256-thread block)
+template <int R>
+__global__ __launch_bounds__(kThreads) void route_wave_kernel(const float* logits, uint32_t n_tok, uint32_t n_exp,
+                                                              uint32_t k, int32_t* ids, float* w, int32_t* rows) {
   const uint32_t wave = threadIdx.x >> 5, lane = threadIdx.x & 31u;
   const uint32_t t = blockIdx.x * (kThreads / 32u) + wave;
   if (t >= n_tok) return;
   int32_t my_e;
   float my_w;
-  wave_route_256(logits + (uint64_t) t * n_exp, n_exp, k, my_e, my_w);
+  wave_route<R>(logits + (uint64_t) t * n_exp, n_exp, k, my_e, my_w);
   if (lane < k) {
     const uint64_t m = (uint64_t) t * k + lane;
     ids[m] = my_e, w[m] = my_w, rows[m] = (int32_t) t;
   }
 }
 
-// exact q8::round_kernel block body (8 waves = 8 32-value blocks), run on blocks >= 1 in parallel with routing on block 0
+// exact q8::round_kernel block body (kWaves 32-value blocks), run on blocks >= 1 in parallel with routing on block 0
+template <uint32_t kWaves = 8>
 __device__ inline void round_x_block(uint32_t bid, const float* __restrict__ x, uint32_t rows, uint32_t cols,
                                      int8_t* __restrict__ q, float* __restrict__ d) {
-  constexpr uint32_t kWave = LANE_Q8_VALUES, kWaves = 8;
+  constexpr uint32_t kWave = LANE_Q8_VALUES;
   const uint32_t nblk = cols / kWave;
   const uint64_t blk = (uint64_t) bid * kWaves + threadIdx.x / kWave;
   const int lane = (int) (threadIdx.x & 31u);
@@ -146,12 +181,13 @@ __device__ inline void round_x_block(uint32_t bid, const float* __restrict__ x, 
 }
 
 // n_tok == 1 fast path: one 32-lane wave, zero LDS, zero barriers; all k experts strictly distinct
+template <int R>
 __device__ inline void route_tok1_body(const float* logits, uint32_t n_exp, uint32_t k, const void* const* tab,
                                        int32_t* ids, float* w, int32_t* rows, int32_t* gidx, int32_t* sidx, float* wsel,
                                        int32_t* cnt, int32_t* xrow, const void** wptr, int32_t* fault) {
   int32_t my_e;
   float my_w;
-  wave_route_256(logits, n_exp, k, my_e, my_w);
+  wave_route<R>(logits, n_exp, k, my_e, my_w);
   const uint32_t lane = threadIdx.x;
   // Run __shfl across all 32 lanes uniformly before lane >= k early exit (CUDA sm_120 & HIP safe)
   uint32_t r = 0;
@@ -172,13 +208,15 @@ __device__ inline void route_tok1_body(const float* logits, uint32_t n_exp, uint
   cnt[r] = valid ? 1 : 0, xrow[r] = (int32_t) r;
 }
 
+template <int R>
 __global__ __launch_bounds__(32) void route_tok1_kernel(const float* logits, uint32_t n_exp, uint32_t k,
                                                         const void* const* tab, int32_t* ids, float* w, int32_t* rows,
                                                         int32_t* gidx, int32_t* sidx, float* wsel, int32_t* cnt,
                                                         int32_t* xrow, const void** wptr, int32_t* fault) {
-  route_tok1_body(logits, n_exp, k, tab, ids, w, rows, gidx, sidx, wsel, cnt, xrow, wptr, fault);
+  route_tok1_body<R>(logits, n_exp, k, tab, ids, w, rows, gidx, sidx, wsel, cnt, xrow, wptr, fault);
 }
 
+template <int R>
 __global__ __launch_bounds__(256) void route_tok1_round_kernel(const float* logits, uint32_t n_exp, uint32_t k,
                                                                const void* const* tab, int32_t* ids, float* w,
                                                                int32_t* rows, int32_t* gidx, int32_t* sidx, float* wsel,
@@ -187,27 +225,29 @@ __global__ __launch_bounds__(256) void route_tok1_round_kernel(const float* logi
                                                                uint32_t x_cols, int8_t* __restrict__ xq,
                                                                float* __restrict__ xqd) {
   if (blockIdx.x > 0) {
-    round_x_block(blockIdx.x - 1, x, 1, x_cols, xq, xqd);
+    round_x_block<8>(blockIdx.x - 1, x, 1, x_cols, xq, xqd);
     return;
   }
-  if (threadIdx.x < 32) route_tok1_body(logits, n_exp, k, tab, ids, w, rows, gidx, sidx, wsel, cnt, xrow, wptr, fault);
+  if (threadIdx.x < 32) route_tok1_body<R>(logits, n_exp, k, tab, ids, w, rows, gidx, sidx, wsel, cnt, xrow, wptr, fault);
 }
 
-// n_tok >= 2 (nk <= kFusedPicks, n_exp <= kFusedExp): block 0 runs 8-wave routing + prefix sum + scatter + emit;
+// n_tok >= 2 (nk <= kFusedPicks, n_exp <= 32*R): block 0 runs wave routing + prefix sum + scatter + emit;
 // blocks >= 1 (when x != nullptr) quantize x -> (xq, xqd) in parallel on the otherwise-idle CUs
-__global__ __launch_bounds__(256) void route_tok_multi_kernel(const float* logits, uint32_t n_tok, uint32_t n_exp,
-                                                              uint32_t k, uint32_t chunk, const void* const* tab,
-                                                              int32_t* ids, float* w, int32_t* rows, int32_t* gidx,
-                                                              int32_t* sidx, float* wsel, int32_t* cnt, int32_t* xrow,
-                                                              const void** wptr, int32_t* fault,
-                                                              const float* __restrict__ x, uint32_t x_cols,
-                                                              int8_t* __restrict__ xq, float* __restrict__ xqd) {
+template <int R>
+__global__ __launch_bounds__(R * 32, R > 8 ? 1 : 2) void route_tok_multi_kernel(const float* logits, uint32_t n_tok, uint32_t n_exp,
+                                                                 uint32_t k, uint32_t chunk, const void* const* tab,
+                                                                 int32_t* ids, float* w, int32_t* rows, int32_t* gidx,
+                                                                 int32_t* sidx, float* wsel, int32_t* cnt, int32_t* xrow,
+                                                                 const void** wptr, int32_t* fault,
+                                                                 const float* __restrict__ x, uint32_t x_cols,
+                                                                 int8_t* __restrict__ xq, float* __restrict__ xqd) {
+  constexpr uint32_t kBlk = (uint32_t) R * 32u;
+  constexpr uint32_t kWaves = (uint32_t) R;
   if (blockIdx.x > 0) {
-    round_x_block(blockIdx.x - 1, x, n_tok, x_cols, xq, xqd);
+    round_x_block<kWaves>(blockIdx.x - 1, x, n_tok, x_cols, xq, xqd);
     return;
   }
-  constexpr int kWaves = 8;
-  __shared__ int32_t count[kFusedExp], start[kFusedExp], g_ids[kFusedPicks];
+  __shared__ int32_t count[kBlk], start[kBlk], g_ids[kFusedPicks];
   __shared__ float g_w[kFusedPicks];
   __shared__ int32_t w_start[kWaves], w_fp[kWaves], total_ent, from[kFusedBuckets + 2];
   __shared__ uint64_t w_pk[kFusedWords][kWaves];
@@ -217,7 +257,7 @@ __global__ __launch_bounds__(256) void route_tok_multi_kernel(const float* logit
   for (uint32_t t = wave; t < n_tok; t += kWaves) {
     int32_t my_e;
     float my_w;
-    wave_route_256(logits + (uint64_t) t * n_exp, n_exp, k, my_e, my_w);
+    wave_route<R>(logits + (uint64_t) t * n_exp, n_exp, k, my_e, my_w);
     if (lane < k) {
       const uint32_t m = t * k + lane;
       ids[m] = g_ids[m] = my_e, w[m] = g_w[m] = my_w, rows[m] = (int32_t) t;
@@ -227,15 +267,19 @@ __global__ __launch_bounds__(256) void route_tok_multi_kernel(const float* logit
   __syncthreads();
   const int32_t c_own = tid < n_exp ? count[tid] : 0;
   const int32_t full = c_own / (int32_t) chunk, rest = c_own % (int32_t) chunk;
+  const int rw = rest ? ((rest - 1) >> 2) : -1;
+  const uint64_t rbit = rest ? ((uint64_t) 1 << (((rest - 1) & 3) * 16)) : 0ull;
   uint64_t own[kFusedWords];
-  for (int ww = 0; ww < kFusedWords; ww++) own[ww] = 0;
-  if (rest) own[(rest - 1) / 4] += (uint64_t) 1 << (((rest - 1) % 4) * 16);
+#pragma unroll
+  for (int ww = 0; ww < kFusedWords; ww++) own[ww] = (ww == rw) ? rbit : 0ull;
   int32_t s_inc = c_own, f_inc = full;
   uint64_t p_inc[kFusedWords];
+#pragma unroll
   for (int ww = 0; ww < kFusedWords; ww++) p_inc[ww] = own[ww];
   for (uint32_t d = 1; d < 32; d <<= 1) {
     const int32_t sa = __shfl_up(s_inc, d, 32), fa = __shfl_up(f_inc, d, 32);
     if (lane >= d) s_inc += sa, f_inc += fa;
+#pragma unroll
     for (int ww = 0; ww < kFusedWords; ww++) {
       const uint32_t lo = __shfl_up((uint32_t) p_inc[ww], d, 32);
       const uint32_t hi = __shfl_up((uint32_t) (p_inc[ww] >> 32), d, 32);
@@ -244,16 +288,19 @@ __global__ __launch_bounds__(256) void route_tok_multi_kernel(const float* logit
   }
   if (lane == 31) {
     w_start[wave] = s_inc, w_fp[wave] = f_inc;
+#pragma unroll
     for (int ww = 0; ww < kFusedWords; ww++) w_pk[ww][wave] = p_inc[ww];
   }
   __syncthreads();
   if (wave == 0) {
     int32_t ws = lane < kWaves ? w_start[lane] : 0, wf = lane < kWaves ? w_fp[lane] : 0;
     uint64_t wp[kFusedWords];
+#pragma unroll
     for (int ww = 0; ww < kFusedWords; ww++) wp[ww] = lane < kWaves ? w_pk[ww][lane] : 0;
-    for (uint32_t d = 1; d < (uint32_t) kWaves; d <<= 1) {
+    for (uint32_t d = 1; d < kWaves; d <<= 1) {
       const int32_t sa = __shfl_up(ws, d, 32), fa = __shfl_up(wf, d, 32);
       if (lane >= d) ws += sa, wf += fa;
+#pragma unroll
       for (int ww = 0; ww < kFusedWords; ww++) {
         const uint32_t lo = __shfl_up((uint32_t) wp[ww], d, 32);
         const uint32_t hi = __shfl_up((uint32_t) (wp[ww] >> 32), d, 32);
@@ -262,6 +309,7 @@ __global__ __launch_bounds__(256) void route_tok_multi_kernel(const float* logit
     }
     if (lane < kWaves) {
       w_start[lane] = ws, w_fp[lane] = wf;
+#pragma unroll
       for (int ww = 0; ww < kFusedWords; ww++) w_pk[ww][lane] = wp[ww];
     }
     if (lane == kWaves - 1) {
@@ -276,10 +324,11 @@ __global__ __launch_bounds__(256) void route_tok_multi_kernel(const float* logit
   const int32_t wf_pre = wave ? w_fp[wave - 1] : 0;
   start[tid] = s_inc + ws_pre - c_own;
   uint64_t before[kFusedWords];
+#pragma unroll
   for (int ww = 0; ww < kFusedWords; ww++) before[ww] = p_inc[ww] + (wave ? w_pk[ww][wave - 1] : 0) - own[ww];
   const int32_t full_at = f_inc + wf_pre - full;
   __syncthreads();
-  for (uint32_t m = tid; m < nk; m += kFusedExp) {
+  for (uint32_t m = tid; m < nk; m += kBlk) {
     const uint32_t t = m / k;
     const int32_t e = g_ids[m];
     int32_t rank = 0;
@@ -291,15 +340,16 @@ __global__ __launch_bounds__(256) void route_tok_multi_kernel(const float* logit
     const uint32_t e = tid;
     const bool valid = tab[e] && tab[n_exp + e] && tab[2 * (uint64_t) n_exp + e];
     if (!valid && fault) atomicOr(fault, 1);
+    const uint32_t rest_off = rest ? rt_field(before, rest) : 0u;
     for (int32_t j = 0; j <= full; j++) {
       const int32_t c = j < full ? (int32_t) chunk : rest;
       if (!c) break;
-      const uint32_t i = (uint32_t) (j < full ? full_at + j : from[c] + (int32_t) rt_field(before, c));
+      const uint32_t i = (uint32_t) (j < full ? full_at + j : from[c] + (int32_t) rest_off);
       cnt[i] = valid ? c : 0, xrow[i] = start[e] + j * (int32_t) chunk;
       for (int q = 0; q < 3; q++) wptr[(uint64_t) q * nk + i] = tab[(uint64_t) q * n_exp + e];
     }
   }
-  for (uint32_t i = (uint32_t) total_ent + tid; i < nk; i += kFusedExp) cnt[i] = 0;
+  for (uint32_t i = (uint32_t) total_ent + tid; i < nk; i += kBlk) cnt[i] = 0;
 }
 
 __global__ __launch_bounds__(kGroupThreads) void tiles_kernel(const int32_t* ids, uint32_t n, uint32_t k,
@@ -521,7 +571,10 @@ extern "C" bool q4x_route(const float* logits, uint32_t n_tok, uint32_t n_exp, u
     constexpr uint32_t kWpb = kThreads / 32u;
     const uint32_t blocks = (n_tok + kWpb - 1u) / kWpb;
     const uint32_t thr = n_tok < kWpb ? n_tok * 32u : kThreads;
-    route_wave256_kernel<<<blocks, thr, 0, st(stream)>>>(logits, n_tok, n_exp, k, ids, w, rows);
+    if (n_exp <= 256u)
+      route_wave_kernel<8><<<blocks, thr, 0, st(stream)>>>(logits, n_tok, n_exp, k, ids, w, rows);
+    else
+      route_wave_kernel<16><<<blocks, thr, 0, st(stream)>>>(logits, n_tok, n_exp, k, ids, w, rows);
   } else {
     route_kernel<<<n_tok, kThreads, 0, st(stream)>>>(logits, n_exp, k, ids, w, rows);
   }
@@ -536,26 +589,39 @@ extern "C" bool q4x_route_tok(const float* logits, uint32_t n_tok, uint32_t n_ex
       !n_exp || n_exp > kFusedExp || !k || k > kMaxK || k > n_exp || !chunk || chunk > ROUTE_MAX_CHUNK ||
       (uint64_t) n_tok * k > kFusedPicks)
     return false;
+  const bool wide = n_exp > 256u;
+  const uint32_t mw = (n_tok > 1u && wide) ? 16u : 8u;
   uint32_t rblocks = 0;
   if (x) {
     if (!xq || !xqd || !x_cols || x_cols % LANE_Q8_VALUES) return false;
     const uint64_t blks = (uint64_t) n_tok * (x_cols / LANE_Q8_VALUES);
-    const uint64_t rb = (blks + 7) / 8;
+    const uint64_t rb = (blks + mw - 1u) / mw;
     if (rb > UINT32_MAX - 1) return false;
     rblocks = (uint32_t) rb;
   }
   if (n_tok == 1) {
-    if (rblocks)
-      route_tok1_round_kernel<<<1 + rblocks, kFusedExp, 0, st(stream)>>>(logits, n_exp, k, tab, ids, w, rows, gidx,
-                                                                         sidx, wsel, cnt, xrow, wptr, fault, x, x_cols,
-                                                                         xq, xqd);
-    else
-      route_tok1_kernel<<<1, 32, 0, st(stream)>>>(logits, n_exp, k, tab, ids, w, rows, gidx, sidx, wsel, cnt, xrow,
-                                                  wptr, fault);
+    if (rblocks) {
+      if (!wide)
+        route_tok1_round_kernel<8><<<1 + rblocks, 256, 0, st(stream)>>>(
+            logits, n_exp, k, tab, ids, w, rows, gidx, sidx, wsel, cnt, xrow, wptr, fault, x, x_cols, xq, xqd);
+      else
+        route_tok1_round_kernel<16><<<1 + rblocks, 256, 0, st(stream)>>>(
+            logits, n_exp, k, tab, ids, w, rows, gidx, sidx, wsel, cnt, xrow, wptr, fault, x, x_cols, xq, xqd);
+    } else if (!wide) {
+      route_tok1_kernel<8><<<1, 32, 0, st(stream)>>>(logits, n_exp, k, tab, ids, w, rows, gidx, sidx, wsel, cnt, xrow,
+                                                     wptr, fault);
+    } else {
+      route_tok1_kernel<16><<<1, 32, 0, st(stream)>>>(logits, n_exp, k, tab, ids, w, rows, gidx, sidx, wsel, cnt, xrow,
+                                                      wptr, fault);
+    }
+  } else if (!wide) {
+    route_tok_multi_kernel<8><<<1 + rblocks, 256, 0, st(stream)>>>(
+        logits, n_tok, n_exp, k, chunk, tab, ids, w, rows, gidx, sidx, wsel, cnt, xrow, wptr, fault, x, x_cols, xq,
+        xqd);
   } else {
-    route_tok_multi_kernel<<<1 + rblocks, kFusedExp, 0, st(stream)>>>(logits, n_tok, n_exp, k, chunk, tab, ids, w, rows,
-                                                                      gidx, sidx, wsel, cnt, xrow, wptr, fault, x,
-                                                                      x_cols, xq, xqd);
+    route_tok_multi_kernel<16><<<1 + rblocks, 512, 0, st(stream)>>>(
+        logits, n_tok, n_exp, k, chunk, tab, ids, w, rows, gidx, sidx, wsel, cnt, xrow, wptr, fault, x, x_cols, xq,
+        xqd);
   }
   return ok();
 }

@@ -251,7 +251,7 @@ bool q4x_moe(Q4xForward *f, const Q4xLayer *L, uint32_t n, char err[OSMOS_ERR])
                      .x = b->mixed, .x_rows = n, .xq = b->q_x, .xqd = b->q_xd, .lim = INFINITY, .ga = b->ga,
                      .up = b->up, .h = b->ga, .h_rows = e, .hq = b->q_h, .hqd = b->q_hd, .y = b->y};
     const int32_t *sidx = b->q_sidx;
-    const bool fused_rt = tab && E <= 256 && k <= 32 && e <= 1024 && chunk <= ROUTE_MAX_CHUNK;
+    const bool fused_rt = tab && E <= 512 && k <= 32 && e <= 1024 && chunk <= ROUTE_MAX_CHUNK;
     if (fused_rt)
       q8n.x = NULL; /* b->mixed quantized in parallel with routing on idle CUs inside q4x_route_tok */
     const bool tables =
@@ -353,6 +353,17 @@ bool q4x_moe_shared(Q4xForward *f, const Q4xLayer *L, uint32_t n)
       f->sh_x16_ready = true;
     return ok;
   }
+  const bool sh_w4 = f->int4 && (!f->recur || !f->visit) && q4x_is_w4a4(f, L->sh_gate) &&
+                     q4x_is_w4a4(f, L->sh_up) && q4x_is_w4a4(f, L->sh_down);
+  /* When both shared and routed experts run W4A4 in a small side-stream step, quantize b.mixed once on s0 into
+     (w4_q, w4_sx) before e_in so both s2 (shared) and s0 (routed) read it read-only (-40 duplicate quants/tok). */
+  const bool share_w4_q = side_stream && sh_w4 && f->w4a4_experts && sh_layer >= 0;
+  if (share_w4_q)
+  {
+    const W4a4Act x_act = {b->w4_q, b->w4_sx, D, n};
+    if (!w4a4_quant_x(b->mixed, D, n, D, &x_act, f->s0))
+      return false;
+  }
   if (side_stream && (hipEventRecord(f->e_in, f->s0) != hipSuccess || hipStreamWaitEvent(f->s2, f->e_in, 0) != hipSuccess))
     return false;
   if (side_stream)
@@ -362,13 +373,13 @@ bool q4x_moe_shared(Q4xForward *f, const Q4xLayer *L, uint32_t n)
     f->st = f->s0;
     return false;
   }
-  if (f->int4 && (!f->recur || !f->visit) && q4x_is_w4a4(f, L->sh_gate) && q4x_is_w4a4(f, L->sh_up) &&
-      q4x_is_w4a4(f, L->sh_down))
+  if (sh_w4)
   {
-    const W4a4Act in_act = side_stream ? (W4a4Act){b->w4_sq, b->w4_ssx, D, n} : (W4a4Act){b->w4_q, b->w4_sx, D, n};
+    const W4a4Act in_act =
+        (side_stream && !share_w4_q) ? (W4a4Act){b->w4_sq, b->w4_ssx, D, n} : (W4a4Act){b->w4_q, b->w4_sx, D, n};
     const W4a4Act mid_act =
         side_stream ? (W4a4Act){b->w4_shq, b->w4_shsx, sff, n} : (W4a4Act){b->w4_hq, b->w4_hsx, sff, n};
-    const bool ok = w4a4_quant_x(b->mixed, D, n, D, &in_act, f->st) &&
+    const bool ok = (share_w4_q || w4a4_quant_x(b->mixed, D, n, D, &in_act, f->st)) &&
                     w4a4_gate_up_swiglu(q4x_dev(f, L->sh_gate), q4x_dev(f, L->sh_up), sff, D, &in_act, n, &mid_act,
                                         f->st) &&
                     w4a4_mat(q4x_dev(f, L->sh_down), D, sff, &mid_act, n, b->sh, D, f->st) &&
@@ -380,9 +391,30 @@ bool q4x_moe_shared(Q4xForward *f, const Q4xLayer *L, uint32_t n)
       if (hipEventRecord(f->e_out, f->s2) != hipSuccess)
         return false;
       f->moe_side = true;
+      if (share_w4_q)
+        f->sh_w4_ready = true;
     }
     else if (ok && !side_stream && !f->sub_step)
       f->sh_w4_ready = true;
+    return ok;
+  }
+  /* Verify-sized (n = 17..64) shared expert on s2: fuse sh_gate + sh_up + SwiGLU directly from read-only b.x16 into
+     b.x16b (sized to MM_SILU_MAX_TOKENS * max(sff, hc_rank)), skipping F32 b.shg/b.shu round-trips & q4x_swiglu. */
+  if (side_stream && n > MM_TILE && sh_down_mm && (!f->recur || !f->visit) && shg_ty == shu_ty &&
+      q4x_mm_takes(f, L->sh_gate, sff, D, D, sff) && mm_swiglu_x16_ok(shg_ty, sff, D))
+  {
+    const bool ok = mm_tokens_swiglu_x16(shg_ty, q4x_dev(f, L->sh_gate), q4x_dev(f, L->sh_up), sff, D, b->x16, n,
+                                         INFINITY, b->x16b, b->overflow, f->st) &&
+                    mm_run(shd_ty, q4x_dev(f, L->sh_down), D, sff, b->x16b, n, b->sh, D, f->st) &&
+                    (!sh_ad || osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_FFN, sh_layer, b->sh, n, D, f->st)) &&
+                    q4x_mat(f, L->sh_gate_inp, 1, D, b->mixed, D, n, b->sl, 1, false);
+    f->st = f->s0;
+    if (ok)
+    {
+      if (hipEventRecord(f->e_out, f->s2) != hipSuccess)
+        return false;
+      f->moe_side = true;
+    }
     return ok;
   }
   const Q4xX16 side_b = {b->x16b, b->overflow, sff, 0};

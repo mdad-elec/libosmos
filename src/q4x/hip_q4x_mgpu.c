@@ -404,12 +404,16 @@ static bool bounce_stage_taps_d2h(const Q4xForward *root, const Q4xForward *st, 
   return bounce_stage_taps_d2h_at(root, st, 0u, n);
 }
 
-bool q4x_mgpu_step(Q4xForward *f, const Q4xRun *r, uint32_t runs, uint32_t n, uint64_t pos_rows, char err[OSMOS_ERR])
+bool q4x_mgpu_step(Q4xForward *f, const Q4xRun *r, uint32_t runs, uint32_t n, uint64_t pos_rows, uint32_t ret_t0,
+                   uint32_t ret_k, char err[OSMOS_ERR])
 {
   const Q4xGeometry *g = &f->w->geo;
   const uint32_t hc = (uint32_t)g->hc, D = (uint32_t)g->n_embd;
+  const uint64_t hd = (uint64_t)hc * D;
   const float inv = 1.0f / (float)hc;
-  const size_t h_bytes = (size_t)n * hc * D * F;
+  const size_t h_bytes = (size_t)n * hd * F;
+  const size_t ret_off = (size_t)ret_t0 * hd;
+  const size_t ret_bytes = (size_t)ret_k * hd * F;
   bool ok = true;
 
   for (uint32_t d = 1; ok && d < f->n_stages; d++)
@@ -484,7 +488,8 @@ bool q4x_mgpu_step(Q4xForward *f, const Q4xRun *r, uint32_t runs, uint32_t n, ui
   if (ok)
   {
     Q4xForward *last = f->stages[f->n_stages - 1u];
-    ok = hipMemcpyAsync(f->h_bounce_h, last->b.h, h_bytes, hipMemcpyDeviceToHost, last->s0) == hipSuccess &&
+    ok = (!ret_bytes || hipMemcpyAsync(f->h_bounce_h + ret_off, last->b.h + ret_off, ret_bytes, hipMemcpyDeviceToHost,
+                                       last->s0) == hipSuccess) &&
          bounce_stage_taps_d2h(f, last, n) &&
          gpu_stream_wait(last->wait_ev, last->s0, n <= Q4X_SIDE_STEP);
     if (last->ex.mem && ok)
@@ -521,7 +526,8 @@ bool q4x_mgpu_step(Q4xForward *f, const Q4xRun *r, uint32_t runs, uint32_t n, ui
   (void)hipSetDevice(f->device_id);
   if (ok)
   {
-    ok = hipMemcpyAsync(f->b.h, f->h_bounce_h, h_bytes, hipMemcpyHostToDevice, f->s0) == hipSuccess;
+    ok = !ret_bytes ||
+         hipMemcpyAsync(f->b.h + ret_off, f->h_bounce_h + ret_off, ret_bytes, hipMemcpyHostToDevice, f->s0) == hipSuccess;
     if (ok && f->n_taps > 0 && f->b.taps)
     {
       const uint64_t T = (uint64_t)f->n_taps * D;
@@ -595,7 +601,7 @@ static bool pipe_stage0_chunk(Q4xForward *f, const Q4xRun *r, uint32_t runs, uin
 }
 
 static bool pipe_stage1_chunk(Q4xForward *f, Q4xForward *st1, const Q4xRun *r, uint32_t runs, uint32_t off_c,
-                              uint32_t len_c, hipEvent_t ev, char err[OSMOS_ERR])
+                              uint32_t len_c, uint32_t ret_t0, uint32_t ret_k, hipEvent_t ev, char err[OSMOS_ERR])
 {
   const Q4xGeometry *g = &f->w->geo;
   const uint32_t hc = (uint32_t)g->hc, D = (uint32_t)g->n_embd;
@@ -615,17 +621,21 @@ static bool pipe_stage1_chunk(Q4xForward *f, Q4xForward *st1, const Q4xRun *r, u
   if (ok && pending)
     ok = q4x_inj_wait(st1) && q4x_hc_combine(st1->b.h, st1->b.out, st1->b.inj, len_c, hc, D, inv, st1->s0);
   if (ok)
-    ok = hipMemcpyAsync(f->h_bounce_h + (uint64_t)off_c * hd, st1->b.h, (size_t)len_c * hd * F,
-                        hipMemcpyDeviceToHost, st1->s0) == hipSuccess &&
+  {
+    const uint32_t ra = off_c > ret_t0 ? off_c : ret_t0;
+    const uint32_t rb = (off_c + len_c < ret_t0 + ret_k ? off_c + len_c : ret_t0 + ret_k);
+    ok = (ra >= rb || hipMemcpyAsync(f->h_bounce_h + (uint64_t)ra * hd, st1->b.h + (uint64_t)(ra - off_c) * hd,
+                                     (size_t)(rb - ra) * hd * F, hipMemcpyDeviceToHost, st1->s0) == hipSuccess) &&
          bounce_stage_taps_d2h_at(f, st1, off_c, len_c) && hipEventRecord(ev, st1->s0) == hipSuccess;
+  }
   return ok;
 }
 
 /* 2-GPU causal micro-batch pipelined prefill: splits n >= Q4X_PIPE_MIN_TOK into K=2..4 causal chunks so GPU 0 executes
    chunk c+1 while GPU 1 executes chunk c concurrently. Each chunk owns its disjoint slice [off_c, off_c+len_c) of
    h_bounce_h (and h_bounce_taps), requiring zero extra pinned RAM and preserving strict 0-ULP split invariance. */
-bool q4x_mgpu_step_piped(Q4xForward *f, const Q4xRun *r, uint32_t runs, uint32_t n, uint64_t pos_rows,
-                         char err[OSMOS_ERR])
+bool q4x_mgpu_step_piped(Q4xForward *f, const Q4xRun *r, uint32_t runs, uint32_t n, uint64_t pos_rows, uint32_t ret_t0,
+                         uint32_t ret_k, char err[OSMOS_ERR])
 {
   const Q4xGeometry *g = &f->w->geo;
   const uint32_t hc = (uint32_t)g->hc, D = (uint32_t)g->n_embd;
@@ -683,7 +693,7 @@ bool q4x_mgpu_step_piped(Q4xForward *f, const Q4xRun *r, uint32_t runs, uint32_t
   {
     ok = hipSetDevice(f->device_id) == hipSuccess && gpu_event_wait(f->pipe_ev[c], false) &&
          hipSetDevice(st1->device_id) == hipSuccess &&
-         pipe_stage1_chunk(f, st1, r, runs, off[c], len[c], st1->pipe_ev[c], err);
+         pipe_stage1_chunk(f, st1, r, runs, off[c], len[c], ret_t0, ret_k, st1->pipe_ev[c], err);
     if (ok && c + 2u < n_chunks)
       ok = hipSetDevice(f->device_id) == hipSuccess &&
            pipe_stage0_chunk(f, r, runs, off[c + 2u], len[c + 2u], f->pipe_ev[c + 2u], err);
@@ -707,7 +717,8 @@ bool q4x_mgpu_step_piped(Q4xForward *f, const Q4xRun *r, uint32_t runs, uint32_t
   (void)hipSetDevice(f->device_id);
   if (ok)
   {
-    ok = hipMemcpyAsync(f->b.h, f->h_bounce_h, (size_t)n * hd * F, hipMemcpyHostToDevice, f->s0) == hipSuccess;
+    ok = !ret_k || hipMemcpyAsync(f->b.h + (uint64_t)ret_t0 * hd, f->h_bounce_h + (uint64_t)ret_t0 * hd,
+                                  (size_t)ret_k * hd * F, hipMemcpyHostToDevice, f->s0) == hipSuccess;
     if (ok && f->n_taps > 0 && f->b.taps)
     {
       const uint64_t T = (uint64_t)f->n_taps * D;

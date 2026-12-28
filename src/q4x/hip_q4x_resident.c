@@ -213,7 +213,7 @@ bool q4x_repack_bf16r(Q4xForward *f, char *err)
 
 static bool q4x_mtp_head_eligible(const Q4xForward *f, uint32_t *out_ty, uint32_t *dv_out)
 {
-  if (!f || !f->is_primary || !f->mtp || !f->w || !f->w->output)
+  if (!f || !f->is_primary || (!f->mtp && !f->df) || !f->w || !f->w->output)
     return false;
   const Q4xGeometry *g = &f->w->geo;
   const uint32_t D = (uint32_t)g->n_embd, V = (uint32_t)g->n_vocab;
@@ -221,16 +221,23 @@ static bool q4x_mtp_head_eligible(const Q4xForward *f, uint32_t *out_ty, uint32_
     return false;
   const uint32_t dqt = f->dq_m || f->dq_ov ? q4x_dq_type(f, f->w->output) : q4x_dq_target(f, f->w->output);
   const uint32_t ty = dqt ? dqt : f->w->output->type;
-  /* Quantize wide row-major output heads (BF16/F16/Q8_0/Q6_K) to Q4_0 for 3.5x faster MTP drafting; leave already
-     compact (Q4/IQ4/Q5_KR) heads in place. */
+  /* Quantize wide row-major output heads (BF16/F16/Q8_0/Q6_K) to Q4_0 for ~3.5x faster MTP / DFlash2 drafting; leave
+     already compact (Q4/IQ4/Q5_KR) heads in place. */
   if (ty != QTYPE_BF16 && ty != QTYPE_F16 && ty != QTYPE_Q8_0 && ty != QTYPE_Q6_K)
     return false;
   if (!quant_known(ty))
     return false;
+  uint32_t dv = 0u;
+  if (f->mtp)
+    dv = Q4X_MTP_VOCAB < V ? Q4X_MTP_VOCAB : V;
+  if (f->df && f->df_vocab > dv)
+    dv = f->df_vocab < V ? f->df_vocab : V;
+  if (!dv)
+    return false;
   if (out_ty)
     *out_ty = ty;
   if (dv_out)
-    *dv_out = Q4X_MTP_VOCAB < V ? Q4X_MTP_VOCAB : V;
+    *dv_out = dv;
   return true;
 }
 
@@ -255,11 +262,16 @@ bool q4x_build_mtp_head(Q4xForward *f, char *err)
   const uint64_t rb = gpu_tensor_bytes_dq(f->w->output, dqt) / (uint64_t)V;
   const uint64_t bytes = (uint64_t)dv * (uint64_t)(D / QTYPE_Q4_0_VALUES) * QTYPE_Q4_0_BYTES;
   if (!gpu_q4_rows(f->ledger, out_ty, q4x_dev(f, f->w->output), rb, dv, D, &f->mtp_head))
+  {
+    if (!f->mtp)
+      return osmos_clear(err), true; /* tight VRAM: fall back to full w->output for DFlash2 */
     return osmos_fail(err, "GPU memory refused (the MTP head's shortlist)");
+  }
   if (!gpu_bufs_adopt(&f->bufs, f->ledger, &f->mtp_head, bytes))
     return ledger_free(f->ledger, f->mtp_head), f->mtp_head = NULL,
            osmos_fail(err, "out of memory (the MTP head's shortlist)");
   f->mtp_head_type = QTYPE_Q4_0;
+  f->mtp_head_rows = dv;
   return true;
 }
 
@@ -708,6 +720,8 @@ bool q4x_ple_stream(Q4xForward *f, char *err)
   const uint64_t rows = (uint64_t)f->max_tokens * f->w->geo.ple_heads;
   const uint64_t rb = q4x_ple_row_bytes(f);
   f->ple_fd = open(src->paths[t->file], O_RDONLY);
+  if (f->ple_fd >= 0)
+    (void)posix_fadvise(f->ple_fd, 0, 0, POSIX_FADV_RANDOM);
   if (f->ple_fd < 0 || !rb || rb > UINT32_MAX ||
       !(f->ple_read = rowread_create_cached(Q4X_ROW_THREADS, (uint32_t)rb, ROWREAD_CACHE_DEFAULT)) ||
       !(f->ple_off = malloc(rows * 8)) || !q4x_pinned(f, &f->ple_stage, rows * rb) ||

@@ -768,10 +768,13 @@ bool q4x_step_spans(Q4xForward *f, Q4xSeq *const *seqs, const uint32_t *lens, ui
                          !host_slots_bytes(f->ex.slots) && !host_slots_bytes(f->stages[1]->ex.slots) && !f->probe && !f->tap &&
                          !f->recur && !f->npu && n >= Q4X_PIPE_MIN_TOK && f->pipe_ev[0] && f->stages[1]->pipe_ev[0];
   bool graphed = false;
+  /* Return only the rows Stage 0's end_mix/MTP/probe actually reads (-134 MiB/chunk PCIe traffic on kept=0/1 prefill) */
+  const uint32_t ret_t0 = (f->mtp || f->probe || !kept || ns > 1) ? 0u : sp_t[0];
+  const uint32_t ret_k = (f->mtp || f->probe || (kept && ns > 1)) ? n : kept ? sp_k[0] : 0u;
   if (ok && pipe_2gpu)
   {
     stage = "a pipelined multi-GPU step";
-    ok = q4x_mgpu_step_piped(f, r, runs, n, pos_rows, err);
+    ok = q4x_mgpu_step_piped(f, r, runs, n, pos_rows, ret_t0, ret_k, err);
   }
   else
   {
@@ -818,7 +821,7 @@ bool q4x_step_spans(Q4xForward *f, Q4xSeq *const *seqs, const uint32_t *lens, ui
              q4x_hc_combine(b->h, b->out, b->inj, n, (uint32_t)g->hc, (uint32_t)g->n_embd, 1.0f / (float)g->hc, f->s0),
         pending = false;
       if (ok)
-        stage = "a multi-GPU stage", ok = q4x_mgpu_step(f, r, runs, n, pos_rows, err);
+        stage = "a multi-GPU stage", ok = q4x_mgpu_step(f, r, runs, n, pos_rows, ret_t0, ret_k, err);
     }
   }
   const bool graphed_tail = graphed && f->n_stages == 1u;
