@@ -20,10 +20,20 @@ bool schema_string_limits(SchemaCtx *ctx, const Json *schema, SchemaStringLimits
     return schema_fail(ctx, "schema: combining 'pattern' and 'format' is not supported"), false;
   if ((out->pattern || out->format) && (out->min || j_max))
     return schema_fail(ctx, "schema: combining 'pattern'/'format' with 'minLength'/'maxLength' is not supported"), false;
-  if (out->pattern && out->pattern->type != JSON_STRING)
+  if (out->pattern && (out->pattern->type != JSON_STRING || memchr(out->pattern->s, '\0', out->pattern->len)))
     return schema_fail(ctx, "schema: 'pattern' must be a string"), false;
-  if (out->format && out->format->type != JSON_STRING)
+  if (out->format && (out->format->type != JSON_STRING || memchr(out->format->s, '\0', out->format->len)))
     return schema_fail(ctx, "schema: 'format' must be a string"), false;
+  return true;
+}
+
+static bool rule_may_write_all(const GrammarBuilder *b, int32_t first, const char *s, size_t n)
+{
+  if (!n)
+    return false;
+  for (size_t i = 0; i < n; i++)
+    if (!gram_build_writes(b, first, (uint8_t)s[i]))
+      return false;
   return true;
 }
 
@@ -39,11 +49,25 @@ int32_t schema_compile_string(SchemaCtx *ctx, const Json *schema)
   gram_build_alt(b, r);
   gram_build_put(b, r, gram_build_text(b, "\""));
   if (lim.pattern || lim.format)
-    gram_build_put(b, r, gram_elem_rule(schema_compile_limited(ctx, &lim, false)));
+  {
+    const int32_t first = gram_build_rule(b);
+    GRAM_ALT(b, first, gram_elem_rule(schema_compile_limited(ctx, &lim, false)));
+    if (gram_build_ok(b) && schema_has_str_restrict(ctx))
+    {
+      if ((ctx->str_no_amp && gram_build_writes(b, first, '&')) ||
+          rule_may_write_all(b, first, ctx->str_forbid, ctx->str_forbid_len))
+        return schema_fail(ctx, "schema: pattern could emit text forbidden by its parameter framing"), -1;
+    }
+    gram_build_put(b, r, gram_elem_rule(first));
+  }
   else if (lim.max)
   {
-    const GramByteClass chars = schema_jstr_class();
-    const GramSpan sp = {.cls = (uint32_t)gram_build_add_class(b, &chars), .forbid = -1, .min = lim.min, .max = lim.max};
+    const GramByteClass chars = schema_jstr_class_for(ctx);
+    const GramSpan sp = {.cls = (uint32_t)gram_build_add_class(b, &chars),
+                         .forbid = ctx->str_forbid_len ? gram_build_add_forbid(b, ctx->str_forbid, ctx->str_forbid_len)
+                                                       : -1,
+                         .min = lim.min,
+                         .max = lim.max};
     gram_build_put(b, r, gram_elem_span(gram_build_add_span(b, &sp)));
   }
   gram_build_put(b, r, gram_build_text(b, "\""));

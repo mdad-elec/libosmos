@@ -5,9 +5,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* a state is ~2 KB (its set and its row): 16 MB at most a lane */
-#define DFA_MAX_STATES 8192u
+/* hard cap on states and resident heap bytes per lane (never exceeds 16 MiB even on max-width stack sets) */
+#define DFA_MAX_STATES  8192u
 #define DFA_INIT_STATES 64u
+#define DFA_MAX_BYTES   (16u << 20)
 
 void gram_dfa_free(GramDfa *d)
 {
@@ -17,10 +18,10 @@ void gram_dfa_free(GramDfa *d)
   memset(d, 0, sizeof *d);
 }
 
-void gram_dfa_reset(GramDfa *d, uint64_t ir_hash)
+void gram_dfa_reset(GramDfa *d, uint64_t ir_uid)
 {
   gram_dfa_free(d);
-  d->ir_hash = ir_hash;
+  d->ir_uid = ir_uid;
 }
 
 static bool dfa_grow(GramDfa *d)
@@ -57,6 +58,9 @@ int32_t gram_dfa_state(GramDfa *d, const GramStackSet *ss)
       return (int32_t)d->slots[k] - 1;
   if (d->n == DFA_MAX_STATES)
     return GRAM_DFA_FULL;
+  const size_t sb = sizeof(GramStackSet) + (size_t)ss->off[ss->n_stacks] * sizeof(GramFrame) + sizeof(int32_t[256]);
+  if (sb > DFA_MAX_BYTES || d->bytes > DFA_MAX_BYTES - sb)
+    return GRAM_DFA_FULL;
   GramStackSet *s = calloc(1, sizeof *s);
   if (!s || !gram_ss_copy(s, ss))
     return free(s), GRAM_DFA_OOM;
@@ -64,6 +68,7 @@ int32_t gram_dfa_state(GramDfa *d, const GramStackSet *ss)
     d->next[d->n][b] = GRAM_DFA_UNKNOWN;
   d->states[d->n] = s;
   d->slots[k] = d->n + 1u;
+  d->bytes += sb;
   return (int32_t)d->n++;
 }
 

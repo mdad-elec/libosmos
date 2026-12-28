@@ -270,7 +270,11 @@ static int32_t muse_calls(const Calls *c)
   free(m.rest);
   const int32_t next = dg_open(bc);
   dg_tag(bc, next, MUSECHAT_EOM MUSECHAT_START "assistant to=");
-  return list(c, one, next);
+  const int32_t opt_eom = dg_open(bc);
+  gram_build_alt(bc->b, opt_eom), dg_tag(bc, opt_eom, MUSECHAT_EOM);
+  const int32_t r = dg_open(bc);
+  dg_rule(bc, r, list(c, one, next)), dg_rule(bc, r, opt_eom);
+  return r;
 }
 
 int32_t dg_compile_calls_block(BuildCtx *bc, const ToolList *tl, const int32_t *sel, size_t n_sel, bool parallel)

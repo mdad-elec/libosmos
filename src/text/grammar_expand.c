@@ -205,7 +205,7 @@ static bool expand_into(const GrammarIr *ir, const WorkStack *seeds, uint32_t n_
 {
   enum
   {
-    WORK_INIT = 64u,
+    WORK_INIT = 4u,
     WORK_MAX = 4096u,
     MAX_STEPS = 16384u,
   };
@@ -241,7 +241,7 @@ static bool expand_into(const GrammarIr *ir, const WorkStack *seeds, uint32_t n_
   }
 
   uint32_t steps = 0;
-  while (ok && sp > 0)
+  while (ok && sp > 0 && !out->overflowed)
   {
     if (++steps > MAX_STEPS)
     {
@@ -264,8 +264,11 @@ static bool expand_into(const GrammarIr *ir, const WorkStack *seeds, uint32_t n_
       const GramRule *ru = &ir->rules[e.a];
       const bool tail = (top.elem + 1u == al->n_elems);
       const uint16_t next_depth = tail ? cur.depth : (uint16_t)(cur.depth + 1u);
-      if (next_depth > GRAM_MAX_DEPTH) /* nested as deep as it may: the ways to close remain */
-        continue;
+      if (next_depth > GRAM_MAX_DEPTH)
+      {
+        out->overflowed = true;
+        break;
+      }
       for (uint32_t ai = 0; ai < ru->n_alts; ai++)
       {
         if (sp == cap)
@@ -398,8 +401,8 @@ bool gram_ss_step_byte(const GrammarIr *ir, const GramStackSet *in, uint8_t byte
   if (in->n_stacks == 0)
     return gram_ss_rehash(out), true;
 
-  WorkStack local_seeds[64];
-  WorkStack *seeds = in->n_stacks <= 64u ? local_seeds : malloc(in->n_stacks * sizeof *seeds);
+  WorkStack local_seeds[4];
+  WorkStack *seeds = in->n_stacks <= 4u ? local_seeds : malloc(in->n_stacks * sizeof *seeds);
   if (!seeds)
     return false;
   uint32_t n_seeds = 0;
@@ -511,12 +514,13 @@ bool gram_ss_step_tok(const GrammarIr *ir, const GramStackSet *in, int32_t tok_i
   if (in->n_stacks == 0)
     return gram_ss_rehash(out), true;
 
-  WorkStack local_seeds[64];
-  WorkStack *seeds = in->n_stacks <= 64u ? local_seeds : malloc(in->n_stacks * sizeof *seeds);
+  WorkStack local_seeds[4];
+  WorkStack *seeds = in->n_stacks <= 4u ? local_seeds : malloc(in->n_stacks * sizeof *seeds);
   if (!seeds)
     return false;
   uint32_t n_seeds = 0;
   const bool is_stop = gram_ir_is_stop(ir, tok_id);
+  const bool is_ban = gram_ir_is_ban_tok(ir, tok_id);
 
   for (uint32_t s = 0; s < in->n_stacks; s++)
   {
@@ -535,7 +539,7 @@ bool gram_ss_step_tok(const GrammarIr *ir, const GramStackSet *in, int32_t tok_i
       dst->f[depth - 1u].elem++;
       dst->f[depth - 1u].sub = 0;
     }
-    else if (e.kind == GRAM_UNTIL_TOK && !is_stop)
+    else if (e.kind == GRAM_UNTIL_TOK && ((int32_t)e.a == tok_id || (!is_stop && !is_ban)))
     {
       WorkStack *dst = &seeds[n_seeds++];
       dst->depth = (uint16_t)depth;
@@ -592,6 +596,20 @@ static uint8_t classify_utf8_star(const GramByteClass *c)
   return 0;
 }
 
+static bool fast_bytes_overlap(uint8_t fk, const GramByteClass *other)
+{
+  uint64_t lo = ~UINT64_C(0), hi = ~UINT64_C(0);
+  if (fk == 2)
+    lo &= ~(UINT64_C(1) << 0x3Cu);
+  else if (fk == 3)
+  {
+    lo &= (~UINT64_C(0) << 0x20u) & ~(UINT64_C(1) << 0x22u);
+    hi &= ~(UINT64_C(1) << (0x5Cu - 64u));
+  }
+  const uint64_t utf8_hi = ((UINT64_C(1) << (0xF4u - 192u + 1u)) - 1u) & ~((UINT64_C(1) << (0xC2u - 192u)) - 1u);
+  return ((other->bits[0] & lo) | (other->bits[1] & hi) | (other->bits[3] & utf8_hi)) != 0;
+}
+
 void gram_ss_first_bytes(const GrammarIr *ir, const GramStackSet *ss, GramByteClass *out_bytes,
                          bool *out_has_until_tok, uint8_t *out_fast_kind)
 {
@@ -599,6 +617,8 @@ void gram_ss_first_bytes(const GrammarIr *ir, const GramStackSet *ss, GramByteCl
   if (out_has_until_tok)
     *out_has_until_tok = false;
   uint8_t fast = 0; /* lower nonzero = stronger (1=all_utf8, 2=no_lt, 3=json_str) */
+  int32_t fast_idx = -1;
+  uint32_t n_fast_stacks = 0;
   const GramByteClass utf8_all = gram_text_any();
 
   for (uint32_t s = 0; s < ss->n_stacks; s++)
@@ -627,8 +647,12 @@ void gram_ss_first_bytes(const GrammarIr *ir, const GramStackSet *ss, GramByteCl
       if (top.sub == 0)
       {
         const uint8_t fk = classify_utf8_star(&ir->classes[e.a]);
-        if (fk != 0 && (fast == 0 || fk < fast))
-          fast = fk;
+        if (fk != 0)
+        {
+          n_fast_stacks++;
+          if (fast == 0 || fk < fast)
+            fast = fk, fast_idx = (int32_t)s;
+        }
       }
       break;
     case GRAM_FORBID_STAR:
@@ -639,8 +663,12 @@ void gram_ss_first_bytes(const GrammarIr *ir, const GramStackSet *ss, GramByteCl
       if (u0 == 0 && k0 == 0)
       {
         const GramForbid *fb = &ir->forbids[e.a];
-        if (ir->bytes[fb->off] == '<' && (fast == 0 || 2 < fast))
-          fast = 2; /* bs_no_lt */
+        if (ir->bytes[fb->off] == '<')
+        {
+          n_fast_stacks++;
+          if (fast == 0 || 2 < fast)
+            fast = 2, fast_idx = (int32_t)s; /* bs_no_lt */
+        }
       }
       break;
     }
@@ -654,6 +682,40 @@ void gram_ss_first_bytes(const GrammarIr *ir, const GramStackSet *ss, GramByteCl
     case GRAM_TOK:
     default:
       break;
+    }
+  }
+  /* A fast-accept bitset is exact only if no sibling stack can step on any fast-accepted byte. */
+  if (out_fast_kind && fast != 0 && ss->n_stacks > 1u)
+  {
+    if (n_fast_stacks > 1u)
+      fast = 0;
+    else
+    {
+      GramByteClass other;
+      gram_class_clear(&other);
+      for (uint32_t s = 0; s < ss->n_stacks; s++)
+      {
+        if ((int32_t)s == fast_idx)
+          continue;
+        const uint32_t off = ss->off[s];
+        const uint32_t depth = ss->off[s + 1u] - off;
+        const GramFrame top = ss->frames[off + depth - 1u];
+        const GramAlt *al = &ir->alts[top.alt];
+        const GramElem e = ir->elems[al->elem_off + top.elem];
+        if (e.kind == GRAM_LIT && top.sub < e.b)
+          gram_class_set(&other, ir->bytes[e.a + top.sub]);
+        else if (e.kind == GRAM_BYTE_CLASS)
+          for (int k = 0; k < 4; k++)
+            other.bits[k] |= ir->classes[e.a].bits[k];
+        else if (e.kind == GRAM_UTF8_CHAR || e.kind == GRAM_UTF8_STAR)
+          gram_text_bytes(&ir->classes[e.a], (uint8_t)top.sub, &other);
+        else if (e.kind == GRAM_FORBID_STAR)
+          gram_text_bytes(&utf8_all, (uint8_t)(top.sub >> 8), &other);
+        else if (e.kind == GRAM_SPAN)
+          gram_text_bytes(&ir->classes[ir->spans[e.a].cls], (uint8_t)(top.sub >> 8), &other);
+      }
+      if (fast_bytes_overlap(fast, &other))
+        fast = 0;
     }
   }
   if (out_fast_kind)
@@ -714,7 +776,7 @@ static bool span_takes_plain(const GrammarIr *ir, const GramSpan *sp, GramFrame 
 
 bool gram_ss_plain_room(const GrammarIr *ir, const GramStackSet *ss, uint32_t *room)
 {
-  uint32_t most = 0;
+  uint32_t most = 0, total_stacks = 0;
   GramStackSet one = {0}, after = {0};
   bool ok = !ss->overflowed;
   for (uint32_t s = 0; ok && s < ss->n_stacks; s++)
@@ -735,6 +797,9 @@ bool gram_ss_plain_room(const GrammarIr *ir, const GramStackSet *ss, uint32_t *r
       ws.f[depth - 1u].elem++, ws.f[depth - 1u].count = 0;
       gram_ss_clear(&after);
       ok = expand_into(ir, &ws, 1, &after) && !after.overflowed && (after.n_stacks > 0 || after.can_stop);
+      total_stacks += 1u + after.n_stacks;
+      if (total_stacks > GRAM_MAX_STACKS)
+        ok = false;
       gram_ss_first_bytes(ir, &after, &first, &until, NULL);
     }
     else

@@ -22,7 +22,7 @@
 #define GRAM_MAX_SPANS      1024u
 #define GRAM_MAX_FORBID_LEN 128u
 #define GRAM_MAX_STOPS      16u
-#define GRAM_MAX_BANS       32u
+#define GRAM_MAX_BANS       64u
 #define GRAM_MAX_TRIG_SEQS  4u
 #define GRAM_MAX_IR_BYTES   (768u << 10)
 #define GRAM_MAX_STACKS     256u

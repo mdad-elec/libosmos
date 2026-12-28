@@ -125,7 +125,9 @@ bool engine_grammar(Engine *e, Run *r, const char *b64, size_t b64_len, bool *se
   {
     osmos_fail(err, "%s", r->err[0] ? r->err : "the engine refused the grammar");
     if (server_err &&
-        (!strcmp(err, "the engine exited") || !strcmp(err, "out of memory") || !strncmp(err, "malformed ", 10)))
+        (!strcmp(err, "the engine exited") || !strcmp(err, "out of memory") || !strncmp(err, "malformed ", 10) ||
+         strstr(err, "GRAMMAR: tokenizer") || strstr(err, "GRAMMAR: vocab trie") ||
+         strstr(err, "GRAMMAR: engine has no tokenizer") || strstr(err, "GRAMMAR: empty tokenizer")))
       *server_err = true;
   }
   pthread_mutex_unlock(&r->mu);

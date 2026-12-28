@@ -2866,6 +2866,10 @@ static void test_anthropic_api(void)
       "{\"model\":\"m\",\"max_tokens\":64,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t\",\"content\":[{\"type\":\"tool_reference\"}]}]}]}",
       "{\"model\":\"m\",\"max_tokens\":64,\"output_config\":{\"effort\":\"huge\"},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
       "{\"model\":\"m\",\"max_tokens\":64,\"output_config\":{\"format\":{\"type\":\"json_schema\"}},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+      "{\"model\":\"m\",\"max_tokens\":64,\"output_config\":{\"bogus\":1},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+      "{\"model\":\"m\",\"max_tokens\":64,\"tool_choice\":{\"type\":\"auto\",\"bogus\":1},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+      "{\"model\":\"m\",\"max_tokens\":64,\"tool_choice\":{\"type\":\"auto\",\"name\":\"f\"},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+      "{\"model\":\"m\",\"max_tokens\":64,\"tool_choice\":{\"type\":\"none\",\"disable_parallel_tool_use\":true},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
   };
   for (size_t i = 0; i < sizeof bad_cases / sizeof *bad_cases; i++)
   {
@@ -2960,6 +2964,33 @@ static void test_anthropic_api(void)
     CHECK(l1.repeat_count == 1 && l1.unchanged_repeats == 1);
     CHECK(l2.repeat_count == 2 && l2.unchanged_repeats == 2);
     json_free(m1), json_free(m2);
+  }
+  /* 9) OpenAI outer tool.strict type check & engine_grammar server-side init error -> server_err=true */
+  {
+    const char *bad_outer_strict =
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],"
+        "\"tools\":[{\"type\":\"function\",\"strict\":\"yes\",\"function\":{\"name\":\"f\"}}]}";
+    Json *jb = json_parse(bad_outer_strict, strlen(bad_outer_strict), err);
+    CHECK(jb && !request_read(jb, ds, false, false, 0, 1, 0, NULL, &rq, err) && strstr(err, "strict"));
+    json_free(jb);
+
+    osmos_clear(err);
+    Engine e;
+    char *argv[] = {"/bin/sh", "-c",
+                    "printf 'READY 4096\\n'; read line; printf 'ERR 1 GRAMMAR: vocab trie init failed: bad\\n'; sleep 1",
+                    NULL};
+    CHECK(engine_start(&e, argv, false, -1, err));
+    for (int i = 0; i < 200 && !engine_ready(&e, NULL); i++)
+      usleep(10 * 1000);
+    CHECK(engine_ready(&e, NULL));
+    Run *r = engine_open(&e, err);
+    CHECK(r != NULL);
+    bool srv_err = false;
+    const bool ok = engine_grammar(&e, r, "QUJD", 4, &srv_err, err);
+    CHECK(!ok && srv_err && strstr(err, "vocab trie"));
+    engine_release(&e, r);
+    (void)engine_quit(&e, 0, NULL);
+    engine_destroy(&e);
   }
   printf("  Anthropic /v1/messages translation, budget-oom safety, prompt-open & error envelopes ok\n");
 }

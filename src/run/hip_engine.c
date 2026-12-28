@@ -653,21 +653,25 @@ bool osmos_greedy_masked(Osmos *e, uint32_t row0, uint32_t rows, const uint32_t 
   KeptView k;
   if (!kept_contiguous(e, row0, rows, &k, err))
     return false;
-  if (!kept_need(&k, row0, rows, INFINITY))
-    return osmos_fail(err, "a GPU call failed (the rows' scores)");
   if (!ensure_mask_buf(e, rows, true, err))
     return false;
+  if (!kept_need(&k, row0, rows, INFINITY))
+    return osmos_fail(err, "a GPU call failed (the rows' scores)");
   const hipStream_t st = (hipStream_t)k.stream;
   const float *dev = k.logits + (uint64_t)k.slot[row0] * k.V;
   for (uint32_t off = 0; off < rows; off += e->mask_cap)
   {
     const uint32_t nr = rows - off < e->mask_cap ? rows - off : e->mask_cap;
-    if (!stage_masks(e, mask, mask_stride, off, nr, st) ||
-        !ops_argmax_masked(dev + (uint64_t)off * k.V, e->vocab, nr, k.V, e->dmask, words, e->dpick, e->arg_scr,
+    if (!stage_masks(e, mask, mask_stride, off, nr, st))
+      return osmos_fail(err, "a GPU call failed (a masked greedy token)");
+    if (!ops_argmax_masked(dev + (uint64_t)off * k.V, e->vocab, nr, k.V, e->dmask, words, e->dpick, e->arg_scr,
                            k.stream) ||
         hipMemcpyAsync(e->hpick, e->dpick, (size_t)nr * sizeof *ids, hipMemcpyDeviceToHost, st) != hipSuccess ||
         !sample_wait(&k, st))
+    {
+      (void)sample_wait(&k, st);
       return osmos_fail(err, "a GPU call failed (a masked greedy token)");
+    }
     memcpy(ids + off, e->hpick, (size_t)nr * sizeof *ids);
     for (uint32_t i = 0; i < nr; i++)
       if (ids[off + i] < 0)
@@ -689,7 +693,18 @@ bool osmos_sample_masked(Osmos *e, uint32_t row0, uint32_t rows, const OsmosSamp
   {
     if (seeds && pos)
       return osmos_sample_rows(e, row0, rows, s, seeds, pos, ids, err);
-    return osmos_sample_batch(e, row0, rows, s, pos0, ids, err);
+    if (!seeds && !pos)
+      return osmos_sample_batch(e, row0, rows, s, pos0, ids, err);
+    if (!rows)
+      return osmos_fail(err, "no engine or rows");
+    uint64_t *tmp = malloc((size_t)rows * sizeof *tmp);
+    if (!tmp)
+      return osmos_fail(err, "out of memory");
+    for (uint32_t i = 0; i < rows; i++)
+      tmp[i] = seeds ? (pos0 + i) : s->seed;
+    const bool ok = osmos_sample_rows(e, row0, rows, s, seeds ? seeds : tmp, pos ? pos : tmp, ids, err);
+    free(tmp);
+    return ok;
   }
   if (!e || !ids || !rows)
     return osmos_fail(err, "no engine or rows");
@@ -701,10 +716,10 @@ bool osmos_sample_masked(Osmos *e, uint32_t row0, uint32_t rows, const OsmosSamp
   KeptView k;
   if (!kept_contiguous(e, row0, rows, &k, err))
     return false;
-  if (!kept_need(&k, row0, rows, INFINITY))
-    return osmos_fail(err, "a GPU call failed (the rows' scores)");
   if (!ensure_mask_buf(e, rows, false, err))
     return false;
+  if (!kept_need(&k, row0, rows, INFINITY))
+    return osmos_fail(err, "a GPU call failed (the rows' scores)");
   const hipStream_t st = (hipStream_t)k.stream;
   const float *dev = k.logits + (uint64_t)k.slot[row0] * k.V;
   for (uint32_t off = 0; off < rows; off += e->mask_cap)
@@ -713,12 +728,16 @@ bool osmos_sample_masked(Osmos *e, uint32_t row0, uint32_t rows, const OsmosSamp
     float u[OSMOS_SAMPLE_MAX];
     for (uint32_t i = 0; i < nr; i++)
       u[i] = ops_draw_uniform(seeds ? seeds[off + i] : s->seed, pos ? pos[off + i] : pos0 + off + i);
-    if (!stage_masks(e, mask, mask_stride, off, nr, st) ||
-        !ops_sample_masked_batch(dev + (uint64_t)off * k.V, e->vocab, nr, k.V, s->temperature, s->top_p, s->top_k,
+    if (!stage_masks(e, mask, mask_stride, off, nr, st))
+      return osmos_fail(err, "a GPU call failed (a masked sampled token)");
+    if (!ops_sample_masked_batch(dev + (uint64_t)off * k.V, e->vocab, nr, k.V, s->temperature, s->top_p, s->top_k,
                                  s->min_p, u, e->dmask, words, e->dpick, e->samp_scr, k.stream) ||
         hipMemcpyAsync(e->hpick, e->dpick, (size_t)nr * sizeof *ids, hipMemcpyDeviceToHost, st) != hipSuccess ||
         !sample_wait(&k, st))
+    {
+      (void)sample_wait(&k, st);
       return osmos_fail(err, "a GPU call failed (a masked sampled token)");
+    }
     memcpy(ids + off, e->hpick, (size_t)nr * sizeof *ids);
     for (uint32_t i = 0; i < nr; i++)
       if (ids[off + i] < 0)

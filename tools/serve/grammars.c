@@ -9,8 +9,8 @@
 #include "osmos/text/tokenizer.h"
 #include "serve.h"
 
-#define SERVE_GRAM_INIT_CAP 16u    /* initial staged-table slot capacity (matches images.c) */
-#define SERVE_GRAM_IR_OVERHEAD 64u /* per-staged-entry metadata overhead for memory-cap accounting */
+#define SERVE_GRAM_INIT_CAP    16u   /* initial staged-table slot capacity (matches images.c) */
+#define SERVE_GRAM_IR_OVERHEAD 4608u /* GrammarIr struct + fixed arrays overhead for memory-cap accounting */
 
 typedef struct GgufVocabCtx
 {
@@ -57,18 +57,6 @@ static void drop_at(Grammars *s, uint32_t i)
   s->v[i] = s->v[--s->n];
 }
 
-static bool evict_oldest_other(Grammars *s, long long keep_rid)
-{
-  int64_t best = -1;
-  for (uint32_t i = 0; i < s->n; i++)
-    if (s->v[i].rid != keep_rid && (best < 0 || s->v[i].seq < s->v[best].seq))
-      best = (int64_t)i;
-  if (best < 0)
-    return false;
-  drop_at(s, (uint32_t)best);
-  return true;
-}
-
 static bool ensure_vocab_trie(Grammars *s, char err[OSMOS_ERR])
 {
   if (s->vt)
@@ -83,39 +71,41 @@ bool grammars_give(Grammars *s, uint32_t expected_vocab, long long rid, const ch
                    char err[OSMOS_ERR])
 {
   osmos_clear(err);
-  if (!ensure_vocab_trie(s, err))
-    return false;
-  const int32_t vt_v = vocab_trie_vocab(s->vt);
-  if (vt_v <= 0)
-    return osmos_fail(err, "GRAMMAR: empty tokenizer vocabulary");
-  const int32_t lim_v = (expected_vocab > 0 && expected_vocab < (uint32_t)vt_v) ? (int32_t)expected_vocab : vt_v;
+  const size_t bytes_max = s->bytes_max ? s->bytes_max : SERVE_GRAM_BYTES_MAX;
+  const size_t ir_bytes = (b64_len / 4u) * 3u + SERVE_GRAM_IR_OVERHEAD;
+  if (ir_bytes > bytes_max)
+    return osmos_fail(err, "GRAMMAR: IR exceeds staged grammar memory limit (%.2f MiB)",
+                      (double)bytes_max / (double)(1ull << 20));
 
-  GrammarIr *ir = grammar_ir_decode_b64(b64, b64_len, lim_v, err);
+  /* Decode and structurally validate base64 IR BEFORE lazy VocabTrie load so bad wire input never triggers load DoS */
+  GrammarIr *ir = grammar_ir_decode_b64(b64, b64_len, 0, err);
   if (!ir)
     return false;
 
-  const size_t ir_bytes = (b64_len / 4u) * 3u + SERVE_GRAM_IR_OVERHEAD;
-  const size_t bytes_max = s->bytes_max ? s->bytes_max : SERVE_GRAM_BYTES_MAX;
-  if (ir_bytes > bytes_max)
+  if (!ensure_vocab_trie(s, err))
+    return grammar_ir_destroy(ir), false;
+  const int32_t vt_v = vocab_trie_vocab(s->vt);
+  if (vt_v <= 0)
+    return grammar_ir_destroy(ir), osmos_fail(err, "GRAMMAR: empty tokenizer vocabulary");
+  const int32_t lim_v = (expected_vocab > 0 && expected_vocab < (uint32_t)vt_v) ? (int32_t)expected_vocab : vt_v;
+  if (!grammar_ir_validate(ir, lim_v, err))
+    return grammar_ir_destroy(ir), false;
+
+  /* Count any existing entry for this rid (replaced atomically) without ever evicting a live peer */
+  uint32_t freed_slots = 0;
+  size_t freed_bytes = 0;
+  for (uint32_t i = 0; i < s->n; i++)
+    if (s->v[i].rid == rid)
+      freed_slots++, freed_bytes += s->v[i].bytes;
+  const uint32_t other_n = s->n - freed_slots;
+  const size_t other_bytes = s->bytes >= freed_bytes ? s->bytes - freed_bytes : 0;
+  if ((s->cap_max && other_n >= s->cap_max) || other_bytes > bytes_max - ir_bytes)
     return grammar_ir_destroy(ir),
-           osmos_fail(err, "GRAMMAR: IR exceeds staged grammar memory limit (%.2f MiB)",
+           osmos_fail(err, "GRAMMAR: staged grammar limit reached (%u max, %.2f MiB total)", s->cap_max,
                       (double)bytes_max / (double)(1ull << 20));
 
-  for (uint32_t i = 0; i < s->n;)
-    if (s->v[i].rid == rid)
-      drop_at(s, i);
-    else
-      i++;
-
-  while ((s->cap_max && s->n >= s->cap_max) || s->bytes > bytes_max - ir_bytes)
-  {
-    if (!evict_oldest_other(s, rid))
-      return grammar_ir_destroy(ir),
-             osmos_fail(err, "GRAMMAR: staged grammar limit reached (%u max, %.2f MiB total)", s->cap_max,
-                        (double)bytes_max / (double)(1ull << 20));
-  }
-
-  if (s->n == s->cap)
+  /* Grow before dropping any old entry for rid so OOM leaves existing state untouched */
+  if (freed_slots == 0 && s->n == s->cap)
   {
     const uint32_t cap = s->cap ? 2u * s->cap : SERVE_GRAM_INIT_CAP;
     GivenGrammar *v = realloc(s->v, (size_t)cap * sizeof *v);
@@ -123,6 +113,12 @@ bool grammars_give(Grammars *s, uint32_t expected_vocab, long long rid, const ch
       return grammar_ir_destroy(ir), osmos_fail(err, "out of memory");
     s->v = v, s->cap = cap;
   }
+
+  for (uint32_t i = 0; i < s->n;)
+    if (s->v[i].rid == rid)
+      drop_at(s, i);
+    else
+      i++;
 
   s->v[s->n++] = (GivenGrammar){rid, ++s->seq, ir_bytes, ir};
   s->bytes += ir_bytes;

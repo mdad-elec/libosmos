@@ -36,13 +36,37 @@ static void add_char(SchemaCtx *ctx, int32_t rule, uint32_t c, bool raw_mode)
   free(json.p);
 }
 
-/* rule takes one of cls: in a JSON string, those it escapes each by their escape */
+/* rule takes one of cls: in a JSON string, factor all backslash escapes behind one '\' to avoid 34-way stack fanout */
 static void add_class(SchemaCtx *ctx, int32_t rule, const GramByteClass *cls, bool raw_mode)
 {
   GramByteClass plain = *cls;
-  for (unsigned c = 0; c < 0x80u && !raw_mode; c++)
-    if (gram_class_has(cls, c) && (c < 0x20u || c == '"' || c == '\\'))
-      gram_class_clr(&plain, c), add_char(ctx, rule, c, false);
+  if (!raw_mode)
+  {
+    int32_t esc = -1;
+    for (unsigned c = 0; c < 0x80u; c++)
+    {
+      if (!gram_class_has(cls, c) || !(c < 0x20u || c == '"' || c == '\\'))
+        continue;
+      gram_class_clr(&plain, c);
+      char ch = (char)c;
+      JsonBuf json = {0};
+      json_dump_string(&json, &ch, 1);
+      if (json.oom || !json.p || json.n < 4u)
+      {
+        free(json.p);
+        schema_fail(ctx, "schema: out of memory");
+        return;
+      }
+      if (esc < 0)
+      {
+        esc = gram_build_rule(ctx->b);
+        GRAM_ALT(ctx->b, rule, gram_build_text(ctx->b, "\\"), gram_elem_rule(esc));
+      }
+      /* json.p is "\"\\<suffix>\"" -> skip opening quote and leading backslash */
+      GRAM_ALT(ctx->b, esc, gram_build_lit(ctx->b, json.p + 2, json.n - 3u));
+      free(json.p);
+    }
+  }
   if (plain.bits[0] || plain.bits[1] || plain.bits[2])
     GRAM_ALT(ctx->b, rule, gram_elem_utf8_char(gram_build_add_class(ctx->b, &plain)));
 }
@@ -217,10 +241,12 @@ int32_t schema_compile_pattern(SchemaCtx *ctx, const char *pat, size_t len, bool
 
 /* ---- Standard JSON Schema String Formats ---- */
 
-#define RX_DATE  "[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])"
-#define RX_TIME  "([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\.[0-9]+)?([Zz]|[+-]([01][0-9]|2[0-3]):[0-5][0-9])"
-#define RX_OCTET "(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])"
-#define RX_LABEL "[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+#define RX_DATE                                                                                                        \
+  "[0-9]{4}-((0[13578]|1[02])-(0[1-9]|[12][0-9]|3[01])|(0[469]|11)-(0[1-9]|[12][0-9]|30)|02-(0[1-9]|[12][0-9]))"
+#define RX_TIME        "([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\.[0-9]+)?([Zz]|[+-]([01][0-9]|2[0-3]):[0-5][0-9])"
+#define RX_OCTET       "(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])"
+#define RX_LABEL       "[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+#define RX_EMAIL_LOCAL "[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+(\\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*"
 
 int32_t schema_compile_limited(SchemaCtx *ctx, const SchemaStringLimits *lim, bool raw_mode)
 {
@@ -229,13 +255,15 @@ int32_t schema_compile_limited(SchemaCtx *ctx, const SchemaStringLimits *lim, bo
       {"time", "^" RX_TIME "$"},
       {"date-time", "^" RX_DATE "[Tt]" RX_TIME "$"},
       {"uuid", "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"},
-      {"email", "^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(\\.[A-Za-z0-9-]+)+$"},
+      {"email", "^" RX_EMAIL_LOCAL "@" RX_LABEL "(\\." RX_LABEL ")+$"},
       {"ipv4", "^(" RX_OCTET "\\.){3}" RX_OCTET "$"},
-      {"uri", "^[A-Za-z][A-Za-z0-9+.-]*://[^\\s\"\\\\<>]+$"},
+      {"uri", "^[A-Za-z][A-Za-z0-9+.-]*://[^\\x00-\\x20\"\\\\<>\\x7f]+$"},
       {"hostname", "^" RX_LABEL "(\\." RX_LABEL ")*$"},
   };
   if (lim->pattern)
     return schema_compile_pattern(ctx, lim->pattern->s, lim->pattern->len, raw_mode);
+  if (memchr(lim->format->s, '\0', lim->format->len))
+    return schema_fail(ctx, "schema: 'format' contains embedded NUL"), -1;
   for (size_t i = 0; i < sizeof FORMATS / sizeof FORMATS[0]; i++)
     if (!strcmp(lim->format->s, FORMATS[i][0]))
       return schema_compile_pattern(ctx, FORMATS[i][1], strlen(FORMATS[i][1]), raw_mode);

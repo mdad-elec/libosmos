@@ -7,12 +7,24 @@
 enum
 {
   TEXT_BETWEEN = 0,
-  TEXT_ESC = 8, /* after a backslash */
-  TEXT_HEX = 9, /* after \u: 9..12, the hex digits taken */
+  TEXT_ESC = 8,      /* after a backslash */
+  TEXT_HEX = 9,      /* after \u: 1st hex digit */
+  TEXT_HEX2 = 10,    /* non-D BMP: 3 hex digits left */
+  TEXT_HEX3 = 11,    /* 2 hex digits left (BMP or low surrogate tail) */
+  TEXT_HEX4 = 12,    /* 1 hex digit left (BMP or low surrogate end) */
+  TEXT_UD = 13,      /* after \u[dD]: 0..7 -> BMP, 8..B -> high surrogate, C..F -> rejected */
+  TEXT_HI3 = 14,     /* 3rd hex digit of high surrogate */
+  TEXT_HI4 = 15,     /* 4th hex digit of high surrogate */
+  TEXT_SUR_BS = 16,  /* expecting '\' of low surrogate */
+  TEXT_SUR_U = 17,   /* expecting 'u' of low surrogate */
+  TEXT_SUR_D = 18,   /* expecting 'd'/'D' of low surrogate */
+  TEXT_SUR_LO2 = 19, /* expecting [c-fC-F] of low surrogate -> TEXT_HEX3 */
 };
 
 static bool is_simple_escape(uint8_t b) { return b && strchr("\"\\/bfnrt", b); }
 static bool is_hex(uint8_t b) { return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F'); }
+static bool is_hi_sur2(uint8_t b) { return b == '8' || b == '9' || b == 'a' || b == 'b' || b == 'A' || b == 'B'; }
+static bool is_lo_sur2(uint8_t b) { return (b >= 'c' && b <= 'f') || (b >= 'C' && b <= 'F'); }
 
 /* ---- Exact RFC 3629 UTF-8 byte automaton (matches utf8.h bit-for-bit) ---- */
 
@@ -59,11 +71,27 @@ int gram_text_next(const GramByteClass *cls, uint8_t sub, uint8_t b)
   case TEXT_ESC:
     return b == 'u' ? TEXT_HEX : is_simple_escape(b) ? TEXT_BETWEEN : -1;
   case TEXT_HEX:
-  case TEXT_HEX + 1:
-  case TEXT_HEX + 2:
-    return is_hex(b) ? sub + 1 : -1;
-  case TEXT_HEX + 3:
+    return (b == 'd' || b == 'D') ? TEXT_UD : is_hex(b) ? TEXT_HEX2 : -1;
+  case TEXT_HEX2:
+    return is_hex(b) ? TEXT_HEX3 : -1;
+  case TEXT_HEX3:
+    return is_hex(b) ? TEXT_HEX4 : -1;
+  case TEXT_HEX4:
     return is_hex(b) ? TEXT_BETWEEN : -1;
+  case TEXT_UD:
+    return (b >= '0' && b <= '7') ? TEXT_HEX3 : is_hi_sur2(b) ? TEXT_HI3 : -1;
+  case TEXT_HI3:
+    return is_hex(b) ? TEXT_HI4 : -1;
+  case TEXT_HI4:
+    return is_hex(b) ? TEXT_SUR_BS : -1;
+  case TEXT_SUR_BS:
+    return b == '\\' ? TEXT_SUR_U : -1;
+  case TEXT_SUR_U:
+    return b == 'u' ? TEXT_SUR_D : -1;
+  case TEXT_SUR_D:
+    return (b == 'd' || b == 'D') ? TEXT_SUR_LO2 : -1;
+  case TEXT_SUR_LO2:
+    return is_lo_sur2(b) ? TEXT_HEX3 : -1;
   default:
     return -1;
   }
@@ -100,9 +128,16 @@ void gram_text_bytes(const GramByteClass *cls, uint8_t sub, GramByteClass *out)
     break;
   case TEXT_ESC:
   case TEXT_HEX:
-  case TEXT_HEX + 1:
-  case TEXT_HEX + 2:
-  case TEXT_HEX + 3:
+  case TEXT_HEX2:
+  case TEXT_HEX3:
+  case TEXT_HEX4:
+  case TEXT_UD:
+  case TEXT_HI3:
+  case TEXT_HI4:
+  case TEXT_SUR_BS:
+  case TEXT_SUR_U:
+  case TEXT_SUR_D:
+  case TEXT_SUR_LO2:
     for (unsigned b = 0; b < 0x80u; b++)
       if (gram_text_next(cls, sub, (uint8_t)b) >= 0)
         gram_class_set(out, b);

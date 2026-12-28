@@ -74,11 +74,13 @@ static void add_run(ParamCtx *p, uint32_t min, uint32_t max)
   {
     /* bare, an entity would be read as fewer characters than it is written with */
     const GramByteClass bare = class_without("<&");
-    add_to(p, &p->text, false, text_span(p, &bare, NULL, 0, min, max));
+    add_to(p, &p->text, false, text_span(p, &bare, f->forbid, f->forbid_len, min, max));
     return;
   }
   /* bare: anything that does not begin as a CDATA section would */
-  const GramByteClass begin = class_without("< \t\r\n");
+  GramByteClass begin = class_without("< \t\r\n");
+  if (f->forbid_len == 1u)
+    gram_class_clr(&begin, (uint8_t)f->forbid[0]);
   GramByteClass ws;
   gram_class_clear(&ws);
   gram_class_set(&ws, ' '), gram_class_set(&ws, '\t'), gram_class_set(&ws, '\r'), gram_class_set(&ws, '\n');
@@ -88,18 +90,18 @@ static void add_run(ParamCtx *p, uint32_t min, uint32_t max)
            text_span(p, &any, f->forbid, f->forbid_len, 0, max));
 }
 
-/* the strings of values, each as the template writes it */
-static void add_values(ParamCtx *p, const Json *const *values, size_t n)
+/* the strings of values that satisfy schema's sibling constraints, each as the template writes it */
+static void add_values(ParamCtx *p, const Json *schema, const Json *const *values, size_t n)
 {
   const SchemaTextFmt *f = p->fmt;
   GramLitAlt *alts = calloc(n ? n : 1u, sizeof *alts);
   JsonBuf *text = calloc(n ? n : 1u, sizeof *text);
   size_t k = 0;
   bool oom = !alts || !text;
-  for (size_t i = 0; !oom && i < n; i++)
+  for (size_t i = 0; !oom && gram_build_ok(p->s->b) && i < n; i++)
   {
     const Json *v = values[i];
-    if (v->type != JSON_STRING)
+    if (v->type != JSON_STRING || !schema_val_matches_siblings(p->s, schema, v))
       continue;
     const bool wrap = f->cdata && (memchr(v->s, '<', v->len) || memchr(v->s, '&', v->len) || memchr(v->s, '\n', v->len));
     if (wrap ? holds(v->s, v->len, CDATA_CLOSE, strlen(CDATA_CLOSE)) : holds(v->s, v->len, f->forbid, f->forbid_len))
@@ -114,7 +116,7 @@ static void add_values(ParamCtx *p, const Json *const *values, size_t n)
   }
   if (oom)
     schema_fail(p->s, "schema: out of memory");
-  else if (k)
+  else if (k && gram_build_ok(p->s->b))
   {
     const int32_t set = gram_build_rule(p->s->b);
     gram_build_add_lit_alts(p->s->b, set, alts, k);
@@ -141,9 +143,9 @@ static void add_text(ParamCtx *p, const Json *schema)
   const Json *cv = json_get(schema, "const"), *en = json_get(schema, "enum");
   SchemaStringLimits lim;
   if (cv)
-    add_values(p, &cv, 1);
+    add_values(p, schema, &cv, 1);
   else if (en)
-    add_values(p, (const Json *const *)en->item, en->n);
+    add_values(p, schema, (const Json *const *)en->item, en->n);
   else if (!schema_string_limits(p->s, schema, &lim))
     return;
   else if (!lim.pattern && !lim.format)
@@ -169,23 +171,47 @@ static void add_text(ParamCtx *p, const Json *schema)
   }
 }
 
-static void add_json(ParamCtx *p, int32_t rule)
+static int32_t compile_json_restricted(ParamCtx *p, const Json *schema, const char *forbid, size_t forbid_len,
+                                       bool no_amp)
 {
-  add_to(p, &p->json, false, gram_elem_rule(rule));
-  if (p->fmt->cdata)
-    add_to(p, &p->json, true, gram_elem_rule(rule));
+  SchemaCtx sub;
+  schema_ctx_init(&sub, p->s->b, p->s->root);
+  sub.str_forbid = forbid;
+  sub.str_forbid_len = forbid_len;
+  sub.str_no_amp = no_amp;
+  const int32_t r = schema_compile_node(&sub, schema);
+  for (size_t i = 0; i < sub.n_kept; i++)
+    json_free(sub.kept[i]);
+  free(sub.kept);
+  return r;
 }
 
-/* whether const / enum leaves a value of the types in mask */
-static bool has_value_of(const Json *schema, uint32_t mask)
+static void add_json_schema(ParamCtx *p, const Json *schema)
+{
+  const SchemaTextFmt *f = p->fmt;
+  if (!f->cdata)
+  {
+    const int32_t r = f->forbid_len ? compile_json_restricted(p, schema, f->forbid, f->forbid_len, false)
+                                    : schema_compile_node(p->s, schema);
+    add_to(p, &p->json, false, gram_elem_rule(r));
+    return;
+  }
+  const int32_t r_bare = compile_json_restricted(p, schema, f->forbid, f->forbid_len, true);
+  const int32_t r_cdata = compile_json_restricted(p, schema, CDATA_CLOSE, strlen(CDATA_CLOSE), false);
+  add_to(p, &p->json, false, gram_elem_rule(r_bare));
+  add_to(p, &p->json, true, gram_elem_rule(r_cdata));
+}
+
+/* whether const / enum leaves a value of the types in mask that also satisfies sibling constraints */
+static bool has_value_of(SchemaCtx *s, const Json *schema, uint32_t mask)
 {
   const Json *cv = json_get(schema, "const"), *en = json_get(schema, "enum");
   if (cv)
-    return schema_json_matches_type_mask(cv, mask);
+    return schema_json_matches_type_mask(cv, mask) && schema_val_matches_siblings(s, schema, cv);
   if (!en)
     return true;
-  for (size_t i = 0; i < en->n; i++)
-    if (schema_json_matches_type_mask(en->item[i], mask))
+  for (size_t i = 0; i < en->n && gram_build_ok(s->b); i++)
+    if (schema_json_matches_type_mask(en->item[i], mask) && schema_val_matches_siblings(s, schema, en->item[i]))
       return true;
   return false;
 }
@@ -207,7 +233,10 @@ static void add_param(ParamCtx *p, const Json *schema, uint32_t depth)
   {
     add_run(p, 0, GRAM_SPAN_UNBOUNDED);
     if (p->fmt->json_apart)
-      add_json(p, schema_prim(s, PRIM_VALUE));
+    {
+      const Json anything = {.type = JSON_TRUE};
+      add_json_schema(p, &anything);
+    }
     return;
   }
 
@@ -216,19 +245,30 @@ static void add_param(ParamCtx *p, const Json *schema, uint32_t depth)
   if (any && one)
     schema_fail(s, "schema: combining both 'anyOf' and 'oneOf' in one schema is not supported");
   if (alts && (alts->type != JSON_ARRAY || !alts->n))
+  {
     schema_fail(s, "schema: '%s' must be a non-empty array", kw);
+    return;
+  }
   const Json *en = json_get(flat, "enum");
   if (en && (en->type != JSON_ARRAY || !en->n))
     schema_fail(s, "schema: 'enum' must be a non-empty array");
   if (alts)
   {
     const Json *base = schema_keep(s, schema_without(s, flat, kw));
-    for (size_t i = 0; gram_build_ok(s->b) && i < alts->n; i++)
+    const Json **eff = calloc(alts->n, sizeof *eff);
+    if (!eff)
     {
-      const Json *m = schema_keep(s, schema_merge_two(s, base, alts->item[i], 0));
-      if (m)
-        add_param(p, m, depth + 1u);
+      schema_fail(s, "schema: out of memory");
+      return;
     }
+    for (size_t i = 0; gram_build_ok(s->b) && i < alts->n; i++)
+      eff[i] = schema_keep(s, schema_merge_two(s, base, alts->item[i], 0));
+    if (gram_build_ok(s->b) && one)
+      (void)schema_check_oneof_disjoint(s, eff, alts->n);
+    for (size_t i = 0; gram_build_ok(s->b) && i < alts->n; i++)
+      if (eff[i])
+        add_param(p, eff[i], depth + 1u);
+    free(eff);
     return;
   }
 
@@ -249,10 +289,13 @@ static void add_param(ParamCtx *p, const Json *schema, uint32_t depth)
   }
   const uint32_t eff = (cv || en) && !json_get(flat, "type") ? TY_ALL : mask;
   const uint32_t other = eff & ~(uint32_t)TY_STRING;
-  const bool text = (eff & TY_STRING) && has_value_of(flat, TY_STRING), json = other && has_value_of(flat, other);
+  const bool text = (eff & TY_STRING) && has_value_of(s, flat, TY_STRING);
+  const bool json = other && has_value_of(s, flat, other);
+  if (!gram_build_ok(s->b))
+    return;
   if (!text && !json)
   {
-    schema_fail(s, "schema: no 'enum' or 'const' value matches 'type'");
+    schema_fail(s, "schema: no 'enum' or 'const' value satisfies schema constraints");
     return;
   }
   if (text)
@@ -261,7 +304,7 @@ static void add_param(ParamCtx *p, const Json *schema, uint32_t depth)
     return;
   Json *typed = schema_keep(s, schema_json_clone(flat));
   if (typed && schema_json_obj_set(typed, "type", schema_json_type_of_mask(other)))
-    add_json(p, schema_compile_node(s, typed));
+    add_json_schema(p, typed);
   else
     schema_fail(s, "schema: out of memory");
 }

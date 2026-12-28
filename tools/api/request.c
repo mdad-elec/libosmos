@@ -77,6 +77,9 @@ bool request_tools(const Json *body, size_t budget, Json **out, char err[OSMOS_E
       const Json *st = json_get(fn, "strict");
       if (st && st->type != JSON_NULL && st->type != JSON_TRUE && st->type != JSON_FALSE)
         return json_free(arr), osmos_fail(err, "tools: function.strict must be true or false");
+      const Json *ost = json_get(it, "strict");
+      if (ost && ost->type != JSON_NULL && ost->type != JSON_TRUE && ost->type != JSON_FALSE)
+        return json_free(arr), osmos_fail(err, "tools: strict must be true or false");
       arr->item[i] = json_clone_within(it, &rem, &budget_hit);
     }
     else

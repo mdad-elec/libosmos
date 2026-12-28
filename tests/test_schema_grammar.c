@@ -318,7 +318,7 @@ static void test_refs_recursive_and_combinators(void)
   assert_reject(ir, "{\"val\": 1, \"next\": \"bad\"}");
   grammar_ir_destroy(ir);
 
-  /* 2. allOf inheritance merge */
+  /* 2. allOf inheritance merge (per-branch additionalProperties: false scoping per JSON Schema spec) */
   ir = compile_str(
       "{"
       "  \"$defs\": {"
@@ -331,7 +331,7 @@ static void test_refs_recursive_and_combinators(void)
       "  \"allOf\": ["
       "    { \"$ref\": \"#/$defs/Base\" },"
       "    {"
-      "      \"properties\": { \"tag\": { \"enum\": [\"a\", \"b\"] } },"
+      "      \"properties\": { \"id\": true, \"tag\": { \"enum\": [\"a\", \"b\"] } },"
       "      \"required\": [\"tag\"],"
       "      \"additionalProperties\": false"
       "    }"
@@ -344,6 +344,17 @@ static void test_refs_recursive_and_combinators(void)
   assert_reject(ir, "{\"id\": 7, \"tag\": \"c\"}");
   assert_reject(ir, "{\"id\": 7, \"tag\": \"a\", \"x\": 1}");
   grammar_ir_destroy(ir);
+
+  /* 2b. allOf where branch B sets additionalProperties: false without listing branch A's required key fails closed */
+  ir = compile_str(
+      "{"
+      "  \"allOf\": ["
+      "    { \"type\": \"object\", \"properties\": { \"id\": { \"type\": \"integer\" } }, \"required\": [\"id\"] },"
+      "    { \"properties\": { \"tag\": { \"type\": \"string\" } }, \"additionalProperties\": false }"
+      "  ]"
+      "}",
+      err);
+  assert(!ir && strstr(err, "additionalProperties"));
 
   /* 3. Type array ["string", "null"] with const/enum */
   ir = compile_str("{\"type\": [\"string\", \"null\"], \"minLength\": 2}", err);

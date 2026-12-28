@@ -120,7 +120,7 @@ static bool name_fits(const DgParamFmt *fmt, const char *s, size_t n)
   if (!n || s[0] == ' ' || s[n - 1] == ' ')
     return false;
   for (size_t i = 0; i < n; i++)
-    if ((unsigned char)s[i] < 0x20 || (fmt->no_name && strchr(fmt->no_name, s[i])))
+    if ((unsigned char)s[i] < 0x20 || (unsigned char)s[i] == 0x7F || (fmt->no_name && strchr(fmt->no_name, s[i])))
       return false;
   return true;
 }

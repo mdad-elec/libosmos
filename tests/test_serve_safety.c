@@ -2600,6 +2600,77 @@ static void test_grammar_protocol(void)
     free(o);
   }
 
+  /* 4) grammars_give: fails closed at cap WITHOUT evicting a live peer, and refuses bad base64 BEFORE loading VocabTrie */
+  {
+    int load_calls = 0;
+    VocabTrie *(*count_load)(void *, char[OSMOS_ERR]) = NULL;
+    (void)count_load;
+    Grammars g = {0};
+    g.cap_max = 1;
+    g.src.ctx = &load_calls;
+    g.src.load = test_grammar_vocab_load;
+    char gerr[OSMOS_ERR] = "";
+    /* Bad base64 must fail BEFORE loading g.vt (g.vt stays NULL!) */
+    assert(!grammars_give(&g, 11, 1, "!!!bad!!!", 9, gerr));
+    assert(g.vt == NULL);
+    /* Valid grammar for rid=1 loads g.vt and occupies slot 1 */
+    assert(grammars_give(&g, 11, 1, b64_imm, strlen(b64_imm), gerr));
+    assert(g.vt != NULL && g.n == 1);
+    /* Second peer rid=2 at cap_max=1 MUST fail closed (not evict live rid=1!) */
+    assert(!grammars_give(&g, 11, 2, b64_imm, strlen(b64_imm), gerr) && strstr(gerr, "staged grammar limit"));
+    assert(g.n == 1);
+    Gen take_g = {0};
+    assert(grammars_take(&g, 1, &take_g, gerr) && take_g.grammar_ir != NULL);
+    grammar_ir_destroy(take_g.grammar_ir);
+    grammars_destroy(&g);
+  }
+
+  /* 5) THINK_FORCE with grammar-disallowed forced token fails cleanly (never emits grammar-violating token) */
+  {
+    char in_bad_tf[1024];
+    /* think_force=7 (BAD token) after grammar is already triggered (b64_imm): must fail lane cleanly */
+    snprintf(in_bad_tf, sizeof in_bad_tf,
+             "GRAMMAR rid=1 %s\nGEN 16 rid=1 grammar=1 think_budget=1 think_close=8 think_force=7 2,3\n", b64_imm);
+    Osmos eng = {.kv_pages = 8, .kv_page_tokens = 512, .vocab = 11, .next_tok = 2};
+    int rc = -1;
+    char *o = run_session(&eng, 1, true, in_bad_tf, strlen(in_bad_tf), 0, 1, &rc);
+    assert(rc == 0 && strstr(o, "ERR 1 ") != NULL && strstr(o, "TOK 1 7\n") == NULL);
+    free(o);
+  }
+
+  /* 6) sample_lane_rows: dead speculative draft row i >= 1 must NOT fail lane when draft 0 is rejected (spec=1 == spec=0) */
+  {
+    /* Grammar accepts "{" ("\"ok\":true}" | "\"no\"") where "\"no\"" leads to dead state (no stop token after "\"no\"", wait:
+       add non-matching literal "\"no\"X" where X is not in vocab 0..10!). Actually token 10 is "\"no\"", followed by byte '!'
+       which no token in test_grammar_vocab starts with -> after accepting draft 10, mask on row 1 has n_allowed == 0! */
+    GrammarBuilder *b = gram_build_create();
+    const int32_t r = gram_build_rule(b);
+    GRAM_ALT(b, r, gram_build_text(b, "{\"ok\":true}"));
+    GRAM_ALT(b, r, gram_build_text(b, "{\"no\"!")); /* '!' has NO token in test_grammar_vocab -> 0 allowed tokens! */
+    assert(gram_build_set_mode(b, GRAM_MODE_CFG, r) && gram_build_add_stop(b, 1));
+    char derr[OSMOS_ERR] = "";
+    GrammarIr *dir = gram_build_finish(b, derr);
+    gram_build_destroy(b);
+    assert(dir);
+    char *b64_dead = grammar_ir_encode_b64(dir, NULL, derr);
+    grammar_ir_destroy(dir);
+    assert(b64_dead);
+    char in_d[1024];
+    snprintf(in_d, sizeof in_d, "GRAMMAR rid=1 %s\nGEN 16 rid=1 spec=1 grammar=1 2,3\n", b64_dead);
+    /* Prefill emits 2 ("{"). Drafter proposes 10 ("\"no\"") -> grammar_state_accept(10) succeeds, then row 1 has n_al==0!
+       Target picks 3 ("\"ok\"") on row 0, rejecting draft 10 -> lane MUST succeed identically to spec=0! */
+    Osmos eng = {.kv_pages = 8, .kv_page_tokens = 512, .vocab = 11, .block = 2, .next_tok = 7, .draft_cnt = 1,
+                 .draft_toks = {10}};
+    int rc = -1;
+    char *o = run_session(&eng, 1, true, in_d, strlen(in_d), 1, 0, &rc);
+    int32_t got[16];
+    int ng = 0;
+    extract_toks(o, 1, got, &ng, 16);
+    const int32_t want[] = {2, 3, 4, 5, 6, 1};
+    assert(rc == 0 && strstr(o, "ERR ") == NULL && ng == 6 && memcmp(got, want, sizeof want) == 0);
+    free(o), free(b64_dead);
+  }
+
   g_session_vocab_load = NULL;
   free(b64_imm), free(b64_trig);
   printf("  grammar protocol (framing, STOP drop, NUL rid, spec draft trim, 0-ULP spec parity, THINK_FORCE trigger) ok\n");

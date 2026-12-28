@@ -222,9 +222,13 @@ void lane_think_on_emit(Lane *ln, int32_t tok)
 
 bool multi_emit_forced(Multi *m, Lane *ln)
 {
+  if (ln->gram_st && !grammar_state_accept(ln->gram_st, m->sv->gram.vt, ln->t))
+  {
+    osmos_fail(ln->c->err, "grammar: forced or sampled token rejected by grammar state");
+    lane_fail(m, ln);
+    return false;
+  }
   emit_tok_q(m, ln, ln->t), ln->produced++;
-  if (ln->gram_st)
-    (void)grammar_state_accept(ln->gram_st, m->sv->gram.vt, ln->t);
   if (server_eos(m->sv, ln->t))
     return lane_finish_q(m, ln, "stop"), false;
   if (ln->produced >= ln->limit || (uint32_t)oseq_position(ln->c->s) + 1 >= m->sv->max_ctx)
@@ -757,7 +761,7 @@ int serve_multi_fd(Server *sv, Conv *lanes, int n, bool framed, int in_fd, bool 
   if (!sv->img.bytes_max)
     sv->img.bytes_max = SERVE_IMG_BYTES_MAX;
   if (!sv->gram.cap_max)
-    sv->gram.cap_max = (uint32_t)n + SERVE_IMG_EXTRA_LANES;
+    sv->gram.cap_max = (uint32_t)n + 128u;
   if (!sv->gram.bytes_max)
     sv->gram.bytes_max = SERVE_GRAM_BYTES_MAX;
   /* start reader BEFORE advertising READY so startup failure never emits a bogus READY */

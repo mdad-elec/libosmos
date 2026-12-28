@@ -74,7 +74,9 @@ struct GrammarIr
   uint32_t n_spans;
   GramSpan *spans;
 
-  uint64_t hash; /* deterministic FNV-1a identity of IR */
+  uint64_t uid;       /* unique per-instance identity (never shared across distinct GrammarIr) */
+  uint8_t digest[32]; /* deterministic SHA-256 identity of IR */
+  uint64_t hash;      /* low 64 bits of digest (deterministic across processes) */
 };
 
 /* One frame in a CFG parser stack */
@@ -123,6 +125,7 @@ typedef struct TrieNode
 
 struct VocabTrie
 {
+  uint64_t uid; /* unique per-instance identity (prevents cross-VocabTrie cache poisoning) */
   int32_t vocab;
   uint32_t mask_words; /* (vocab + 31) / 32 */
 
@@ -159,6 +162,9 @@ struct VocabTrie
 /* Direct-mapped exact-verified bitmask cache */
 typedef struct GramCacheSlot
 {
+  uint64_t vt_uid;
+  int32_t vt_vocab;
+  uint8_t ir_digest[32];
   uint64_t ir_hash;
   uint64_t st_hash;
   uint8_t mode;
@@ -174,7 +180,9 @@ typedef struct GramCacheSlot
 /* the stack sets a grammar reaches byte by byte, each stepped once (grammar_dfa.c) */
 typedef struct GramDfa
 {
+  uint64_t ir_uid;
   uint64_t ir_hash;
+  size_t bytes;
   GramStackSet **states;
   int32_t (*next)[256]; /* a state's successor by byte, or GRAM_DFA_* */
   uint32_t n, cap;
@@ -211,7 +219,7 @@ uint64_t gram_fnv1a_update(uint64_t h, const void *data, size_t len);
 int gram_text_next(const GramByteClass *cls, uint8_t state, uint8_t b); /* -1: b not allowed */
 void gram_text_bytes(const GramByteClass *cls, uint8_t state, GramByteClass *out);
 
-void gram_dfa_reset(GramDfa *d, uint64_t ir_hash);
+void gram_dfa_reset(GramDfa *d, uint64_t ir_uid);
 void gram_dfa_free(GramDfa *d);
 /* ss's state, or GRAM_DFA_FULL / GRAM_DFA_OOM */
 int32_t gram_dfa_state(GramDfa *d, const GramStackSet *ss);

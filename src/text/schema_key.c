@@ -55,7 +55,16 @@ static int32_t rest_rule(KeyCtx *k, int state)
   if (state)
     return add_other_bytes(k, r, state, &none), r;
   gram_class_clr(&plain, GRAM_CLASS_JSON_ESC);
-  GRAM_ALT(b, r, gram_elem_utf8_star(gram_build_add_class(b, &plain)));
+  if (k->ctx->str_forbid_len > 0)
+  {
+    const GramSpan sp = {.cls = (uint32_t)gram_build_add_class(b, &plain),
+                         .forbid = gram_build_add_forbid(b, k->ctx->str_forbid, k->ctx->str_forbid_len),
+                         .min = 0,
+                         .max = GRAM_SPAN_UNBOUNDED};
+    GRAM_ALT(b, r, gram_elem_span(gram_build_add_span(b, &sp)));
+  }
+  else
+    GRAM_ALT(b, r, gram_elem_utf8_star(gram_build_add_class(b, &plain)));
   if (gram_class_has(&k->cls, GRAM_CLASS_JSON_ESC))
   {
     const int32_t esc = gram_build_rule(b);
@@ -66,32 +75,65 @@ static int32_t rest_rule(KeyCtx *k, int state)
   return r;
 }
 
-/* the keys that begin with keys[0..n)'s shared first `at` bytes and are none of them */
-static int32_t except_rule(KeyCtx *k, const SchemaKey *keys, size_t n, size_t at, int state)
+typedef struct ExceptJob
+{
+  int32_t rule;
+  size_t lo, hi, at;
+  int state;
+} ExceptJob;
+
+/* iterative key-exclusion trie compiler (O(1) C stack regardless of key length) */
+static int32_t except_rule_iter(KeyCtx *k, const SchemaKey *keys, size_t n)
 {
   GrammarBuilder *b = k->ctx->b;
-  const int32_t r = gram_build_rule(b);
-  size_t i = 0;
-  while (i < n && keys[i].len == at)
-    i++;
-  if (!state && !i)
-    gram_build_alt(b, r);
-  GramByteClass taken;
-  gram_class_clear(&taken);
-  while (i < n && gram_build_ok(b))
+  const int32_t root = gram_build_rule(b);
+  size_t cap = 64u, sp = 0;
+  ExceptJob *stk = malloc(cap * sizeof *stk);
+  if (!stk)
+    return schema_fail(k->ctx, "schema: out of memory"), -1;
+  stk[sp++] = (ExceptJob){root, 0, n, 0, 0};
+
+  while (sp > 0 && gram_build_ok(b))
   {
-    const unsigned c = (uint8_t)keys[i].s[at];
-    size_t end = i;
-    while (end < n && (uint8_t)keys[end].s[at] == c)
-      end++;
-    gram_class_set(&taken, c);
-    const int to = key_next(k, state, c);
-    if (to >= 0) /* else no key spelt so can be written here */
-      GRAM_ALT(b, r, gram_build_lit(b, keys[i].s + at, 1), gram_elem_rule(except_rule(k, keys + i, end - i, at + 1u, to)));
-    i = end;
+    const ExceptJob job = stk[--sp];
+    size_t i = job.lo;
+    while (i < job.hi && keys[i].len == job.at)
+      i++;
+    if (!job.state && i == job.lo)
+      gram_build_alt(b, job.rule);
+    GramByteClass taken;
+    gram_class_clear(&taken);
+    while (i < job.hi && gram_build_ok(b))
+    {
+      const unsigned c = (uint8_t)keys[i].s[job.at];
+      size_t end = i;
+      while (end < job.hi && (uint8_t)keys[end].s[job.at] == c)
+        end++;
+      gram_class_set(&taken, c);
+      const int to = key_next(k, job.state, c);
+      if (to >= 0)
+      {
+        const int32_t child = gram_build_rule(b);
+        GRAM_ALT(b, job.rule, gram_build_lit(b, keys[i].s + job.at, 1), gram_elem_rule(child));
+        if (sp == cap)
+        {
+          const size_t nc = cap * 2u;
+          ExceptJob *ns = realloc(stk, nc * sizeof *ns);
+          if (!ns)
+          {
+            schema_fail(k->ctx, "schema: out of memory");
+            break;
+          }
+          stk = ns, cap = nc;
+        }
+        stk[sp++] = (ExceptJob){child, i, end, job.at + 1u, to};
+      }
+      i = end;
+    }
+    add_other_bytes(k, job.rule, job.state, &taken);
   }
-  add_other_bytes(k, r, state, &taken);
-  return r;
+  free(stk);
+  return root;
 }
 
 static int cmp_key(const void *a, const void *b)
@@ -109,5 +151,5 @@ int32_t schema_key_except(SchemaCtx *ctx, SchemaKey *keys, size_t n, const GramB
     k.rest[i] = -1;
   if (n)
     qsort(keys, n, sizeof *keys, cmp_key);
-  return except_rule(&k, keys, n, 0, 0);
+  return except_rule_iter(&k, keys, n);
 }

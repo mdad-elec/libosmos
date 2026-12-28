@@ -2,9 +2,113 @@
 #include "grammar_impl.h"
 
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+static _Atomic uint64_t g_next_ir_uid = 1;
+
+/* ---- Compact RFC 6234 SHA-256 (zero external deps, deterministic IR digest) ---- */
+
+typedef struct Sha256
+{
+  uint32_t h[8];
+  uint64_t bits;
+  uint8_t buf[64];
+  size_t len;
+} Sha256;
+
+static uint32_t rotr32(uint32_t x, uint32_t n) { return (x >> n) | (x << (32u - n)); }
+
+static void sha256_block(Sha256 *s, const uint8_t b[64])
+{
+  static const uint32_t K[64] = {
+      0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+      0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+      0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+      0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+      0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+      0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+      0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+      0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u};
+  uint32_t w[64];
+  for (int i = 0; i < 16; i++)
+    w[i] = ((uint32_t)b[i * 4] << 24) | ((uint32_t)b[i * 4 + 1] << 16) | ((uint32_t)b[i * 4 + 2] << 8) | b[i * 4 + 3];
+  for (int i = 16; i < 64; i++)
+  {
+    const uint32_t s0 = rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
+    const uint32_t s1 = rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
+    w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+  }
+  uint32_t a = s->h[0], c0 = s->h[1], c = s->h[2], d = s->h[3], e = s->h[4], f = s->h[5], g = s->h[6], h = s->h[7];
+  for (int i = 0; i < 64; i++)
+  {
+    const uint32_t S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+    const uint32_t ch = (e & f) ^ ((~e) & g);
+    const uint32_t t1 = h + S1 + ch + K[i] + w[i];
+    const uint32_t S0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+    const uint32_t maj = (a & c0) ^ (a & c) ^ (c0 & c);
+    const uint32_t t2 = S0 + maj;
+    h = g, g = f, f = e, e = d + t1, d = c, c = c0, c0 = a, a = t1 + t2;
+  }
+  s->h[0] += a, s->h[1] += c0, s->h[2] += c, s->h[3] += d;
+  s->h[4] += e, s->h[5] += f, s->h[6] += g, s->h[7] += h;
+}
+
+static void sha256_init(Sha256 *s)
+{
+  *s = (Sha256){.h = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au, 0x510e527fu, 0x9b05688cu, 0x1f83d9abu,
+                      0x5be0cd19u}};
+}
+
+static void sha256_update(Sha256 *s, const void *data, size_t len)
+{
+  const uint8_t *p = (const uint8_t *)data;
+  s->bits += (uint64_t)len * 8u;
+  while (len > 0)
+  {
+    const size_t take = 64u - s->len < len ? 64u - s->len : len;
+    memcpy(s->buf + s->len, p, take);
+    s->len += take, p += take, len -= take;
+    if (s->len == 64u)
+      sha256_block(s, s->buf), s->len = 0;
+  }
+}
+
+static void sha256_u32(Sha256 *s, uint32_t v)
+{
+  const uint8_t b[4] = {(uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24)};
+  sha256_update(s, b, 4);
+}
+
+static void sha256_u64(Sha256 *s, uint64_t v)
+{
+  sha256_u32(s, (uint32_t)v);
+  sha256_u32(s, (uint32_t)(v >> 32));
+}
+
+static void sha256_final(Sha256 *s, uint8_t out[32])
+{
+  s->buf[s->len++] = 0x80u;
+  if (s->len > 56u)
+  {
+    memset(s->buf + s->len, 0, 64u - s->len);
+    sha256_block(s, s->buf);
+    s->len = 0;
+  }
+  memset(s->buf + s->len, 0, 56u - s->len);
+  for (int i = 0; i < 8; i++)
+    s->buf[56 + i] = (uint8_t)(s->bits >> (56 - i * 8));
+  sha256_block(s, s->buf);
+  for (int i = 0; i < 8; i++)
+  {
+    out[i * 4] = (uint8_t)(s->h[i] >> 24);
+    out[i * 4 + 1] = (uint8_t)(s->h[i] >> 16);
+    out[i * 4 + 2] = (uint8_t)(s->h[i] >> 8);
+    out[i * 4 + 3] = (uint8_t)s->h[i];
+  }
+}
 
 /* ---- FNV-1a & KMP helpers ---- */
 
@@ -69,47 +173,53 @@ void gram_ir_finalize_runtime(GrammarIr *ir)
         ir->forbids[i].off <= ir->n_bytes && ir->forbids[i].len <= ir->n_bytes - ir->forbids[i].off)
       gram_kmp_build(ir->bytes + ir->forbids[i].off, ir->forbids[i].len, ir->forbids[i].fail);
   }
-  uint64_t h = gram_fnv1a_init();
+  Sha256 sh;
+  sha256_init(&sh);
   const uint8_t hdr[4] = {ir->mode, ir->trig_kind, ir->trig_ban_stops ? 1 : 0, 0};
-  h = gram_fnv1a_update(h, hdr, sizeof hdr);
-  h = gram_fnv1a_update(h, &ir->root_rule, sizeof ir->root_rule);
-  h = gram_fnv1a_update(h, &ir->n_trig, sizeof ir->n_trig);
-  if (ir->n_trig)
-    h = gram_fnv1a_update(h, ir->trig_toks, ir->n_trig * sizeof *ir->trig_toks);
-  h = gram_fnv1a_update(h, &ir->n_stops, sizeof ir->n_stops);
-  if (ir->n_stops)
-    h = gram_fnv1a_update(h, ir->stop_tokens, ir->n_stops * sizeof *ir->stop_tokens);
-  h = gram_fnv1a_update(h, &ir->n_bans, sizeof ir->n_bans);
-  if (ir->n_bans)
-    h = gram_fnv1a_update(h, ir->ban_tokens, ir->n_bans * sizeof *ir->ban_tokens);
-  h = gram_fnv1a_update(h, &ir->n_rules, sizeof ir->n_rules);
-  if (ir->n_rules)
-    h = gram_fnv1a_update(h, ir->rules, ir->n_rules * sizeof *ir->rules);
-  h = gram_fnv1a_update(h, &ir->n_alts, sizeof ir->n_alts);
-  if (ir->n_alts)
-    h = gram_fnv1a_update(h, ir->alts, ir->n_alts * sizeof *ir->alts);
-  h = gram_fnv1a_update(h, &ir->n_elems, sizeof ir->n_elems);
+  sha256_update(&sh, hdr, sizeof hdr);
+  sha256_u32(&sh, ir->root_rule);
+  sha256_u32(&sh, ir->n_trig);
+  for (uint32_t i = 0; i < ir->n_trig; i++)
+    sha256_u32(&sh, (uint32_t)ir->trig_toks[i]);
+  sha256_u32(&sh, ir->n_stops);
+  for (uint32_t i = 0; i < ir->n_stops; i++)
+    sha256_u32(&sh, (uint32_t)ir->stop_tokens[i]);
+  sha256_u32(&sh, ir->n_bans);
+  for (uint32_t i = 0; i < ir->n_bans; i++)
+    sha256_u32(&sh, (uint32_t)ir->ban_tokens[i]);
+  sha256_u32(&sh, ir->n_rules);
+  for (uint32_t i = 0; i < ir->n_rules; i++)
+    sha256_u32(&sh, ir->rules[i].alt_off), sha256_u32(&sh, ir->rules[i].n_alts);
+  sha256_u32(&sh, ir->n_alts);
+  for (uint32_t i = 0; i < ir->n_alts; i++)
+    sha256_u32(&sh, ir->alts[i].elem_off), sha256_u32(&sh, ir->alts[i].n_elems);
+  sha256_u32(&sh, ir->n_elems);
   for (uint32_t i = 0; i < ir->n_elems; i++)
-  {
-    const uint32_t e[3] = {ir->elems[i].kind, ir->elems[i].a, ir->elems[i].b};
-    h = gram_fnv1a_update(h, e, sizeof e);
-  }
-  h = gram_fnv1a_update(h, &ir->n_bytes, sizeof ir->n_bytes);
+    sha256_u32(&sh, ir->elems[i].kind), sha256_u32(&sh, ir->elems[i].a), sha256_u32(&sh, ir->elems[i].b);
+  sha256_u32(&sh, ir->n_bytes);
   if (ir->n_bytes)
-    h = gram_fnv1a_update(h, ir->bytes, ir->n_bytes);
-  h = gram_fnv1a_update(h, &ir->n_classes, sizeof ir->n_classes);
-  if (ir->n_classes)
-    h = gram_fnv1a_update(h, ir->classes, ir->n_classes * sizeof *ir->classes);
-  h = gram_fnv1a_update(h, &ir->n_forbids, sizeof ir->n_forbids);
+    sha256_update(&sh, ir->bytes, ir->n_bytes);
+  sha256_u32(&sh, ir->n_classes);
+  for (uint32_t i = 0; i < ir->n_classes; i++)
+    for (int k = 0; k < 4; k++)
+      sha256_u64(&sh, ir->classes[i].bits[k]);
+  sha256_u32(&sh, ir->n_forbids);
   for (uint32_t i = 0; i < ir->n_forbids; i++)
+    sha256_u32(&sh, ir->forbids[i].off), sha256_u32(&sh, ir->forbids[i].len);
+  sha256_u32(&sh, ir->n_spans);
+  for (uint32_t i = 0; i < ir->n_spans; i++)
   {
-    const uint32_t f[2] = {ir->forbids[i].off, ir->forbids[i].len};
-    h = gram_fnv1a_update(h, f, sizeof f);
+    sha256_u32(&sh, ir->spans[i].cls);
+    sha256_u32(&sh, (uint32_t)ir->spans[i].forbid);
+    sha256_u32(&sh, ir->spans[i].min);
+    sha256_u32(&sh, ir->spans[i].max);
   }
-  h = gram_fnv1a_update(h, &ir->n_spans, sizeof ir->n_spans);
-  if (ir->n_spans)
-    h = gram_fnv1a_update(h, ir->spans, ir->n_spans * sizeof *ir->spans);
+  sha256_final(&sh, ir->digest);
+  uint64_t h = 0;
+  for (int i = 0; i < 8; i++)
+    h |= (uint64_t)ir->digest[i] << (i * 8);
   ir->hash = h;
+  ir->uid = atomic_fetch_add_explicit(&g_next_ir_uid, 1, memory_order_relaxed);
 }
 
 uint64_t grammar_ir_hash(const GrammarIr *ir) { return ir ? ir->hash : 0; }
@@ -199,7 +309,11 @@ bool grammar_ir_validate(const GrammarIr *ir, int32_t vocab, char err[OSMOS_ERR]
   }
 
   if (ir->mode == GRAM_MODE_BAN)
+  {
+    if (ir->n_rules || ir->n_alts || ir->n_elems)
+      return osmos_fail(err, "grammar: BAN mode IR must not contain CFG rules"), false;
     return true;
+  }
 
   if (ir->n_rules == 0 || ir->root_rule >= ir->n_rules)
     return osmos_fail(err, "grammar: invalid root rule %u (n_rules=%u)", ir->root_rule, ir->n_rules), false;
@@ -219,6 +333,8 @@ bool grammar_ir_validate(const GrammarIr *ir, int32_t vocab, char err[OSMOS_ERR]
   for (uint32_t i = 0; i < ir->n_elems; i++)
   {
     const GramElem e = ir->elems[i];
+    if (e.kind != GRAM_LIT && e.b != 0)
+      return osmos_fail(err, "grammar: non-zero reserved field on elem %u", i), false;
     switch (e.kind)
     {
     case GRAM_LIT:
@@ -241,6 +357,8 @@ bool grammar_ir_validate(const GrammarIr *ir, int32_t vocab, char err[OSMOS_ERR]
     case GRAM_UNTIL_TOK:
       if (!valid_tok_id((int32_t)e.a, vocab))
         return osmos_fail(err, "grammar: token id %u out of range", e.a), false;
+      if (e.kind == GRAM_UNTIL_TOK && gram_ir_is_stop(ir, (int32_t)e.a))
+        return osmos_fail(err, "grammar: GRAM_UNTIL_TOK target %u cannot be a stop token", e.a), false;
       break;
     case GRAM_FORBID_STAR:
       if (e.a >= ir->n_forbids)
@@ -255,7 +373,7 @@ bool grammar_ir_validate(const GrammarIr *ir, int32_t vocab, char err[OSMOS_ERR]
     }
   }
 
-  /* 1. Compute nullable[0..n_rules-1] fixed point */
+  /* 1. Compute nullable[0..n_rules-1] in O(R + A + E) time via reverse-dependency worklist */
   uint8_t *nullable = calloc(ir->n_rules, 1);
   uint8_t *color = calloc(ir->n_rules, 1);
   typedef struct DfsItem
@@ -265,45 +383,98 @@ bool grammar_ir_validate(const GrammarIr *ir, int32_t vocab, char err[OSMOS_ERR]
     uint32_t elem_i;
   } DfsItem;
   DfsItem *stk = malloc(ir->n_rules * sizeof *stk);
-  uint32_t *open = calloc(ir->n_rules, sizeof *open); /* the parser stacks a rule's start opens */
-  if (!nullable || !color || !stk || !open)
+  uint32_t *open = calloc(ir->n_rules, sizeof *open);
+  uint32_t *alt_owner = malloc((ir->n_alts ? ir->n_alts : 1u) * sizeof *alt_owner);
+  uint32_t *alt_rem = calloc(ir->n_alts ? ir->n_alts : 1u, sizeof *alt_rem);
+  uint32_t *deg = calloc(ir->n_rules + 1u, sizeof *deg);
+  uint32_t *queue = malloc(ir->n_rules * sizeof *queue);
+  if (!nullable || !color || !stk || !open || !alt_owner || !alt_rem || !deg || !queue)
   {
-    free(nullable), free(color), free(stk), free(open);
+    free(nullable), free(color), free(stk), free(open), free(alt_owner), free(alt_rem), free(deg), free(queue);
     return osmos_fail(err, "grammar: out of memory"), false;
   }
 
-  bool changed = true;
-  while (changed)
+  uint32_t total_deps = 0, qh = 0, qt = 0;
+  for (uint32_t r = 0; r < ir->n_rules; r++)
   {
-    changed = false;
-    for (uint32_t r = 0; r < ir->n_rules; r++)
+    const GramRule *ru = &ir->rules[r];
+    for (uint32_t ai = 0; ai < ru->n_alts; ai++)
     {
-      if (nullable[r])
-        continue;
-      const GramRule *ru = &ir->rules[r];
-      for (uint32_t ai = 0; ai < ru->n_alts; ai++)
+      const uint32_t a_id = ru->alt_off + ai;
+      alt_owner[a_id] = r;
+      const GramAlt *al = &ir->alts[a_id];
+      bool blocked = false;
+      uint32_t rem = 0;
+      for (uint32_t ei = 0; ei < al->n_elems; ei++)
       {
-        const GramAlt *al = &ir->alts[ru->alt_off + ai];
-        bool alt_null = true;
-        for (uint32_t ei = 0; ei < al->n_elems; ei++)
+        const GramElem e = ir->elems[al->elem_off + ei];
+        if (e.kind == GRAM_RULE)
+          rem++;
+        else if (!elem_nullable(ir, e, nullable))
         {
-          const GramElem e = ir->elems[al->elem_off + ei];
-          const bool en = elem_nullable(ir, e, nullable);
-          if (!en)
-          {
-            alt_null = false;
-            break;
-          }
-        }
-        if (alt_null)
-        {
-          nullable[r] = 1;
-          changed = true;
+          blocked = true;
           break;
         }
       }
+      if (blocked)
+        alt_rem[a_id] = UINT32_MAX;
+      else
+      {
+        alt_rem[a_id] = rem;
+        for (uint32_t ei = 0; ei < al->n_elems; ei++)
+        {
+          const GramElem e = ir->elems[al->elem_off + ei];
+          if (e.kind == GRAM_RULE)
+            deg[e.a + 1u]++, total_deps++;
+        }
+        if (rem == 0 && !nullable[r])
+          nullable[r] = 1, queue[qt++] = r;
+      }
     }
   }
+  uint32_t *rev_alts = malloc((total_deps ? total_deps : 1u) * sizeof *rev_alts);
+  uint32_t *cur_off = calloc(ir->n_rules, sizeof *cur_off);
+  if (!rev_alts || !cur_off)
+  {
+    free(nullable), free(color), free(stk), free(open), free(alt_owner), free(alt_rem), free(deg), free(queue),
+        free(rev_alts), free(cur_off);
+    return osmos_fail(err, "grammar: out of memory"), false;
+  }
+  for (uint32_t r = 0; r < ir->n_rules; r++)
+    deg[r + 1u] += deg[r];
+  memcpy(cur_off, deg, ir->n_rules * sizeof *cur_off);
+  for (uint32_t r = 0; r < ir->n_rules; r++)
+  {
+    const GramRule *ru = &ir->rules[r];
+    for (uint32_t ai = 0; ai < ru->n_alts; ai++)
+    {
+      const uint32_t a_id = ru->alt_off + ai;
+      if (alt_rem[a_id] == UINT32_MAX)
+        continue;
+      const GramAlt *al = &ir->alts[a_id];
+      for (uint32_t ei = 0; ei < al->n_elems; ei++)
+      {
+        const GramElem e = ir->elems[al->elem_off + ei];
+        if (e.kind == GRAM_RULE)
+          rev_alts[cur_off[e.a]++] = a_id;
+      }
+    }
+  }
+  while (qh < qt)
+  {
+    const uint32_t r = queue[qh++];
+    for (uint32_t p = deg[r]; p < deg[r + 1u]; p++)
+    {
+      const uint32_t a_id = rev_alts[p];
+      if (alt_rem[a_id] > 0 && alt_rem[a_id] != UINT32_MAX && --alt_rem[a_id] == 0)
+      {
+        const uint32_t own = alt_owner[a_id];
+        if (!nullable[own])
+          nullable[own] = 1, queue[qt++] = own;
+      }
+    }
+  }
+  free(alt_owner), free(alt_rem), free(deg), free(queue), free(rev_alts), free(cur_off);
 
   /* 2. Iterative 3-color DFS over left-corner edges (detects direct & indirect left recursion and epsilon cycles) */
   bool cycle = false;
@@ -576,7 +747,7 @@ bool gram_build_set_trigger(GrammarBuilder *b, GramTrigKind kind, const int32_t 
     return false;
   if (kind != GRAM_TRIG_IMMEDIATE && kind != GRAM_TRIG_AFTER_SEQ)
     return gram_build_fail(b, "grammar: invalid trigger kind"), false;
-  if (n_toks > GRAM_MAX_TRIG_SEQS || (kind == GRAM_TRIG_AFTER_SEQ && (n_toks == 0 || !toks)))
+  if (n_toks > GRAM_MAX_TRIG_SEQS || (n_toks > 0 && !toks) || (kind == GRAM_TRIG_AFTER_SEQ && n_toks == 0))
     return gram_build_fail(b, "grammar: invalid trigger sequence"), false;
   for (uint32_t i = 0; i < n_toks; i++)
     if (toks[i] < 0)
@@ -752,10 +923,7 @@ GrammarIr *gram_build_finish(GrammarBuilder *b, char err[OSMOS_ERR])
   if (!b)
     return osmos_fail(err, "grammar: null builder"), NULL;
   if (b->failed)
-  {
-    snprintf(err, OSMOS_ERR, "%s", b->err[0] ? b->err : "grammar: build failed");
-    return NULL;
-  }
+    return osmos_fail(err, "%s", b->err[0] ? b->err : "grammar: build failed"), NULL;
   if (b->mode == GRAM_MODE_CFG && b->root_rule < 0)
     return osmos_fail(err, "grammar: root rule not set"), NULL;
   GrammarIr *ir = calloc(1, sizeof *ir);

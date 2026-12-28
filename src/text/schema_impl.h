@@ -7,11 +7,13 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define SCHEMA_MAX_DEPTH     64u
-#define SCHEMA_MAX_REPEAT    256u
-#define SCHEMA_MAX_LENGTH    (GRAM_SPAN_UNBOUNDED - 1u) /* minLength, maxLength */
-#define SCHEMA_MAX_MEMO      512u
-#define SCHEMA_MAX_REGEX_LEN 2048u
+#define SCHEMA_MAX_DEPTH       64u
+#define SCHEMA_MAX_REPEAT      256u
+#define SCHEMA_MAX_LENGTH      (GRAM_SPAN_UNBOUNDED - 1u) /* minLength, maxLength */
+#define SCHEMA_MAX_MEMO        512u
+#define SCHEMA_MAX_REGEX_LEN   2048u
+#define SCHEMA_MAX_FLATTEN_OPS 4096u
+#define SCHEMA_MAX_VAL_CMPS    65536u
 
 enum
 {
@@ -52,18 +54,34 @@ typedef enum SchemaPrim
 } SchemaPrim;
 _Static_assert(SCHEMA_PRIMS <= GRAM_BUILD_SLOTS, "the rules fit the builder's slots");
 
+typedef struct SchemaFlatMemo
+{
+  const Json *node;
+  const Json *flat; /* kept in ctx->kept; immutable after creation */
+} SchemaFlatMemo;
+
 typedef struct SchemaCtx
 {
   GrammarBuilder *b;
   const Json *root;
   uint32_t depth;
+  uint32_t flatten_ops;
 
   SchemaMemo memo[SCHEMA_MAX_MEMO];
   uint32_t n_memo;
 
+  SchemaFlatMemo flat_memo[SCHEMA_MAX_MEMO];
+  uint32_t n_flat_memo;
+
   /* schemas merged on the way: memo holds their nodes' addresses, so they live as long as it */
   Json **kept;
-  size_t n_kept;
+  size_t n_kept, cap_kept;
+
+  /* optional JSON-string restrictions when embedding JSON inside XML/CDATA tool parameters */
+  const char *str_forbid;
+  size_t str_forbid_len;
+  bool str_no_amp;
+  int32_t local_slots[SCHEMA_PRIMS];
 } SchemaCtx;
 
 /* b fails with why; as every failure, the first stands */
@@ -83,8 +101,12 @@ bool schema_type_mask(SchemaCtx *ctx, const Json *schema, uint32_t *mask);
 
 int32_t schema_prim(SchemaCtx *ctx, SchemaPrim prim);
 GramByteClass schema_jstr_class(void); /* a JSON string's characters, escapes among them */
+GramByteClass schema_jstr_class_for(const SchemaCtx *ctx);
+bool schema_has_str_restrict(const SchemaCtx *ctx);
 /* v's JSON, added to rule's last alternative */
 void schema_put_const(SchemaCtx *ctx, int32_t rule, const Json *v);
+bool schema_text_has_sub(const char *s, size_t n, const char *sub, size_t sub_n);
+bool schema_json_dump_restricted(const SchemaCtx *ctx, JsonBuf *out, const char *s, size_t len);
 
 /* Keyword validation, $ref resolution, type masks, and allOf merger (schema_merge.c) */
 bool schema_is_meta_keyword(const char *k);
@@ -99,6 +121,9 @@ Json *schema_json_type_of_mask(uint32_t mask); /* a "type" array */
 bool schema_json_obj_set(Json *obj, const char *key, Json *val);
 Json *schema_resolve_and_flatten(SchemaCtx *ctx, const Json *s, uint32_t depth);
 Json *schema_merge_two(SchemaCtx *ctx, const Json *a_raw, const Json *b_raw, uint32_t depth);
+bool schema_check_oneof_disjoint(SchemaCtx *ctx, const Json *const *branches, size_t n);
+bool schema_val_matches_siblings(SchemaCtx *ctx, const Json *schema, const Json *v);
+bool schema_num_ranges_disjoint(SchemaCtx *ctx, const Json *a, const Json *b);
 
 /* a string schema's limits (max GRAM_SPAN_UNBOUNDED: none); pattern and format NULL, or its only limit */
 typedef struct SchemaStringLimits

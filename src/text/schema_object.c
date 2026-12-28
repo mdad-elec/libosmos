@@ -26,8 +26,7 @@ typedef struct Object
 static bool add_prop(Object *o, const char *key, size_t klen, const Json *schema, bool req)
 {
   JsonBuf b = {0};
-  json_dump_string(&b, key, klen);
-  if (b.oom || !b.p)
+  if (!schema_json_dump_restricted(o->ctx, &b, key, klen))
     return free(b.p), schema_fail(o->ctx, "schema: out of memory"), false;
   o->props[o->n++] = (Prop){key, klen, schema, req, b.p, b.n};
   return true;
@@ -94,7 +93,7 @@ static void add_other(Object *o, int32_t rule, int32_t rest)
   }
   for (size_t i = 0; i < o->n; i++)
     keys[i] = (SchemaKey){o->props[i].spelt + 1, o->props[i].n_spelt - 2u};
-  const GramByteClass chars = schema_jstr_class();
+  const GramByteClass chars = schema_jstr_class_for(ctx);
   const int32_t name = o->n ? schema_key_except(ctx, keys, o->n, &chars) : schema_prim(ctx, PRIM_CHARS);
   free(keys);
   const GramElem quote = gram_build_text(ctx->b, "\"");

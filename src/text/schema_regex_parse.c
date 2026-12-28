@@ -160,6 +160,17 @@ static int parse_escape(RxParser *p, bool in_class, uint32_t *out_cp, GramByteCl
   default:
     if (c >= '1' && c <= '9')
       return schema_fail(p->ctx, "schema: unsupported regex backreference '\\%c'", c), 0;
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))
+      return schema_fail(p->ctx, "schema: unsupported regex escape '\\%c'", c), 0;
+    if ((unsigned char)c >= 0x80u)
+    {
+      p->pos--;
+      const size_t nb = utf8_decode((const unsigned char *)p->s + p->pos, p->len - p->pos, out_cp);
+      if (!nb)
+        return schema_fail(p->ctx, "schema: invalid UTF-8 after backslash in regex"), 0;
+      p->pos += nb;
+      return 1;
+    }
     *out_cp = (uint8_t)c;
     return 1;
   }
@@ -341,7 +352,7 @@ static bool parse_quantifier(RxParser *p, int32_t *lo, int32_t *hi)
   if (range)
     p->pos++, *hi = parse_count(p);
   if (p->pos >= p->len || p->s[p->pos] != '}' || (range && *hi >= 0 && *hi < *lo))
-    schema_fail(p->ctx, "schema: invalid regex '{m,n}' quantifier");
+    return schema_fail(p->ctx, "schema: invalid regex '{m,n}' quantifier"), false;
   p->pos++;
   return true;
 }
@@ -350,11 +361,21 @@ static RxNode *parse_quantified(RxParser *p)
 {
   RxNode *atom = parse_atom(p);
   int32_t lo = 0, hi = 0;
-  while (atom && parse_quantifier(p, &lo, &hi))
+  if (atom && parse_quantifier(p, &lo, &hi))
   {
+    if (!gram_build_ok(p->ctx->b))
+      return schema_rx_free(atom), NULL;
     /* Optional lazy '?' modifier: identical language for full-string membership */
     if (p->pos < p->len && p->s[p->pos] == '?')
       p->pos++;
+    /* Reject stacked quantifiers (e.g. a**, a?+, a{2}{3}, a+??) */
+    if (p->pos < p->len)
+    {
+      const char nx = p->s[p->pos];
+      if (nx == '*' || nx == '+' || nx == '?' ||
+          (nx == '{' && p->pos + 1u < p->len && isdigit((unsigned char)p->s[p->pos + 1u])))
+        return schema_rx_free(atom), schema_fail(p->ctx, "schema: stacked regex quantifiers are not supported"), NULL;
+    }
 
     RxNode *rep = rx_new(p, RX_REPEAT);
     if (!rep || !rx_push(p, rep, atom))
@@ -367,6 +388,8 @@ static RxNode *parse_quantified(RxParser *p)
     rep->max_rep = hi;
     atom = rep;
   }
+  else if (atom && !gram_build_ok(p->ctx->b))
+    return schema_rx_free(atom), NULL;
   return atom;
 }
 

@@ -26,44 +26,67 @@ static void add_seq(GrammarBuilder *b, int32_t rule, const char *s, size_t len, 
     gram_build_put(b, rule, tail[i]);
 }
 
-/* alts[0..n), sorted and alike in their first `at` bytes, as rule's alternatives from there on */
-static void add_range(GrammarBuilder *b, int32_t rule, const GramLitAlt *const *alts, size_t n, size_t at)
+/* alts[0..n), sorted and alike in their first `at` bytes, as rule's alternatives from there on (iterative) */
+typedef struct LitJob
 {
-  size_t i = 0;
-  for (; i < n && alts[i]->len == at; i++)
-    add_seq(b, rule, NULL, 0, alts[i]->tail, alts[i]->n_tail);
-  while (i < n && gram_build_ok(b))
-  {
-    size_t end = i + 1u;
-    while (end < n && alts[end]->s[at] == alts[i]->s[at])
-      end++;
-    const GramLitAlt *first = alts[i], *last = alts[end - 1u];
-    if (end - i == 1u)
-      add_seq(b, rule, first->s + at, first->len - at, first->tail, first->n_tail);
-    else
-    {
-      size_t to = at + 1u;
-      while (to < first->len && to < last->len && first->s[to] == last->s[to])
-        to++;
-      const int32_t rest = gram_build_rule(b);
-      GRAM_ALT(b, rule, gram_build_lit(b, first->s + at, to - at), gram_elem_rule(rest));
-      add_range(b, rest, alts + i, end - i, to);
-    }
-    i = end;
-  }
-}
+  int32_t rule;
+  size_t lo, hi, at;
+} LitJob;
 
 bool gram_build_add_lit_alts(GrammarBuilder *b, int32_t rule, const GramLitAlt *alts, size_t n)
 {
+  if (!b || !gram_build_ok(b))
+    return false;
   if (!n)
-    return gram_build_ok(b);
+    return true;
+  if (!alts)
+    return gram_build_fail(b, "grammar: null literal alternatives"), false;
   const GramLitAlt **order = malloc(n * sizeof *order);
-  if (!order)
-    return gram_build_fail(b, "grammar: out of memory"), false;
+  size_t cap = 64u, sp = 0;
+  LitJob *stk = malloc(cap * sizeof *stk);
+  if (!order || !stk)
+    return free(order), free(stk), gram_build_fail(b, "grammar: out of memory"), false;
   for (size_t i = 0; i < n; i++)
     order[i] = &alts[i];
   qsort(order, n, sizeof *order, cmp_alt);
-  add_range(b, rule, order, n, 0);
-  free(order);
+  stk[sp++] = (LitJob){rule, 0, n, 0};
+  while (sp > 0 && gram_build_ok(b))
+  {
+    const LitJob job = stk[--sp];
+    size_t i = job.lo;
+    for (; i < job.hi && order[i]->len == job.at; i++)
+      add_seq(b, job.rule, NULL, 0, order[i]->tail, order[i]->n_tail);
+    while (i < job.hi && gram_build_ok(b))
+    {
+      size_t end = i + 1u;
+      while (end < job.hi && order[end]->s[job.at] == order[i]->s[job.at])
+        end++;
+      const GramLitAlt *first = order[i], *last = order[end - 1u];
+      if (end - i == 1u)
+        add_seq(b, job.rule, first->s + job.at, first->len - job.at, first->tail, first->n_tail);
+      else
+      {
+        size_t to = job.at + 1u;
+        while (to < first->len && to < last->len && first->s[to] == last->s[to])
+          to++;
+        const int32_t rest = gram_build_rule(b);
+        GRAM_ALT(b, job.rule, gram_build_lit(b, first->s + job.at, to - job.at), gram_elem_rule(rest));
+        if (sp == cap)
+        {
+          const size_t nc = cap * 2u;
+          LitJob *ns = realloc(stk, nc * sizeof *ns);
+          if (!ns)
+          {
+            gram_build_fail(b, "grammar: out of memory");
+            break;
+          }
+          stk = ns, cap = nc;
+        }
+        stk[sp++] = (LitJob){rest, i, end, to};
+      }
+      i = end;
+    }
+  }
+  free(stk), free(order);
   return gram_build_ok(b);
 }

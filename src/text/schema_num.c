@@ -5,7 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define INT_DIGITS  18 /* a bound's digits before the point, and after */
+#define INT_DIGITS  19 /* covers full signed 64-bit integer range (INT64_MIN..INT64_MAX) */
 #define FRAC_DIGITS 20
 
 /* one end of a range, its sign apart */
@@ -67,40 +67,58 @@ static int cmp_bound(const Bound *a, const Bound *b)
 }
 
 /* j (a JSON number) as a decimal Bound, exact to shortest IEEE-754 round-trip for floats */
-static bool read_num(SchemaCtx *ctx, const char *kw, const Json *j, Bound *out)
+static bool read_num_ex(SchemaCtx *ctx, const char *kw, const Json *j, bool integer, bool report_err, Bound *out)
 {
   if (j->type != JSON_INT && j->type != JSON_FLOAT)
-    return schema_fail(ctx, "schema: '%s' must be a number", kw), false;
+  {
+    if (report_err)
+      schema_fail(ctx, "schema: '%s' must be a number", kw);
+    return false;
+  }
   if (j->type == JSON_INT)
   {
     if (!read_decimal(j->s, out))
-      return schema_fail(ctx, "schema: '%s' is out of the supported range", kw), false;
+    {
+      if (report_err)
+        schema_fail(ctx, "schema: '%s' is out of the supported range", kw);
+      return false;
+    }
     return true;
   }
-  if (!isfinite(j->f))
-    return schema_fail(ctx, "schema: '%s' is out of the supported range", kw), false;
+  if (!isfinite(j->f) || (integer && fabs(j->f) > 9007199254740992.0))
+  {
+    if (report_err)
+      schema_fail(ctx, "schema: '%s' is out of the supported range", kw);
+    return false;
+  }
   JsonBuf jb = {0};
   json_dump(&jb, j);
   if (jb.oom || !jb.p)
-    return free(jb.p), schema_fail(ctx, "schema: out of memory"), false;
+  {
+    free(jb.p);
+    if (report_err)
+      schema_fail(ctx, "schema: out of memory");
+    return false;
+  }
   const bool ok = read_decimal(jb.p, out);
   free(jb.p);
-  if (!ok)
-    return schema_fail(ctx, "schema: '%s' is out of the supported range", kw), false;
-  return true;
+  if (!ok && report_err)
+    schema_fail(ctx, "schema: '%s' is out of the supported range", kw);
+  return ok;
 }
 
 bool schema_cmp_num(SchemaCtx *ctx, const char *kw, const Json *a, const Json *b, int *out)
 {
   Bound ba = {0}, bb = {0};
-  if (!read_num(ctx, kw, a, &ba) || !read_num(ctx, kw, b, &bb))
+  if (!read_num_ex(ctx, kw, a, false, true, &ba) || !read_num_ex(ctx, kw, b, false, true, &bb))
     return false;
   *out = cmp_bound(&ba, &bb);
   return true;
 }
 
 /* schema's end on one side (side 1: lower, -1: upper), the tighter of kw and its exclusive form */
-static bool read_bound(SchemaCtx *ctx, const Json *schema, const char *kw, const char *excl_kw, int side, Bound *out)
+static bool read_bound(SchemaCtx *ctx, const Json *schema, const char *kw, const char *excl_kw, int side, bool integer,
+                       bool report_err, Bound *out)
 {
   *out = (Bound){.none = true};
   for (int excl = 0; excl < 2; excl++)
@@ -110,12 +128,35 @@ static bool read_bound(SchemaCtx *ctx, const Json *schema, const char *kw, const
     if (!j)
       continue;
     Bound b = {.excl = excl};
-    if (!read_num(ctx, k, j, &b))
+    if (!read_num_ex(ctx, k, j, integer, report_err, &b))
       return false;
     if (out->none || cmp_bound(&b, out) * side >= 0)
       *out = b;
   }
   return true;
+}
+
+bool schema_num_ranges_disjoint(SchemaCtx *ctx, const Json *a, const Json *b)
+{
+  Bound la, ha, lb, hb;
+  if (!read_bound(ctx, a, "minimum", "exclusiveMinimum", 1, false, false, &la) ||
+      !read_bound(ctx, a, "maximum", "exclusiveMaximum", -1, false, false, &ha) ||
+      !read_bound(ctx, b, "minimum", "exclusiveMinimum", 1, false, false, &lb) ||
+      !read_bound(ctx, b, "maximum", "exclusiveMaximum", -1, false, false, &hb))
+    return false;
+  if (!ha.none && !lb.none)
+  {
+    const int c = cmp_bound(&ha, &lb);
+    if (c < 0 || (c == 0 && (ha.excl || lb.excl)))
+      return true;
+  }
+  if (!hb.none && !la.none)
+  {
+    const int c = cmp_bound(&hb, &la);
+    if (c < 0 || (c == 0 && (hb.excl || la.excl)))
+      return true;
+  }
+  return false;
 }
 
 /* the numbers of one sign from lo to hi, by their size: a digit at a time, knowing whether those so far are still lo's
@@ -265,8 +306,8 @@ static bool add_range(Range r, int32_t rule, const char *sign)
 int32_t schema_compile_number(SchemaCtx *ctx, const Json *schema, bool integer)
 {
   Bound lo, hi;
-  if (!read_bound(ctx, schema, "minimum", "exclusiveMinimum", 1, &lo) ||
-      !read_bound(ctx, schema, "maximum", "exclusiveMaximum", -1, &hi))
+  if (!read_bound(ctx, schema, "minimum", "exclusiveMinimum", 1, integer, true, &lo) ||
+      !read_bound(ctx, schema, "maximum", "exclusiveMaximum", -1, integer, true, &hi))
     return -1;
   if (lo.none && hi.none)
     return schema_prim(ctx, integer ? PRIM_INTEGER : PRIM_NUMBER);

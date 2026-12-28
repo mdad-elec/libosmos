@@ -440,12 +440,135 @@ static void test_param_edges(void)
   gram_build_fail(b, "pre-failed");
   assert(schema_flatten(b, s, s, err) == NULL && strstr(err, "pre-failed"));
   gram_build_destroy(b), json_free(s);
+
+  /* 5. XML/CDATA add_json must forbid closing tags & bare '&' inside JSON strings */
+  s = parse_j("{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"}},\"required\":[\"code\"]}");
+  b = gram_build_create();
+  assert(schema_compile_param_into(b, s, s, &xml, &out, err) && out.json >= 0);
+  assert(gram_build_set_mode(b, GRAM_MODE_CFG, out.json));
+  ir = gram_build_finish(b, err);
+  assert(ir);
+  assert(takes(ir, "{\"code\":\"ok\"}"));
+  assert(!takes(ir, "{\"code\":\"</parameter>\"}"));
+  grammar_ir_destroy(ir), gram_build_destroy(b);
+
+  b = gram_build_create();
+  assert(schema_compile_param_into(b, s, s, &cdata, &out, err) && out.json >= 0);
+  assert(gram_build_set_mode(b, GRAM_MODE_CFG, out.json));
+  ir = gram_build_finish(b, err);
+  assert(ir);
+  assert(takes(ir, "{\"code\":\"ok\"}"));
+  assert(takes(ir, "<![CDATA[{\"code\":\"a&b\"}]]>"));
+  assert(!takes(ir, "{\"code\":\"a&b\"}"));          /* bare XML unescapes '&' */
+  assert(!takes(ir, "{\"code\":\"</param>\"}"));      /* bare closing tag */
+  assert(!takes(ir, "<![CDATA[{\"code\":\"]]>\" }]]>")); /* CDATA closing sequence */
+  grammar_ir_destroy(ir), gram_build_destroy(b), json_free(s);
+}
+
+static void test_audit_hardening(void)
+{
+  char err[OSMOS_ERR] = "";
+
+  /* 1. $ref + allOf DAG explosion fails closed quickly instead of exponential blowup */
+  {
+    char dag[4096];
+    size_t at = (size_t)snprintf(dag, sizeof dag, "{\"$defs\":{\"d0\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"integer\"}}}");
+    for (int i = 1; i <= 15; i++)
+      at += (size_t)snprintf(dag + at, sizeof dag - at,
+                             ",\"d%d\":{\"allOf\":[{\"$ref\":\"#/$defs/d%d\"},{\"$ref\":\"#/$defs/d%d\"},"
+                             "{\"$ref\":\"#/$defs/d%d\"},{\"$ref\":\"#/$defs/d%d\"}]}",
+                             i, i - 1, i - 1, i - 1, i - 1);
+    snprintf(dag + at, sizeof dag - at, "},\"$ref\":\"#/$defs/d15\"}");
+    GrammarIr *ir = compile(dag, err);
+    /* Either completes cleanly via memoization OR fails closed within budget (never hangs) */
+    if (ir)
+      assert(takes(ir, "{\"x\":1}") && !takes(ir, "{\"x\":\"bad\"}")), grammar_ir_destroy(ir);
+    else
+      assert(err[0]);
+  }
+
+  /* 2. oneOf overlapping branches fail closed; disjoint branches succeed */
+  assert(!compile("{\"oneOf\":[{\"type\":\"integer\",\"minimum\":0},{\"type\":\"integer\",\"maximum\":10}]}", err) &&
+         strstr(err, "oneOf"));
+  assert(!compile("{\"oneOf\":[{\"type\":\"integer\"},{\"type\":\"number\"}]}", err) && strstr(err, "oneOf"));
+  check("{\"oneOf\":[{\"type\":\"integer\",\"maximum\":0},{\"type\":\"integer\",\"minimum\":1}]}", "0", true);
+  check("{\"oneOf\":[{\"type\":\"integer\",\"maximum\":0},{\"type\":\"integer\",\"minimum\":1}]}", "1", true);
+  check("{\"oneOf\":[{\"type\":\"object\",\"properties\":{\"k\":{\"const\":\"a\"}},\"required\":[\"k\"]},"
+        "{\"type\":\"object\",\"properties\":{\"k\":{\"const\":\"b\"}},\"required\":[\"k\"]}]}",
+        "{\"k\":\"a\"}", true);
+  check("{\"oneOf\":[{\"type\":\"object\",\"properties\":{\"k\":{\"const\":\"a\"}},\"required\":[\"k\"]},"
+        "{\"type\":\"object\",\"properties\":{\"k\":{\"const\":\"b\"}},\"required\":[\"k\"]}]}",
+        "{\"k\":\"c\"}", false);
+
+  /* 3. const / enum respect sibling validation keywords without breaking omitted-type semantics */
+  check("{\"enum\":[-5,1,2],\"minimum\":0}", "1", true);
+  check("{\"enum\":[-5,1,2],\"minimum\":0}", "-5", false);
+  check("{\"enum\":[\"none\",-5,1],\"minimum\":0}", "\"none\"", true);
+  check("{\"enum\":[\"none\",-5,1],\"minimum\":0}", "1", true);
+  check("{\"enum\":[\"none\",-5,1],\"minimum\":0}", "-5", false);
+  check("{\"enum\":[\"a\",\"abc\"],\"minLength\":2}", "\"abc\"", true);
+  check("{\"enum\":[\"a\",\"abc\"],\"minLength\":2}", "\"a\"", false);
+  assert(!compile("{\"const\":-1,\"minimum\":0}", err) && err[0]);
+  assert(!compile("{\"enum\":[-5,-1],\"minimum\":0}", err) && err[0]);
+
+  /* 4. Embedded NUL in schema keyword/type/format fails closed */
+  assert(!compile("{\"type\\u0000bad\":\"string\"}", err) && err[0]);
+  assert(!compile("{\"type\":\"string\\u0000\"}", err) && err[0]);
+  assert(!compile("{\"type\":\"string\",\"format\":\"date\\u0000\"}", err) && err[0]);
+
+  /* 5. UTF-16 surrogate pairs count as 1 codepoint; lone surrogates rejected */
+  check("{\"type\":\"string\",\"minLength\":1,\"maxLength\":1}", "\"\\uD83D\\uDE00\"", true);
+  check("{\"type\":\"string\",\"minLength\":2,\"maxLength\":2}", "\"\\uD83D\\uDE00\"", false);
+  check("{\"type\":\"string\",\"minLength\":1,\"maxLength\":4}", "\"\\uD83D\"", false);
+  check("{\"type\":\"string\",\"minLength\":1,\"maxLength\":4}", "\"\\uDC00\"", false);
+  check("{\"type\":\"string\",\"minLength\":1,\"maxLength\":4}", "\"\\uD83D\\u0041\"", false);
+  check("{\"type\":\"string\"}", "\"\\uD83D\\uDE00\"", true);
+  check("{\"type\":\"string\"}", "\"\\uD83D\"", false);
+  check("{\"type\":\"string\"}", "\"\\uDC00\"", false);
+
+  /* 6. allOf per-branch scoping (additionalProperties + items/prefixItems) */
+  check("{\"allOf\":[{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"}}},"
+        "{\"properties\":{\"b\":{\"type\":\"integer\"}},\"additionalProperties\":false}]}",
+        "{\"b\":2}", true);
+  check("{\"allOf\":[{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"}}},"
+        "{\"properties\":{\"b\":{\"type\":\"integer\"}},\"additionalProperties\":false}]}",
+        "{\"a\":1,\"b\":2}", false);
+  check("{\"allOf\":[{\"type\":\"array\",\"items\":{\"type\":\"integer\"}},"
+        "{\"prefixItems\":[{\"minimum\":5}]}]}",
+        "[6]", true);
+  check("{\"allOf\":[{\"type\":\"array\",\"items\":{\"type\":\"integer\"}},"
+        "{\"prefixItems\":[{\"minimum\":5}]}]}",
+        "[5.5]", false);
+
+  /* 7. INT64_MIN/MAX bounds + float > 2^53 rejected for integer */
+  check("{\"type\":\"integer\",\"minimum\":-9223372036854775808,\"maximum\":9223372036854775807}",
+        "9223372036854775807", true);
+  check("{\"type\":\"integer\",\"minimum\":-9223372036854775808,\"maximum\":9223372036854775807}",
+        "-9223372036854775808", true);
+  assert(!compile("{\"type\":\"integer\",\"minimum\":1e16}", err) && err[0]);
+
+  /* 8. Regex parser rejects unknown escapes & stacked quantifiers; formats tightened; RFC 6901 $ref strict */
+  assert(!compile("{\"type\":\"string\",\"pattern\":\"\\\\Afoo\\\\Z\"}", err) && err[0]);
+  assert(!compile("{\"type\":\"string\",\"pattern\":\"^a**$\"}", err) && err[0]);
+  assert(!compile("{\"type\":\"string\",\"pattern\":\"^a?+$\"}", err) && err[0]);
+  assert(!compile("{\"type\":\"string\",\"pattern\":\"^a{2}{3}$\"}", err) && err[0]);
+  check("{\"type\":\"string\",\"format\":\"date\"}", "\"2025-02-28\"", true);
+  check("{\"type\":\"string\",\"format\":\"date\"}", "\"2025-02-30\"", false);
+  check("{\"type\":\"string\",\"format\":\"date\"}", "\"2025-04-31\"", false);
+  check("{\"type\":\"string\",\"format\":\"email\"}", "\"a.b@ex.com\"", true);
+  check("{\"type\":\"string\",\"format\":\"email\"}", "\".a@ex.com\"", false);
+  check("{\"type\":\"string\",\"format\":\"email\"}", "\"a..b@ex.com\"", false);
+  check("{\"type\":\"string\",\"format\":\"email\"}", "\"a@-ex.com\"", false);
+  assert(!compile("{\"$defs\":{\"x~\":{\"type\":\"integer\"}},\"$ref\":\"#/$defs/x~\"}", err) && err[0]);
+  assert(!compile("{\"anyOf\":[{\"type\":\"integer\"}],\"$ref\":\"#/anyOf/01\"}", err) && err[0]);
+  check("{\"$defs\":{\"a b\":{\"type\":\"integer\"}},\"$ref\":\"#/$defs/a%20b\"}", "42", true);
 }
 
 int main(void)
 {
   test_edges();
   test_param_edges();
+  test_audit_hardening();
   test_whitespace();
   test_other_keys();
   test_merged_schemas();

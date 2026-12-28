@@ -40,11 +40,15 @@ bool grammar_state_copy(GrammarState *dst, const GrammarState *src)
 {
   if (!dst || !src)
     return false;
+  if (dst == src)
+    return true;
+  if (!gram_ss_copy(&dst->cur, &src->cur))
+    return false;
   dst->ir = src->ir;
   dst->triggered = src->triggered;
   dst->trig_pos = src->trig_pos;
   memcpy(dst->ban_kmp, src->ban_kmp, sizeof dst->ban_kmp);
-  return gram_ss_copy(&dst->cur, &src->cur);
+  return true;
 }
 
 GrammarState *grammar_state_clone(const GrammarState *src)
@@ -158,6 +162,14 @@ static bool cfg_step_bytes(const GrammarIr *ir, const GramStackSet *start, const
   return true;
 }
 
+static bool is_trig_tok(const GrammarIr *ir, int32_t tok_id)
+{
+  for (uint32_t i = 0; i < ir->n_trig; i++)
+    if (ir->trig_toks[i] == tok_id)
+      return true;
+  return false;
+}
+
 bool grammar_state_accept(GrammarState *st, const VocabTrie *vt, int32_t token_id)
 {
   if (!st || !st->ir || !vt || token_id < 0 || token_id >= vt->vocab)
@@ -167,6 +179,8 @@ bool grammar_state_accept(GrammarState *st, const VocabTrie *vt, int32_t token_i
   if (!st->triggered)
   {
     if (ir->trig_ban_stops && gram_ir_is_stop(ir, token_id))
+      return false;
+    if (!is_trig_tok(ir, token_id) && gram_ir_is_ban_tok(ir, token_id))
       return false;
     const uint8_t np = step_trigger_seq(ir->trig_toks, ir->n_trig, st->trig_pos, token_id);
     if (np >= ir->n_trig)
@@ -195,10 +209,7 @@ bool grammar_state_accept(GrammarState *st, const VocabTrie *vt, int32_t token_i
     if (ir->n_forbids == 0)
       return true;
     if (vt->is_special[token_id])
-    {
-      memset(st->ban_kmp, 0, sizeof st->ban_kmp);
-      return true;
-    }
+      return true; /* preserve ban_kmp across zero-byte/control tokens to prevent split-forbid smuggling */
     uint8_t next_kmp[GRAM_MAX_FORBIDS];
     memcpy(next_kmp, st->ban_kmp, ir->n_forbids);
     const uint8_t *bytes = vt->piece_bytes + vt->piece_off[token_id];
@@ -264,7 +275,13 @@ bool grammar_state_allows_token(const GrammarState *st, const VocabTrie *vt, int
   const GrammarIr *ir = st->ir;
 
   if (!st->triggered)
-    return !(ir->trig_ban_stops && gram_ir_is_stop(ir, token_id));
+  {
+    if (ir->trig_ban_stops && gram_ir_is_stop(ir, token_id))
+      return false;
+    if (!is_trig_tok(ir, token_id) && gram_ir_is_ban_tok(ir, token_id))
+      return false;
+    return true;
+  }
 
   if (ir->mode == GRAM_MODE_BAN)
   {
@@ -279,33 +296,34 @@ bool grammar_state_allows_token(const GrammarState *st, const VocabTrie *vt, int
 
   if (st->cur.overflowed)
     return false;
-  if (st->cur.can_stop && gram_ir_is_stop(ir, token_id))
-    return true;
 
-  /* Check direct GRAM_TOK / GRAM_UNTIL_TOK */
-  const bool is_stop = gram_ir_is_stop(ir, token_id);
-  for (uint32_t s = 0; s < st->cur.n_stacks; s++)
+  GramStackSet next_tok = {0};
+  if (!gram_ss_step_tok(ir, &st->cur, token_id, &next_tok))
+    return gram_ss_free(&next_tok), false;
+  bool accepted = (next_tok.n_stacks > 0 || next_tok.can_stop);
+  bool overflowed = next_tok.overflowed;
+
+  if (!overflowed && !vt->is_special[token_id] && vt->piece_len[token_id] > 0)
   {
-    const uint32_t off = st->cur.off[s];
-    const uint32_t depth = st->cur.off[s + 1u] - off;
-    const GramFrame top = st->cur.frames[off + depth - 1u];
-    const GramAlt *al = &ir->alts[top.alt];
-    const GramElem e = ir->elems[al->elem_off + top.elem];
-    if (e.kind == GRAM_TOK && (int32_t)e.a == token_id)
-      return true;
-    if (e.kind == GRAM_UNTIL_TOK && !is_stop)
-      return true;
+    GramStackSet out = {0};
+    const bool ok =
+        cfg_step_bytes(ir, &st->cur, vt->piece_bytes + vt->piece_off[token_id], vt->piece_len[token_id], &out);
+    if (!ok)
+      return gram_ss_free(&out), gram_ss_free(&next_tok), false;
+    overflowed |= out.overflowed;
+    if (!overflowed && (out.n_stacks > 0 || out.can_stop))
+    {
+      if (!gram_ss_merge(&next_tok, &out))
+        return gram_ss_free(&out), gram_ss_free(&next_tok), false;
+      accepted = true;
+      overflowed |= next_tok.overflowed;
+    }
+    gram_ss_free(&out);
   }
-
-  if (vt->is_special[token_id] || vt->piece_len[token_id] == 0)
+  gram_ss_free(&next_tok);
+  if (overflowed)
     return false;
-
-  GramStackSet out = {0};
-  const bool ok =
-      cfg_step_bytes(ir, &st->cur, vt->piece_bytes + vt->piece_off[token_id], vt->piece_len[token_id], &out);
-  const bool alive = ok && !out.overflowed && (out.n_stacks > 0 || out.can_stop);
-  gram_ss_free(&out);
-  return alive;
+  return accepted || (st->cur.can_stop && gram_ir_is_stop(ir, token_id));
 }
 
 bool grammar_state_accept_bytes(GrammarState *st, const char *bytes, size_t len)

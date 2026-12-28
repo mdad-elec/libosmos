@@ -4,8 +4,11 @@
 #include "tokenizer_impl.h"
 #include "utf8.h"
 
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+
+static _Atomic uint64_t g_next_vt_uid = 1;
 
 /* ---- Token character-category classifier ---- */
 
@@ -284,6 +287,7 @@ VocabTrie *vocab_trie_create_raw(int32_t vocab, const char *const *pieces, const
   VocabTrie *vt = calloc(1, sizeof *vt);
   if (!vt)
     return osmos_fail(err, "vocab_trie: out of memory"), NULL;
+  vt->uid = atomic_fetch_add_explicit(&g_next_vt_uid, 1, memory_order_relaxed);
   vt->vocab = vocab;
   vt->mask_words = ((uint32_t)vocab + 31u) / 32u;
 

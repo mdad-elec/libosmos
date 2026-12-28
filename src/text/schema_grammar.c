@@ -9,6 +9,8 @@ void schema_ctx_init(SchemaCtx *ctx, GrammarBuilder *b, const Json *root)
   memset(ctx, 0, sizeof *ctx);
   ctx->b = b;
   ctx->root = root;
+  for (int i = 0; i < SCHEMA_PRIMS; i++)
+    ctx->local_slots[i] = -1;
 }
 
 int32_t schema_ctx_end(SchemaCtx *ctx, int32_t rule, char err[OSMOS_ERR])
@@ -23,10 +25,16 @@ int32_t schema_ctx_end(SchemaCtx *ctx, int32_t rule, char err[OSMOS_ERR])
 
 Json *schema_keep(SchemaCtx *ctx, Json *j)
 {
-  Json **k = j ? realloc(ctx->kept, (ctx->n_kept + 1u) * sizeof *k) : NULL;
-  if (!k)
-    return json_free(j), schema_fail(ctx, "schema: out of memory"), NULL;
-  ctx->kept = k;
+  if (!j)
+    return NULL;
+  if (ctx->n_kept == ctx->cap_kept)
+  {
+    const size_t nc = ctx->cap_kept ? ctx->cap_kept * 2u : 16u;
+    Json **k = realloc(ctx->kept, nc * sizeof *k);
+    if (!k)
+      return json_free(j), schema_fail(ctx, "schema: out of memory"), NULL;
+    ctx->kept = k, ctx->cap_kept = nc;
+  }
   return ctx->kept[ctx->n_kept++] = j;
 }
 
@@ -93,8 +101,8 @@ bool schema_type_mask(SchemaCtx *ctx, const Json *schema, uint32_t *mask)
   return true;
 }
 
-/* an enum's values, of the types in mask: the scalars factored, an array or object written out */
-static void add_enum(SchemaCtx *ctx, int32_t r, const Json *en, uint32_t mask)
+/* an enum's values, matching mask and sibling constraints: scalars factored, arrays/objects written out */
+static void add_enum(SchemaCtx *ctx, int32_t r, const Json *schema, const Json *en, uint32_t mask)
 {
   if (en->type != JSON_ARRAY || !en->n)
   {
@@ -105,10 +113,10 @@ static void add_enum(SchemaCtx *ctx, int32_t r, const Json *en, uint32_t mask)
   GramLitAlt *alts = calloc(en->n, sizeof *alts);
   size_t n = 0;
   bool any = false, oom = !text || !alts;
-  for (size_t i = 0; !oom && i < en->n; i++)
+  for (size_t i = 0; !oom && gram_build_ok(ctx->b) && i < en->n; i++)
   {
     const Json *v = en->item[i];
-    if (!schema_json_matches_type_mask(v, mask))
+    if (!schema_json_matches_type_mask(v, mask) || !schema_val_matches_siblings(ctx, schema, v))
       continue;
     any = true;
     if (v->type == JSON_ARRAY || v->type == JSON_OBJECT)
@@ -117,22 +125,25 @@ static void add_enum(SchemaCtx *ctx, int32_t r, const Json *en, uint32_t mask)
       schema_put_const(ctx, r, v);
       continue;
     }
-    json_dump(&text[n], v);
+    if (v->type == JSON_STRING)
+      (void)schema_json_dump_restricted(ctx, &text[n], v->s, v->len);
+    else
+      json_dump(&text[n], v);
     oom = text[n].oom || !text[n].p;
     alts[n] = (GramLitAlt){.s = text[n].p, .len = text[n].n}, n++;
   }
   if (oom)
     schema_fail(ctx, "schema: out of memory");
-  else if (!any)
-    schema_fail(ctx, "schema: no 'enum' value matches 'type'");
-  else
+  else if (!any && gram_build_ok(ctx->b))
+    schema_fail(ctx, "schema: no 'enum' value satisfies schema constraints");
+  else if (gram_build_ok(ctx->b))
     gram_build_add_lit_alts(ctx->b, r, alts, n);
   for (size_t i = 0; i < n; i++)
     free(text[i].p);
   free(text), free(alts);
 }
 
-static void add_const(SchemaCtx *ctx, int32_t r, const Json *v, const Json *en, uint32_t mask)
+static void add_const(SchemaCtx *ctx, int32_t r, const Json *schema, const Json *v, const Json *en, uint32_t mask)
 {
   bool in_enum = !en;
   for (size_t i = 0; en && en->type == JSON_ARRAY && i < en->n; i++)
@@ -141,6 +152,8 @@ static void add_const(SchemaCtx *ctx, int32_t r, const Json *v, const Json *en, 
     schema_fail(ctx, "schema: 'const' value is not in 'enum'");
   if (!schema_json_matches_type_mask(v, mask))
     schema_fail(ctx, "schema: 'const' value does not match 'type'");
+  if (gram_build_ok(ctx->b) && !schema_val_matches_siblings(ctx, schema, v))
+    schema_fail(ctx, "schema: 'const' value violates sibling schema constraints");
   gram_build_alt(ctx->b, r);
   schema_put_const(ctx, r, v);
 }
@@ -178,7 +191,7 @@ static void add_node(SchemaCtx *ctx, const Json *schema, int32_t r)
     return;
   }
   const Json *ref = json_get(schema, "$ref"), *any = json_get(schema, "anyOf"), *one = json_get(schema, "oneOf");
-  if (ref && ref->type == JSON_STRING && !has_validation_siblings(schema, "$ref"))
+  if (ref && ref->type == JSON_STRING && !memchr(ref->s, '\0', ref->len) && !has_validation_siblings(schema, "$ref"))
   {
     const Json *target = schema_resolve_ref(ctx, ref->s);
     if (target)
@@ -199,14 +212,25 @@ static void add_node(SchemaCtx *ctx, const Json *schema, int32_t r)
     if (any && one)
       schema_fail(ctx, "schema: combining both 'anyOf' and 'oneOf' in one schema is not supported");
     if (alts->type != JSON_ARRAY || !alts->n)
-      schema_fail(ctx, "schema: '%s' must be a non-empty array", kw);
-    const Json *base = has_validation_siblings(schema, kw) ? schema_keep(ctx, schema_without(ctx, schema, kw)) : NULL;
-    for (size_t i = 0; gram_build_ok(b) && i < alts->n; i++)
     {
-      const Json *alt = base ? schema_keep(ctx, schema_merge_two(ctx, base, alts->item[i], 0)) : alts->item[i];
-      if (alt)
-        GRAM_ALT(b, r, gram_elem_rule(schema_compile_node(ctx, alt)));
+      schema_fail(ctx, "schema: '%s' must be a non-empty array", kw);
+      return;
     }
+    const Json *base = has_validation_siblings(schema, kw) ? schema_keep(ctx, schema_without(ctx, schema, kw)) : NULL;
+    const Json **eff = calloc(alts->n, sizeof *eff);
+    if (!eff)
+    {
+      schema_fail(ctx, "schema: out of memory");
+      return;
+    }
+    for (size_t i = 0; gram_build_ok(b) && i < alts->n; i++)
+      eff[i] = base ? schema_keep(ctx, schema_merge_two(ctx, base, alts->item[i], 0)) : alts->item[i];
+    if (gram_build_ok(b) && one)
+      (void)schema_check_oneof_disjoint(ctx, eff, alts->n);
+    for (size_t i = 0; gram_build_ok(b) && i < alts->n; i++)
+      if (eff[i])
+        GRAM_ALT(b, r, gram_elem_rule(schema_compile_node(ctx, eff[i])));
+    free(eff);
     return;
   }
 
@@ -216,9 +240,9 @@ static void add_node(SchemaCtx *ctx, const Json *schema, int32_t r)
   const Json *cv = json_get(schema, "const"), *en = json_get(schema, "enum");
   const uint32_t said = json_get(schema, "type") ? mask : TY_ALL;
   if (cv)
-    add_const(ctx, r, cv, en, said);
+    add_const(ctx, r, schema, cv, en, said);
   else if (en)
-    add_enum(ctx, r, en, said);
+    add_enum(ctx, r, schema, en, said);
   else if (mask == TY_ALL && !has_validation_siblings(schema, NULL))
     GRAM_ALT(b, r, gram_elem_rule(schema_prim(ctx, PRIM_VALUE)));
   else

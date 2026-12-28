@@ -437,7 +437,106 @@ static void call_edges(const Family *f, const Dialect *d, const Tokenizer *tok)
         "<atem:parameter name=\"x\">42</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
     expect(f, "muse namespace outer strict rejects non-int", !takes(tok, ir, bad_ns), bad_ns);
     expect(f, "muse namespace outer strict accepts int", takes(tok, ir, ok_ns), ok_ns);
+    /* trailing <|eom|> before <|eot|> accepted on tool calls and to=user */
+    const char *ok_eom =
+        " to=ns.f<|message|><atem:function_calls>\n<atem:invoke name=\"ns.f\">\n"
+        "<atem:parameter name=\"x\">42</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|>";
+    expect(f, "muse trailing <|eom|> on call accepted", takes(tok, ir, ok_eom), ok_eom);
+    const char *ok_user_eom = " to=self<|message|>p<|eom|><|start|>assistant to=user<|message|>hello<|eom|>";
+    expect(f, "muse trailing <|eom|> on to=user accepted", takes(tok, ir, ok_user_eom), ok_user_eom);
     grammar_ir_destroy(ir), json_free(tools);
+
+    /* Muse reserved tool names ("self", "user", "commentary", "tool") fail closed */
+    static const char *const RES[] = {"self", "user", "commentary", "tool"};
+    for (int ri = 0; ri < N_OF(RES); ri++)
+    {
+      char tj[256];
+      snprintf(tj, sizeof tj, "[{\"type\":\"function\",\"function\":{\"name\":\"%s\",\"parameters\":{\"type\":\"object\"}}}]",
+               RES[ri]);
+      tools = json_parse(tj, strlen(tj), err);
+      assert(tools);
+      const DialectConstraint rdc = {.tool_choice = TC_REQUIRED, .tools = tools};
+      ir = dialect_grammar_build(d, tok, &rdc, err);
+      expect(f, "muse reserved tool name refused", ir == NULL, RES[ri]);
+      grammar_ir_destroy(ir), json_free(tools);
+    }
+  }
+
+  /* Refused special tokens banned during thinking (both !triggered and GRAM_UNTIL_TOK), across all families */
+  {
+    tools = tools_of(STR_X);
+    ir = grammar_of(f, d, tok, tools, TC_REQUIRED);
+    for (size_t i = 0; d->refused && d->refused[i]; i++)
+    {
+      const char *rt = d->refused[i];
+      const int32_t id = tokenizer_find(tok, rt);
+      if (id < 0 || !tokenizer_special(tok, id) || !strcmp(rt, d->eos) || (d->eos2 && !strcmp(rt, d->eos2)) ||
+          (d->think_end && !strcmp(rt, d->think_end)))
+        continue;
+      Out bad_th = {0};
+      if (f->opened)
+        put_s(&bad_th, "p"), put_s(&bad_th, rt);
+      else if (!strcmp(f->name, "mistral5"))
+        put_s(&bad_th, "[THINK]p"), put_s(&bad_th, rt);
+      else if (!strcmp(f->name, "inkling2"))
+        put_s(&bad_th, "<|message_model|><|content_thinking|>p"), put_s(&bad_th, rt);
+      else if (!strcmp(f->name, "muse"))
+        put_s(&bad_th, " to=self<|message|>p"), put_s(&bad_th, rt);
+      else
+        continue;
+      /* Stepping all tokens of bad_th must fail at rt */
+      VocabTrie *vt = vocab_trie_create(tok, err);
+      GrammarState *st = grammar_state_create(ir, err);
+      assert(vt && st);
+      int32_t ids[64];
+      const int64_t nn = tokenizer_encode(tok, bad_th.p, strlen(bad_th.p), true, ids, N_OF(ids));
+      assert(nn >= 2);
+      bool all_ok = true;
+      for (int64_t k = 0; k < nn && all_ok; k++)
+        all_ok = grammar_state_accept(st, vt, ids[k]);
+      expect(f, "refused special token banned in thinking", !all_ok, bad_th.p);
+      grammar_state_destroy(st), vocab_trie_destroy(vt);
+      break; /* test first present refused token per family */
+    }
+    grammar_ir_destroy(ir), json_free(tools);
+  }
+
+  /* Mistral 5 tool_choice: none must ban refused tokens ([ARGS]) and forbid_thinking must ban [THINK] */
+  if (!strcmp(f->name, "mistral5"))
+  {
+    tools = tools_of(STR_X);
+    ir = grammar_of(f, d, tok, tools, TC_NONE);
+    expect(f, "m5 none bans [ARGS]", !takes(tok, ir, "hello[ARGS]{}"), "hello[ARGS]{}");
+    expect(f, "m5 none allows thinking+text", takes(tok, ir, "[THINK]p[/THINK]hello"), "[THINK]p[/THINK]hello");
+    grammar_ir_destroy(ir);
+    const DialectConstraint m5_plain = {.tool_choice = TC_NONE, .tools = tools, .forbid_thinking = true};
+    ir = dialect_grammar_build(d, tok, &m5_plain, err);
+    assert(ir);
+    expect(f, "m5 none+forbid_thinking bans [THINK]", !takes(tok, ir, "[THINK]p[/THINK]hello"), "[THINK]p[/THINK]hello");
+    expect(f, "m5 none+forbid_thinking allows plain", takes(tok, ir, "hello"), "hello");
+    grammar_ir_destroy(ir), json_free(tools);
+  }
+
+  /* Invalid tool name with '<' refused on all tag/XML/Inkling/Muse families; invalid rf_schema refused under TC_REQUIRED */
+  {
+    const char *bad_t_s = "[{\"type\":\"function\",\"function\":{\"name\":\"bad<name\",\"parameters\":{\"type\":\"object\"}}}]";
+    Json *bad_t = json_parse(bad_t_s, strlen(bad_t_s), err);
+    assert(bad_t);
+    const DialectConstraint dc_t = {.tool_choice = TC_REQUIRED, .tools = bad_t, .prompt_opened_think = f->opened};
+    ir = dialect_grammar_build(d, tok, &dc_t, err);
+    if (strcmp(f->name, "mistral5"))
+      expect(f, "tool name with '<' refused", ir == NULL, err);
+    grammar_ir_destroy(ir), json_free(bad_t);
+
+    tools = tools_of(STR_X);
+    const char *bad_rf_s = "{\"not\":{\"type\":\"string\"}}";
+    Json *bad_rf = json_parse(bad_rf_s, strlen(bad_rf_s), err);
+    assert(bad_rf);
+    const DialectConstraint dc_rf = {.tool_choice = TC_REQUIRED, .tools = tools, .rf_kind = RF_JSON_SCHEMA,
+                                     .rf_schema = bad_rf, .prompt_opened_think = f->opened};
+    ir = dialect_grammar_build(d, tok, &dc_rf, err);
+    expect(f, "invalid rf_schema refused even under TC_REQUIRED", ir == NULL && strstr(err, "not"), err);
+    grammar_ir_destroy(ir), json_free(bad_rf), json_free(tools);
   }
 }
 

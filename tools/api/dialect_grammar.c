@@ -62,22 +62,80 @@ static bool tool_list_push(ToolList *tl, const char *name, char *owned_name, con
   return true;
 }
 
+/* Validate a tool name against the dialect parser's syntax & reserved-recipient rules (fail closed -> HTTP 400) */
+static bool tool_name_ok(FamilyKind fam, const char *s, size_t n)
+{
+  if (!n || s[0] == ' ' || s[n - 1u] == ' ')
+    return false;
+  for (size_t i = 0; i < n; i++)
+  {
+    const unsigned char c = (unsigned char)s[i];
+    if (c < 0x20u || c == 0x7Fu)
+      return false;
+    switch (fam)
+    {
+    case FAM_HY4:
+      if (c == '<')
+        return false;
+      break;
+    case FAM_QWEN:
+    case FAM_INK2:
+      if (c == '<' || c == '>')
+        return false;
+      break;
+    case FAM_DS4:
+    case FAM_MC5:
+      if (c == '"' || c == '<' || c == '>')
+        return false;
+      break;
+    case FAM_M5:
+      if (c == '[')
+        return false;
+      break;
+    case FAM_MUSE:
+      if (c == '"' || c == '<' || c == '>' || c == '&')
+        return false;
+      break;
+    }
+  }
+  if (fam == FAM_MUSE)
+  {
+    if (n > 256u)
+      return false;
+    if ((n == 4u && (!memcmp(s, "self", 4) || !memcmp(s, "user", 4) || !memcmp(s, "tool", 4))) ||
+        (n == 10u && !memcmp(s, "commentary", 10)))
+      return false;
+  }
+  return true;
+}
+
 /* fn's tool, named ns sep name where ns is given */
-static bool add_tool(ToolList *tl, const Json *fn, const Json *ns, const char *sep, const Json *strict)
+static bool add_tool(ToolList *tl, FamilyKind fam, const Json *fn, const Json *ns, const char *sep, const Json *strict,
+                     char err[OSMOS_ERR])
 {
   const Json *nm = json_get(fn, "name");
   if (!nm || nm->type != JSON_STRING || !nm->len)
     return true;
+  if (memchr(nm->s, '\0', nm->len) || (ns && memchr(ns->s, '\0', ns->len)))
+    return osmos_fail(err, "tools: tool name contains embedded NUL"), false;
   char *owned = NULL;
+  const char *full = nm->s;
+  size_t full_len = nm->len;
   if (ns)
   {
     const size_t n = ns->len + strlen(sep) + nm->len + 1u;
     owned = malloc(n);
     if (!owned)
-      return false;
+      return osmos_fail(err, "grammar: out of memory"), false;
     snprintf(owned, n, "%s%s%s", ns->s, sep, nm->s);
+    full = owned, full_len = n - 1u;
   }
-  return tool_list_push(tl, owned ? owned : nm->s, owned, json_get(fn, "parameters"), strict && strict->type == JSON_TRUE);
+  if (!tool_name_ok(fam, full, full_len))
+    return free(owned),
+           osmos_fail(err, "tools: tool name '%.64s' cannot be used with this model's tool call format", full), false;
+  if (!tool_list_push(tl, full, owned, json_get(fn, "parameters"), strict && strict->type == JSON_TRUE))
+    return osmos_fail(err, "grammar: out of memory"), false;
+  return true;
 }
 
 static bool extract_tools(const Json *tools, FamilyKind fam, ToolList *out, char err[OSMOS_ERR])
@@ -96,7 +154,7 @@ static bool extract_tools(const Json *tools, FamilyKind fam, ToolList *out, char
       for (size_t k = 0; ok && ns && ns->type == JSON_STRING && sub && sub->type == JSON_ARRAY && k < sub->n; k++)
       {
         const Json *fn = chat_fn_obj(sub->item[k]), *strict = json_get(fn, "strict");
-        ok = add_tool(out, fn, ns, ".", strict ? strict : json_get(sub->item[k], "strict"));
+        ok = add_tool(out, fam, fn, ns, ".", strict ? strict : json_get(sub->item[k], "strict"), err);
       }
       continue;
     }
@@ -111,10 +169,10 @@ static bool extract_tools(const Json *tools, FamilyKind fam, ToolList *out, char
     }
     const char *name = json_str(fn, "name");
     const bool named = ns && ns->type == JSON_STRING && ns->len && name && !strstr(name, "::");
-    ok = add_tool(out, fn, named ? ns : NULL, "::", strict ? strict : json_get(t, "strict"));
+    ok = add_tool(out, fam, fn, named ? ns : NULL, "::", strict ? strict : json_get(t, "strict"), err);
   }
   if (!ok)
-    tool_list_free(out), osmos_fail(err, "grammar: out of memory");
+    tool_list_free(out);
   return ok;
 }
 
@@ -302,21 +360,31 @@ static void set_trigger(BuildCtx *bc, const DialectConstraint *c, bool ban_stops
   gram_build_set_trigger(bc->b, GRAM_TRIG_AFTER_SEQ, &id, 1, ban_stops);
 }
 
-/* ---- tool_choice "none", any answer ---- */
-
-/* a model kept from a call may write another token its parse refuses (a second end of thinking): those too. a
-   block-shaped dialect's are its own blocks' headers */
-static void ban_calls(BuildCtx *bc)
+/* Ban every parser-refused special token (except EOS and optionally think_end) so thinking/free phases never emit
+   tokens that cause HTTP 500 in the strict dialect parser */
+static void ban_refused_specials(BuildCtx *bc, bool skip_think_end)
 {
   const Dialect *d = bc->d;
-  ban_tag(bc, d->calls_open);
-  for (size_t i = 0; bc->tok && !d->header && d->refused && d->refused[i]; i++)
+  for (size_t i = 0; bc->tok && d->refused && d->refused[i]; i++)
   {
     const char *t = d->refused[i];
+    if (!strcmp(t, d->eos) || (d->eos2 && !strcmp(t, d->eos2)))
+      continue;
+    if (skip_think_end && d->think_end && !strcmp(t, d->think_end))
+      continue;
     const int32_t id = tokenizer_find(bc->tok, t);
-    if (id >= 0 && tokenizer_special(bc->tok, id) && strcmp(t, d->eos) && (!d->eos2 || strcmp(t, d->eos2)))
+    if (id >= 0 && tokenizer_special(bc->tok, id))
       gram_build_add_ban(bc->b, id);
   }
+}
+
+/* ---- tool_choice "none", any answer ---- */
+
+/* a model kept from a call may write another token its parse refuses (a second end of thinking): those too */
+static void ban_calls(BuildCtx *bc)
+{
+  ban_tag(bc, bc->d->calls_open);
+  ban_refused_specials(bc, false);
 }
 
 /* ---- What a completion may be, by dialect ---- */
@@ -397,8 +465,7 @@ static void muse_message(BuildCtx *bc, int32_t rule, const char *to, int32_t tex
     dg_rule(bc, rule, then);
 }
 
-/* " to=" message, where message ::= self, then the next one | commentary, then the next one, if calls may follow | user |
-   calls; the next one begins <|start|>assistant to= */
+/* " to=" message, where message ::= self, then the next one | commentary, then calls | user [eom?] | calls */
 static int32_t muse_root(BuildCtx *bc, const Parts *p)
 {
   const int32_t first = dg_open(bc), next = dg_open(bc), message = gram_build_rule(bc->b);
@@ -407,9 +474,25 @@ static int32_t muse_root(BuildCtx *bc, const Parts *p)
   dg_tag(bc, next, MUSECHAT_START), dg_text(bc, next, "assistant to="), dg_rule(bc, next, message);
   muse_message(bc, message, "self", text, next);
   if (p->answer)
-    muse_message(bc, message, "user", p->json >= 0 ? p->json : free_until(bc, MUSECHAT_EOT), -1);
-  if (p->answer && p->calls >= 0 && p->json < 0)
-    muse_message(bc, message, "commentary", text, next);
+  {
+    const int32_t opt_eom = dg_open(bc);
+    gram_build_alt(bc->b, opt_eom), dg_tag(bc, opt_eom, MUSECHAT_EOM);
+    muse_message(bc, message, "user", p->json >= 0 ? p->json : free_until(bc, MUSECHAT_EOT), opt_eom);
+  }
+  if (p->answer && p->calls >= 0)
+  {
+    if (p->json < 0)
+      muse_message(bc, message, "commentary", text, next);
+    else
+    {
+      /* When response_format is set, commentary is only valid before tool calls (never merged into JSON to=user) */
+      const int32_t next_calls = dg_open(bc), call_msg = gram_build_rule(bc->b);
+      dg_tag(bc, next_calls, MUSECHAT_START), dg_text(bc, next_calls, "assistant to="), dg_rule(bc, next_calls, call_msg);
+      muse_message(bc, call_msg, "self", text, next_calls);
+      GRAM_ALT(bc->b, call_msg, gram_elem_rule(p->calls));
+      muse_message(bc, message, "commentary", text, next_calls);
+    }
+  }
   if (p->calls >= 0)
     GRAM_ALT(bc->b, message, gram_elem_rule(p->calls));
   return first;
@@ -464,6 +547,15 @@ GrammarIr *dialect_grammar_build(const Dialect *d, const Tokenizer *tok, const D
       sel[n_sel++] = (int32_t)i;
   if (ok && only && sel && !n_sel)
     ok = osmos_fail(err, "tool_choice names unknown tool '%s'", only);
+  if (ok && !answer && c->rf_kind == RF_JSON_SCHEMA)
+  {
+    /* Always validate response_format schema even when tool_choice forces a tool call */
+    GrammarIr *rf_check = schema_compile_ir(c->rf_schema, false, NULL, 0, err);
+    if (!rf_check)
+      ok = false;
+    else
+      grammar_ir_destroy(rf_check);
+  }
   GrammarBuilder *b = ok ? gram_build_create() : NULL;
   if (ok && (!sel || !b))
     ok = osmos_fail(err, "grammar: out of memory");
@@ -471,20 +563,22 @@ GrammarIr *dialect_grammar_build(const Dialect *d, const Tokenizer *tok, const D
   GrammarIr *ir = NULL;
   if (ok)
   {
-    BuildCtx bc = {.d = d, .tok = tok, .b = b, .fam = fam, .err = err, .r_ws = gram_build_ws(b), .r_any_params = -1};
+    BuildCtx bc = {.d = d, .tok = tok, .b = b, .fam = fam, .err = err, .r_ws = -1, .r_any_params = -1};
     add_stops(&bc);
-    if (c->tool_choice == TC_NONE && c->rf_kind == RF_NONE && fam != FAM_MUSE && fam != FAM_INK2)
+    if (c->tool_choice == TC_NONE && c->rf_kind == RF_NONE && fam != FAM_MUSE && fam != FAM_INK2 && fam != FAM_M5)
     {
-      /* written freely, but for what the dialect says opens a call or its parse refuses. Muse and Inkling2 name the
-         tool before the call opener: their grammar has no calls */
+      /* written freely, but for what the dialect says opens a call or its parse refuses. Muse, Inkling2, and Mistral5
+         are block/tag-shaped: their CFG root handles optional thinking, forbid_thinking, and zero calls cleanly */
       gram_build_set_mode(b, GRAM_MODE_BAN, 0);
       set_trigger(&bc, c, false);
       ban_calls(&bc);
     }
     else
     {
+      bc.r_ws = gram_build_ws(b);
       Parts p = {.c = c, .json = -1, .calls = -1, .answer = answer};
       set_trigger(&bc, c, true);
+      ban_refused_specials(&bc, true);
       if (answer && c->rf_kind != RF_NONE)
       {
         p.json = dg_open(&bc);

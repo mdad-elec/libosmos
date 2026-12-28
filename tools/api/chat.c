@@ -467,7 +467,7 @@ ChatPrepErr chat_prepare(Api *a, int client_fd, Request *rq, bool count_only, Ru
     snprintf(err, OSMOS_ERR, "%s", r->err[0] ? r->err : "engine error");
   pthread_mutex_unlock(&r->mu);
   if (imm_err)
-    return engine_release(&a->engine, r), CHAT_PREP_SERVER_ERR;
+    return (void)engine_stop(&a->engine, r), engine_release(&a->engine, r), CHAT_PREP_SERVER_ERR;
   if (rq->loop.has_assistant)
   {
     rq->loop.prompt_repeats = prompt_record(a, phash, n);

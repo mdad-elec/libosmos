@@ -667,6 +667,10 @@ bool anthropic_request_read_with(const Json *body, const Dialect *d, bool fill_o
   {
     if (tc->type != JSON_OBJECT)
       return osmos_fail(err, "tool_choice: must be an object");
+    for (size_t i = 0; i < tc->n; i++)
+      if (!json_eq(tc->key[i], tc->klen[i], "type") && !json_eq(tc->key[i], tc->klen[i], "name") &&
+          !json_eq(tc->key[i], tc->klen[i], "disable_parallel_tool_use"))
+        return osmos_fail(err, "tool_choice.%.64s: unsupported key", tc->key[i]);
     const Json *tct = json_get(tc, "type");
     if (!tct || tct->type != JSON_STRING || json_has_nul(tct))
       return osmos_fail(err, "tool_choice.type: auto, none, any, or tool");
@@ -685,9 +689,13 @@ bool anthropic_request_read_with(const Json *body, const Dialect *d, bool fill_o
     }
     else
       return osmos_fail(err, "tool_choice.type: auto, none, any, or tool");
+    if (tc_kind != TC_NAMED && json_get(tc, "name") && json_get(tc, "name")->type != JSON_NULL)
+      return osmos_fail(err, "tool_choice.name is only valid when type is 'tool'");
     const Json *dptu = json_get(tc, "disable_parallel_tool_use");
     if (dptu && dptu->type != JSON_NULL && dptu->type != JSON_TRUE && dptu->type != JSON_FALSE)
       return osmos_fail(err, "tool_choice.disable_parallel_tool_use: true or false");
+    if (dptu && dptu->type != JSON_NULL && tc_kind == TC_NONE)
+      return osmos_fail(err, "tool_choice.disable_parallel_tool_use cannot be set when type is 'none'");
     if (dptu && dptu->type == JSON_TRUE)
       disable_parallel = true;
   }
@@ -699,6 +707,9 @@ bool anthropic_request_read_with(const Json *body, const Dialect *d, bool fill_o
   {
     if (oc->type != JSON_OBJECT)
       return osmos_fail(err, "output_config: must be an object");
+    for (size_t i = 0; i < oc->n; i++)
+      if (!json_eq(oc->key[i], oc->klen[i], "format") && !json_eq(oc->key[i], oc->klen[i], "effort"))
+        return osmos_fail(err, "output_config.%.64s: unsupported key", oc->key[i]);
     const Json *fmt = json_get(oc, "format");
     if (fmt && fmt->type != JSON_NULL)
     {
