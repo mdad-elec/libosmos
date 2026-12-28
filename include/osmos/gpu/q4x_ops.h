@@ -93,7 +93,19 @@ bool q4x_delta_fused_runs(const Q4xDeltaNormRun *runs, uint32_t n_runs, uint32_t
                           uint32_t dim, float eps, uint32_t slots, bool skip_qk, const float *norm_w,
                           const Q4xX16 *side, void *stream);
 
-/* Device-control-table Qwen4 DeltaNet dispatches for CUDA Graph capture/replay (0-ULP identical to *_runs). */
+/* Device-control-table Qwen4 DeltaNet & PLE conv dispatches for CUDA Graph capture/replay (0-ULP identical to *_runs). */
+typedef struct Q4xConvCtrl
+{
+  const float *x;
+  float *y;
+  float *const *rings;             /* device [n_runs]: per-run conv ring pointers */
+  const uint32_t *off, *len, *cur; /* device [n_runs] */
+  uint32_t n_runs, max_len;
+} Q4xConvCtrl;
+
+bool q4x_conv_ctrl(const Q4xConvCtrl *ctrl, uint32_t ch, uint32_t taps, uint32_t dilation, const float *w,
+                   uint32_t slots, void *stream);
+
 typedef struct Q4xSsmPrepCtrl
 {
   const float *x, *alpha, *beta;   /* alpha/beta NULL when dt/a NULL */

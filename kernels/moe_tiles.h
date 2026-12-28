@@ -34,6 +34,7 @@ __device__ inline bool tiles_block(const int32_t* ids, uint32_t n, uint32_t k, u
     const int32_t e = ids[i];
     if (n <= kPlaceInline) s_ids[i] = e;
     bool ok_tab = e >= 0 && (uint32_t) e < n_exp;
+    OSMOS_CUDA_UNROLL
     for (int j = 0; ok_tab && j < Q4X_GROUP_TENSORS; j++)
       if (t.tab[j] && !t.tab[j][e]) ok_tab = false;
     if (ok_tab)
@@ -47,6 +48,7 @@ __device__ inline bool tiles_block(const int32_t* ids, uint32_t n, uint32_t k, u
   auto fail_zero = [&]() {
     for (uint32_t e = threadIdx.x; e < n_exp; e += kGroupThreads)
       t.off[e] = 0, t.off[n_exp + e] = 0, t.off[2 * n_exp + e] = 0;
+    OSMOS_CUDA_UNROLL
     for (int r = 0; r < Q4X_TILE_RUNS; r++)
       for (uint32_t i = threadIdx.x; i < bd.count[r]; i += kGroupThreads) t.cnt[bd.first[r] + i] = 0;
     for (uint32_t s = threadIdx.x; s < bd.slots; s += kGroupThreads) t.gidx[s] = -1, t.hidx[s] = -1;
@@ -124,6 +126,7 @@ __device__ inline bool tiles_block(const int32_t* ids, uint32_t n, uint32_t k, u
   __syncthreads();
   if (threadIdx.x == 0) {
     bool over = (uint32_t) live[1] > bd.slots;
+    OSMOS_CUDA_UNROLL
     for (int r = 0; r < Q4X_TILE_RUNS; r++) over |= (uint32_t) live[2 + r] > bd.count[r];
     if (over) bad = 1;
   }
@@ -167,10 +170,12 @@ __device__ inline bool tiles_block(const int32_t* ids, uint32_t n, uint32_t k, u
       t.cnt[en] = m;
       t.xg[en] = (uint32_t) slot * dim, t.xd[en] = (uint32_t) slot * ff;
       t.yg[en] = (uint32_t) place * ff, t.yd[en] = (uint32_t) place * dim;
+      OSMOS_CUDA_UNROLL
       for (int j = 0; j < Q4X_GROUP_TENSORS; j++)  // the table's address of the expert, or its place in the tensor
         t.ptr[j][en] = t.tab[j] ? t.tab[j][e] : (const uint8_t*) t.base[j] + (uint64_t) e * t.bytes[j];
     }
   }
+  OSMOS_CUDA_UNROLL
   for (int r = 0; r < Q4X_TILE_RUNS; r++)
     for (uint32_t i = (uint32_t) live[2 + r] + threadIdx.x; i < bd.count[r]; i += kGroupThreads) t.cnt[bd.first[r] + i] = 0;
   for (uint32_t s = (uint32_t) live[1] + threadIdx.x; s < bd.slots; s += kGroupThreads) t.gidx[s] = -1, t.hidx[s] = -1;

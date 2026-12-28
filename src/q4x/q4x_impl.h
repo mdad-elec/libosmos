@@ -104,11 +104,17 @@ typedef DfBuf Q4xDfBuf; /* the drafter's buffers: the DFlash2 core's (dflash_cor
 #define Q4X_GRAPH_MAX_LEN 9u
 #define Q4X_GRAPH_CAP 64u
 #define Q4X_GRAPH_WARM_CAP 32u
-/* Break-even capture amortization (measured ~4 ms capture vs ~0.4 ms/replay -> ~10 replays):
-   steady 1-tok/lane decode warms lazy per-device rings and skips 3-step dense->sparse transitions;
-   variable-n verify shapes capture only after repeating past break-even. */
-#define Q4X_GRAPH_WARM_DEC 4u
+/* Break-even capture amortization: steady decode and single-lane CUDA verify capture quickly;
+   multi-lane variable-n verify shapes capture only after repeating past break-even. */
+#ifndef __HIP_PLATFORM_AMD__
+#define Q4X_GRAPH_WARM_DEC 2u
+#define Q4X_GRAPH_WARM_VER_1 2u
 #define Q4X_GRAPH_WARM_VER 12u
+#else
+#define Q4X_GRAPH_WARM_DEC 4u
+#define Q4X_GRAPH_WARM_VER_1 12u
+#define Q4X_GRAPH_WARM_VER 12u
+#endif
 /* 2-stage multi-GPU causal micro-batch prefill pipeline: activates on whole-resident 2-GPU prefill steps where
    compute dominates per-stage weight reads (c * n >> 2 * T_weight), keeping both GPUs busy concurrently at 0-ULP. */
 #define Q4X_PIPE_MIN_TOK 1024u
@@ -126,6 +132,7 @@ typedef struct Q4xStepCtrl
   uint32_t tok_in[Q4X_GRAPH_MAX_TOK];
   uint64_t score_off[Q4X_GRAPH_MAX_RUNS];
   const int32_t *pages[Q4X_GRAPH_MAX_RUNS];
+  float *ple_hist[Q4X_GRAPH_MAX_RUNS];
   /* state[l][0]: DeltaNet conv ring or QSA ixr ring; state[l][1]: DeltaNet ssm state ring */
   float *state[Q4X_MAX_LAYERS][2][Q4X_GRAPH_MAX_RUNS];
 } Q4xStepCtrl;

@@ -2300,6 +2300,105 @@ __global__ __launch_bounds__(256) void w4a4_group_blds_cuda(
   }
 }
 
+// max_cnt == 1 fused routed-MoE gate+up+SwiGLU on CUDA: 1 CTA = 32 output rows (1 output group, 4x more CTAs than
+// w4a4_group_gus_decode1_kernel), 8-way K-split with 1-barrier ping-pong + prefetch, exact ascending g fold (0-ULP).
+__global__ __launch_bounds__(256) void w4a4_group_gus_decode1_cuda(
+    const void* const* __restrict__ wg, const void* const* __restrict__ wu, const int32_t* __restrict__ cnt,
+    const int32_t* __restrict__ xrow, const int32_t* __restrict__ xin, uint32_t in_ng, uint32_t out_ng,
+    const uint8_t* __restrict__ iaq, const float* __restrict__ iasx, float lim, const float* __restrict__ scale,
+    uint8_t* __restrict__ oaq, float* __restrict__ oasx) {
+  const uint32_t m = blockIdx.y;
+  if (cnt[m] <= 0) return;
+  __shared__ float s_dg[2][2][8][16], s_pg[2][2][8][16], s_du[2][2][8][16], s_pu[2][2][8][16];
+  __shared__ float sw_lds[32];
+  const uint32_t og = blockIdx.x, tid = threadIdx.x, wave = tid >> 5, lane = tid & 31u;
+  const uint32_t t_i = wave >> 2, kw = wave & 3u;
+  const uint32_t r = lane & 15u, hf = lane >> 4;
+  const uint32_t slot = kw * 2u + hf;
+  const uint32_t gtile = og * 2u + t_i;
+  const uint32_t base_row = (uint32_t) xrow[m];
+  const uint32_t in_tok = xin ? (uint32_t) xin[base_row] : base_row;
+  const uint8_t* iaqp = iaq + (uint64_t) in_tok * (in_ng * 16u);
+  const float* iasxp = iasx + (uint64_t) in_tok * in_ng;
+  const uint8_t* wgp = (const uint8_t*) wg[m] + (uint64_t) gtile * in_ng * kSubTileBytes;
+  const uint8_t* wup = (const uint8_t*) wu[m] + (uint64_t) gtile * in_ng * kSubTileBytes;
+  const uint32_t sc_off = 256u + ((r & 1u) * 8u + (r >> 1)) * 2u;
+  float ag = 0.0f, au = 0.0f;
+
+  uint4 wgv = make_uint4(0u, 0u, 0u, 0u), wuv = make_uint4(0u, 0u, 0u, 0u), xx = make_uint4(0u, 0u, 0u, 0u);
+  float dg = 0.0f, du = 0.0f, sx = 0.0f;
+  if (slot < in_ng) {
+    const uint8_t* sg = wgp + (uint64_t) slot * kSubTileBytes;
+    const uint8_t* su = wup + (uint64_t) slot * kSubTileBytes;
+    wgv = *(const uint4*) (sg + r * 16u);
+    wuv = *(const uint4*) (su + r * 16u);
+    dg = (float) (*(const _Float16*) (sg + sc_off));
+    du = (float) (*(const _Float16*) (su + sc_off));
+    xx = *(const uint4*) (iaqp + slot * 16u);
+    sx = iasxp[slot];
+  }
+  int buf = 0;
+  for (uint32_t g0 = 0u; g0 < in_ng; g0 += 8u) {
+    const uint32_t g = g0 + slot, gn = g + 8u;
+    uint4 nwg = make_uint4(0u, 0u, 0u, 0u), nwu = make_uint4(0u, 0u, 0u, 0u), nxx = make_uint4(0u, 0u, 0u, 0u);
+    float ndg = 0.0f, ndu = 0.0f, nsx = 0.0f;
+    if (gn < in_ng) {
+      const uint8_t* sg = wgp + (uint64_t) gn * kSubTileBytes;
+      const uint8_t* su = wup + (uint64_t) gn * kSubTileBytes;
+      nwg = *(const uint4*) (sg + r * 16u);
+      nwu = *(const uint4*) (su + r * 16u);
+      ndg = (float) (*(const _Float16*) (sg + sc_off));
+      ndu = (float) (*(const _Float16*) (su + sc_off));
+      nxx = *(const uint4*) (iaqp + gn * 16u);
+      nsx = iasxp[gn];
+    }
+    if (g < in_ng) {
+      const int32_t tg = dot16_i4(make_uint2(wgv.x, wgv.y), make_uint2(xx.x, xx.y)) +
+                         dot16_i4(make_uint2(wgv.z, wgv.w), make_uint2(xx.z, xx.w));
+      const int32_t tu = dot16_i4(make_uint2(wuv.x, wuv.y), make_uint2(xx.x, xx.y)) +
+                         dot16_i4(make_uint2(wuv.z, wuv.w), make_uint2(xx.z, xx.w));
+      s_dg[buf][t_i][slot][r] = dg;
+      s_du[buf][t_i][slot][r] = du;
+      s_pg[buf][t_i][slot][r] = __fmul_rn((float) tg, sx);
+      s_pu[buf][t_i][slot][r] = __fmul_rn((float) tu, sx);
+    }
+    __syncthreads();
+    if (slot == 0u) {
+      const uint32_t klim = (in_ng - g0 < 8u) ? (in_ng - g0) : 8u;
+      if (klim == 8u) {
+#pragma unroll
+        for (uint32_t s = 0u; s < 8u; s++) {
+          ag = fmaf(s_dg[buf][t_i][s][r], s_pg[buf][t_i][s][r], ag);
+          au = fmaf(s_du[buf][t_i][s][r], s_pu[buf][t_i][s][r], au);
+        }
+      } else {
+        for (uint32_t s = 0u; s < klim; s++) {
+          ag = fmaf(s_dg[buf][t_i][s][r], s_pg[buf][t_i][s][r], ag);
+          au = fmaf(s_du[buf][t_i][s][r], s_pu[buf][t_i][s][r], au);
+        }
+      }
+    }
+    wgv = nwg;
+    wuv = nwu;
+    xx = nxx;
+    dg = ndg;
+    du = ndu;
+    sx = nsx;
+    buf ^= 1;
+  }
+  if (slot == 0u) {
+    const float sc = scale ? scale[base_row] : 1.0f;
+    sw_lds[t_i * 16u + r] = swiglu_act(ag, au, lim, scale != nullptr, sc);
+  }
+  __syncthreads();
+  if (wave == 0u) {
+    const float v = rht32(sw_lds[lane], lane, og * kGroup);
+    float sx_o = 0.0f;
+    quant_pack_wave_i4(v, lane, false, (uint32_t*) (oaq + (uint64_t) base_row * (out_ng * 16u) + og * 16u), sx_o);
+    if (lane == 0u) oasx[(uint64_t) base_row * out_ng + og] = sx_o;
+  }
+}
+
 // max_cnt in 2..16 fused routed-MoE gate+up+SwiGLU: 1 CTA = 32 output rows (4 warps: 2 gate + 2 up),
 // zero K-loop barriers, 1-2 KB SMEM, CTA-uniform cm==1 tile_dot1, cm<=8 single-IMMA half-width, cm>8 full IMMA.
 template <bool Allow16>
@@ -3013,6 +3112,13 @@ bool w4a4_group_gate_up_swiglu(const void* const* wg, const void* const* wu, con
   const uint32_t gx = (out_ng + 3u) / 4u;
   const hipStream_t s = st(stream);
   if (max_cnt == 1u) {
+#if defined(__CUDACC__)
+    if ((uint64_t) out_ng * n_mat <= 384u && in_ng >= 16u) {
+      w4a4_group_gus_decode1_cuda<<<dim3(out_ng, n_mat), dim3(256), 0, s>>>(
+          wg, wu, cnt, xrow, xin, in_ng, out_ng, in_act->q, in_act->sx, lim, scale, out_act->q, out_act->sx);
+      return ok();
+    }
+#endif
     w4a4_group_gus_decode1_kernel<<<dim3(gx, n_mat), dim3(256), 0, s>>>(
         wg, wu, cnt, xrow, xin, in_ng, out_ng, in_act->q, in_act->sx, lim, scale, out_act->q, out_act->sx);
     return ok();

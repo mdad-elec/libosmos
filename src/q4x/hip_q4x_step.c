@@ -527,7 +527,7 @@ bool q4x_graph_stage(Q4xForward *f, const Q4xRun *r, uint32_t runs, uint32_t n, 
     }
   if (hit_idx < 0)
   {
-    const uint32_t need = len_bucket == 1u ? Q4X_GRAPH_WARM_DEC : Q4X_GRAPH_WARM_VER;
+    const uint32_t need = len_bucket == 1u ? Q4X_GRAPH_WARM_DEC : (runs == 1u ? Q4X_GRAPH_WARM_VER_1 : Q4X_GRAPH_WARM_VER);
     uint32_t wi = f->n_graph_warm;
     for (uint32_t i = 0; i < f->n_graph_warm; i++)
       if (memcmp(&f->graph_warm[i].shape, &gs, sizeof gs) == 0)
@@ -576,6 +576,7 @@ bool q4x_graph_stage(Q4xForward *f, const Q4xRun *r, uint32_t runs, uint32_t n, 
     if (nv > blocks)
       soff += (uint64_t)r[i].n * nv;
     pc->pages[i] = s->kv.d_pages;
+    pc->ple_hist[i] = s->ple_hist;
     for (uint32_t t = 0; t < r[i].n; t++)
       pc->run_of[r[i].t0 + t] = i, pc->tok_in[r[i].t0 + t] = t;
   }
@@ -778,11 +779,13 @@ bool q4x_step_spans(Q4xForward *f, Q4xSeq *const *seqs, const uint32_t *lens, ui
   }
   else
   {
+    const bool graph_all = !f->stream_ngram;
     const bool try_graph = !f->graphs_off && !g_osmos_calib_tap && f->dev_ctrl && f->exp_tab && !f->probe &&
                            !f->tap && !f->recur && !f->vision &&
                            !f->npu && !f->reading && n <= Q4X_GRAPH_MAX_TOK && runs <= Q4X_GRAPH_MAX_RUNS &&
-                           g->ple_layer + 1 < visits && (f->n_stages > 1u || (kept == n && row0 == 0));
-    const int eager_hi = try_graph ? g->ple_layer + 1 : visits;
+                           (graph_all ? visits > 0 : g->ple_layer + 1 < visits) &&
+                           (f->n_stages > 1u || (kept == n && row0 == 0));
+    const int eager_hi = try_graph ? (graph_all ? 0 : g->ple_layer + 1) : visits;
     for (int i = 0; ok && i < eager_hi; i++)
     {
       const RecurVisit stock = {.layer = (int16_t)i, .slot = (int16_t)i, .core_step = -1};
@@ -796,7 +799,7 @@ bool q4x_step_spans(Q4xForward *f, Q4xSeq *const *seqs, const uint32_t *lens, ui
     if (ok && try_graph)
     {
       stage = "a layer";
-      ok = q4x_graph_stage(f, r, runs, n, g->ple_layer + 1, visits, pending, f->n_stages == 1u, &graphed, err);
+      ok = q4x_graph_stage(f, r, runs, n, eager_hi, visits, pending, f->n_stages == 1u, &graphed, err);
       if (ok && graphed && f->n_stages > 1u)
         pending = false;
     }

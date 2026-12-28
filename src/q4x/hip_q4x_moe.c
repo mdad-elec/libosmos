@@ -3,6 +3,7 @@
 #include <math.h>
 #include <string.h>
 
+#include "osmos/mem/host_slots.h"
 #include "osmos/mem/membrane.h"
 #include "osmos/mem/moe_stage.h"
 #include "osmos/model/moe_route.h"
@@ -21,10 +22,12 @@
 /* an expert tensor over the tables' runs, a launch each (mm_group: a part's slab decoded once for its 16 << r tokens) */
 static bool experts(const GgufTensor *t, const void **ptr, const int32_t *cnt, const Q4xBuf *b,
                     const Q4xExpertBounds *bd, uint32_t n, uint32_t rows, uint32_t cols, const uint32_t *xo, float *y,
-                    const uint32_t *yo, void *stream)
+                    const uint32_t *yo, bool vram_exp, void *stream)
 {
-  return mm_group_tile_runs(TY(t), ptr, cnt, bd->first, bd->count, Q4X_TILE_RUNS, n, rows, cols, b->xe16, xo, y, yo,
-                            stream);
+  return vram_exp ? mm_group_tile_runs_vram(TY(t), ptr, cnt, bd->first, bd->count, Q4X_TILE_RUNS, n, rows, cols,
+                                            b->xe16, xo, y, yo, stream)
+                  : mm_group_tile_runs(TY(t), ptr, cnt, bd->first, bd->count, Q4X_TILE_RUNS, n, rows, cols, b->xe16, xo,
+                                       y, yo, stream);
 }
 
 /* a streamed layer's tables on the host, q4x_expert_tiles' layout (its bounds' runs: an entry a part of at most 128
@@ -283,15 +286,20 @@ bool q4x_moe(Q4xForward *f, const Q4xLayer *L, uint32_t n, char err[OSMOS_ERR])
   const bool npu = npu_res > 0;
   const bool wait_sh = f->moe_side;
   f->moe_side = false;
+  const bool vram_exp = !streamed && !host_slots_bytes(f->ex.slots);
   const bool fused_gu = !npu && x16_fits && TY(t[0]) == TY(t[1]) && mm_group_swiglu_ok(TY(t[0]), ff, D);
   if (fused_gu)
   {
     const bool x16_ready = router_x16 || (n <= MM_MAX_TOKENS && (wait_sh || sh_x16_ready || q4x_mm_takes(f, L->router, E, D, D, E)));
     return (x16_ready || (n <= MM_MAX_TOKENS ? mm_x16(b->mixed, D, n, D, b->x16, b->overflow, f->s0)
                                              : mm_x16_whole(b->mixed, D, n, D, b->x16, b->overflow, f->s0))) &&
-           mm_group_tile_runs_swiglu(TY(t[0]), et.ptr[0], et.ptr[1], et.cnt, bd.first, bd.count, Q4X_TILE_RUNS, n, ff,
-                                     D, b->x16, et.xg, et.gidx, NULL, et.yg, INFINITY, b->xe16, b->overflow, f->s0) &&
-           experts(t[2], et.ptr[2], et.cnt, b, &bd, n, D, ff, et.xd, b->y, et.yd, f->s0) &&
+           (vram_exp ? mm_group_tile_runs_swiglu_vram(TY(t[0]), et.ptr[0], et.ptr[1], et.cnt, bd.first, bd.count,
+                                                      Q4X_TILE_RUNS, n, ff, D, b->x16, et.xg, et.gidx, NULL, et.yg,
+                                                      INFINITY, b->xe16, b->overflow, f->s0)
+                     : mm_group_tile_runs_swiglu(TY(t[0]), et.ptr[0], et.ptr[1], et.cnt, bd.first, bd.count,
+                                                 Q4X_TILE_RUNS, n, ff, D, b->x16, et.xg, et.gidx, NULL, et.yg, INFINITY,
+                                                 b->xe16, b->overflow, f->s0)) &&
+           experts(t[2], et.ptr[2], et.cnt, b, &bd, n, D, ff, et.xd, b->y, et.yd, vram_exp, f->s0) &&
            (!wait_sh || hipStreamWaitEvent(f->s0, f->e_out, 0) == hipSuccess) &&
            q4x_moe_sum(b->y, et.where, b->w, n, k, D, b->sh, b->sl, b->out, f->s0);
   }
@@ -311,7 +319,7 @@ bool q4x_moe(Q4xForward *f, const Q4xLayer *L, uint32_t n, char err[OSMOS_ERR])
          (!npu || q4x_npu_gate_up(f, L, D, ff, err)) &&
          q4x_swiglu_rows(b->ga, b->up, ff, et.hidx, bd.slots, b->xe16, b->overflow, f->s0) &&
          (!npu || q4x_npu_pack_down(f, ff)) &&
-         experts(t[2], et.ptr[2], et.cnt, b, &bd, n, D, ff, et.xd, b->y, et.yd, f->s0) &&
+         experts(t[2], et.ptr[2], et.cnt, b, &bd, n, D, ff, et.xd, b->y, et.yd, vram_exp, f->s0) &&
          (!npu || q4x_npu_down(f, L, D, ff, err)) &&
          (!wait_sh || hipStreamWaitEvent(f->s0, f->e_out, 0) == hipSuccess) && /* the shared expert's done */
          q4x_moe_sum(b->y, et.where, b->w, n, k, D, b->sh, b->sl, b->out, f->s0);
@@ -492,6 +500,15 @@ bool q4x_ple(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, uint32_t n)
          osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_ENGRAM, l, b->val, n, D, f->s0) &&
          q4x_ple_gate_norm(b->key, b->h, b->val, q4x_fv(f, L->ple_norm_key), q4x_fv(f, L->ple_norm_query),
                            q4x_fv(f, L->ple_norm_conv), n, hc, D, g->rms_eps, NULL, b->gated, b->nrm, f->s0);
+  if (f->gs && f->dev_ctrl)
+  {
+    const Q4xConvCtrl cc = {b->nrm, b->conv, f->dev_ctrl->ple_hist, f->dev_ctrl->off, f->dev_ctrl->len,
+                            f->dev_ctrl->cur, runs, f->gs->max_len};
+    return ok &&
+           q4x_conv_ctrl(&cc, hd, (uint32_t)g->ple_conv, (uint32_t)g->ple_ngram,
+                         f->ple_conv_f32 ? f->ple_conv_f32 : q4x_fv(f, L->ple_conv), Q4X_SLOTS, f->s0) &&
+           q4x_add2(b->h, b->gated, b->conv, (uint64_t)n * hd, f->s0);
+  }
   Q4xConvRun cr[Q4X_MAX_RUNS];
   for (uint32_t i = 0; i < runs; i++) /* a sequence's conv history over its own tokens */
   {

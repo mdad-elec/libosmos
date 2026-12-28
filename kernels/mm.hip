@@ -366,12 +366,21 @@ bool group_launch_shape(const void* const* w, const int32_t* cnt, uint32_t n_mat
   constexpr uint32_t gemm_rows = mm::kTile * kGroupGemmRm * kGroupGemmWr;
   const bool rm = GroupPlan<T>::kRm && rows % (mm::kTile * kGroupRm) == 0;
   const bool gemm = GroupPlan<T>::kGemm && rows % gemm_rows == 0;
+#if defined(__CUDACC__)
+  if constexpr ((T == quant::kFP8_128 || T == quant::kQ8_0) && S::kSlab == 128) {
+    if (max_cnt <= 8u) {
+      mm::group_n8_cuda<T, S><<<dim3(rows / mm::kTile, n_mat, 1u), mm::kWave * S::kWaves, 0, s>>>(
+          (const uint8_t* const*) w, cnt, cols, (const _Float16*) x16, xoff, y, yoff, ys);
+      return hipGetLastError() == hipSuccess;
+    }
+  }
+#endif
   if constexpr (GroupPlan<T>::kGemm) {
 #if defined(__CUDACC__)
-    // Q4_128 on sm_120: on VRAM-resident/staged weights, <2,1,2,4> (122 regs, 2 CTAs/SM) beats <2,2,2,4> (+49% at
-    // cnt=128); on PCIe zero-copy, keep <2,2,2,4> (BN=128) at max_cnt > 64 to read weights 1x instead of 2x.
-    // <2,1,4,2,ONE_BUF> adds +11% at cnt=17..32; <1,1,8,1,ONE_BUF> activates all 8 warps at cnt<=16 (+21%).
-    if constexpr (T == quant::kQ4_128 || T == quant::kMXFP4) {
+    // On sm_120: on VRAM-resident/staged weights, <2,1,2,4> (122 regs, 2 CTAs/SM) beats <2,2,2,4>;
+    // on PCIe zero-copy, keep <2,2,2,4> (BN=128) at max_cnt > 64 to read weights 1x instead of 2x.
+    // <1,1,8,1,ONE_BUF> activates all 8 warps at cnt<=16 instead of leaving half idle in <1,1,4,2>.
+    if constexpr (T == quant::kQ4_128 || T == quant::kMXFP4 || T == quant::kFP8_128 || T == quant::kQ2_0) {
       if (gemm && max_cnt > 4 * mm::kTile) {
         if (vram_weights)
           return group_gemm<T, S, 2, 1, 2, 4>(w, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y, yoff, ys, s);
@@ -519,6 +528,7 @@ template <quant::Type T> struct GemmPlan { static constexpr int Rm = kGemmRm, Rn
 template <> struct GemmPlan<quant::kBF16> { static constexpr int Rm = 2, Rn = 1, Wr = 2, Wc = 4; static constexpr bool Pipe = true; };
 template <> struct GemmPlan<quant::kBF16R> { static constexpr int Rm = 2, Rn = 1, Wr = 2, Wc = 4; static constexpr bool Pipe = true; };
 template <> struct GemmPlan<quant::kFP8_128> { static constexpr int Rm = 2, Rn = 1, Wr = 2, Wc = 4; static constexpr bool Pipe = true; };
+template <> struct GemmPlan<quant::kQ8_0> { static constexpr int Rm = 2, Rn = 1, Wr = 2, Wc = 4; static constexpr bool Pipe = true; };
 template <> struct GemmPlan<quant::kQ4_0> { static constexpr int Rm = 2, Rn = 1, Wr = 2, Wc = 4; static constexpr bool Pipe = false; };
 #endif
 #if !defined(__CUDACC__)
@@ -613,7 +623,7 @@ static bool split_slot_get(hipStream_t s, float** part_out, uint32_t** done_out)
 }
 
 template <quant::Type T>
-constexpr bool kSplitType = T == quant::kQ8_0 || T == quant::kBF16 || T == quant::kBF16R;
+constexpr bool kSplitType = T == quant::kQ8_0 || T == quant::kBF16 || T == quant::kBF16R || T == quant::kFP8_128;
 #endif
 
 template <quant::Type T, int CT, typename S>
@@ -633,10 +643,10 @@ bool launch_shape(const Mats& m, uint32_t cols, const void* x16, uint32_t n, hip
       }
     }
   }
-  if constexpr (CT == 1 && ((T == quant::kQ8_0 && S::kSlab == 128) ||
-                            (T == quant::kQ4_0 && S::kSlab == 128) ||
+  if constexpr (CT == 1 && (((T == quant::kQ8_0 || T == quant::kQ4_0 || T == quant::kFP8_128) && S::kSlab == 128) ||
                             ((T == quant::kBF16 || T == quant::kBF16R) && (S::kSlab == 64 || S::kSlab == 128)))) {
-    if (z == 1u && n <= 8u && (T == quant::kQ4_0 || rt <= 512u)) {
+    const uint32_t rt_max = (T == quant::kBF16 || T == quant::kBF16R) ? 256u : 512u;
+    if (z == 1u && n <= 8u && (T == quant::kQ4_0 || rt <= rt_max)) {
       mm::kernel_n8<T, S><<<dim3(rt, nm, 1u), mm::kWave * S::kWaves, 0, s>>>(
           (const uint8_t*) m.w[0], (const uint8_t*) m.w[1], m.rows[0], m.rows[1], cols, (const _Float16*) x16, n,
           m.y[0], m.y[1], m.ys[0], m.ys[1]);
@@ -788,6 +798,16 @@ bool silu_launch(const void* w, uint32_t rows, uint32_t cols, const void* x16, u
 template <quant::Type T, int CT, typename S>
 bool batch_shape(const mm::Parts& p, uint32_t count, uint32_t total_tiles, uint32_t cols, uint32_t n, hipStream_t s) {
   const uint32_t z = (n + mm::kTile * CT - 1) / (mm::kTile * CT);
+#if defined(__CUDACC__)
+  if constexpr (CT == 1 && (((T == quant::kQ8_0 || T == quant::kQ4_0 || T == quant::kFP8_128) && S::kSlab == 128) ||
+                            ((T == quant::kBF16 || T == quant::kBF16R) && (S::kSlab == 64 || S::kSlab == 128)))) {
+    const uint32_t rt_max = (T == quant::kBF16 || T == quant::kBF16R) ? 256u : 512u;
+    if (z == 1u && n <= 8u && (T == quant::kQ4_0 || total_tiles <= rt_max)) {
+      mm::batch_n8_kernel<T, S><<<dim3(total_tiles, 1, 1), mm::kWave * S::kWaves, 0, s>>>(p, count, cols, n);
+      return hipGetLastError() == hipSuccess;
+    }
+  }
+#endif
   mm::batch_kernel<T, S, CT><<<dim3(total_tiles, 1, z), mm::kWave * S::kWaves, 0, s>>>(p, count, cols, n);
   return hipGetLastError() == hipSuccess;
 }
@@ -992,7 +1012,7 @@ extern "C" bool mm_run_silu(uint32_t type, const void* w, uint32_t rows, uint32_
 // mm_run_gated_mean's launch: the shape with_shape takes for the up's rows (the same sums), using gemm_gated_mean_kernel
 // past kGemmMinTokens so up's F32 output is never written or read back
 #if defined(__CUDACC__)
-constexpr int kGmGemmRm = 1, kGmGemmRn = 2, kGmGemmWr = 4, kGmGemmWc = 2;
+constexpr int kGmGemmRm = 1, kGmGemmRn = 1, kGmGemmWr = 4, kGmGemmWc = 2;
 #else
 constexpr int kGmGemmRm = 2, kGmGemmRn = 2, kGmGemmWr = 2, kGmGemmWc = 4;
 #endif
@@ -1431,11 +1451,19 @@ bool group_swiglu_launch_shape(const void* const* wg, const void* const* wu, con
     return hipGetLastError() == hipSuccess;
   }
 #else
-  // On CUDA, Q4_128's <1,2,2,4> takes 200 regs (1 CTA/SM) but reads weights 1x per 128 tokens (essential over PCIe
-  // zero-copy). When weights are VRAM-resident/pre-staged, <1,1,2,4> (BM=32, BN=64, 128 regs, STACK:0, 2 CTAs/SM)
-  // cuts bucket-3 latency by 6% (cnt=128) to 44% (cnt=64). Non-VRAM and other types stay on <1,2,2,4>.
+  if constexpr ((T == quant::kFP8_128 || T == quant::kQ8_0) && S::kSlab == 128) {
+    if (max_cnt <= 8u) {
+      mm::group_swiglu_n8_cuda<T, S, INK2><<<dim3(rows / mm::kTile, n_mat, 1u), mm::kWave * S::kWaves, 0, s>>>(
+          (const uint8_t* const*) wg, (const uint8_t* const*) wu, cnt, rows, cols, (const _Float16*) x16, xoff, gidx,
+          scale, su_scale, yoff, lim, ucap, (_Float16*) xe16, overflow);
+      return hipGetLastError() == hipSuccess;
+    }
+  }
+  // On CUDA, <1,2,2,4> takes 194-200 regs (1 CTA/SM) but reads weights 1x per 128 tokens (essential over PCIe
+  // zero-copy). When weights are VRAM-resident/pre-staged, <1,1,2,4> (BM=32, BN=64, ~124 regs, STACK:0, 2 CTAs/SM)
+  // doubles SM occupancy across Q4_128 / FP8_128 / Q2_0. Non-VRAM and other types stay on <1,2,2,4>.
   if (max_cnt > 4 * mm::kTile) {
-    if constexpr (T == quant::kQ4_128) {
+    if constexpr (T == quant::kQ4_128 || T == quant::kFP8_128 || T == quant::kQ2_0) {
       if (vram_weights) {
         constexpr uint32_t BM = mm::kTile * 1 * 2, BN = mm::kTile * 1 * 4;
         mm::group_gemm_swiglu_kernel<T, S, 1, 1, 2, 4, INK2>
@@ -1455,8 +1483,8 @@ bool group_swiglu_launch_shape(const void* const* wg, const void* const* wu, con
 #endif
   if (max_cnt > 2 * mm::kTile) {
 #if defined(__CUDACC__)
-    // Q4_128: <1,1,2,4> (BM=32, BN=64) unlocks double-buffered kSplitGU + RawRun pipelining in 32 KiB LDS (0-ULP).
-    if constexpr (T == quant::kQ4_128) {
+    // Q4_128 / FP8_128 / Q2_0: <1,1,2,4> (BM=32, BN=64) unlocks double-buffered kSplitGU in <=35 KiB LDS & 2 CTAs/SM.
+    if constexpr (T == quant::kQ4_128 || T == quant::kFP8_128 || T == quant::kQ2_0) {
       constexpr uint32_t BM = mm::kTile * 1 * 2, BN = mm::kTile * 1 * 4;
       mm::group_gemm_swiglu_kernel<T, S, 1, 1, 2, 4, INK2>
           <<<dim3(rows / BM, n_mat, (max_cnt + BN - 1) / BN), 256, 0, s>>>(
@@ -1472,7 +1500,7 @@ bool group_swiglu_launch_shape(const void* const* wg, const void* const* wu, con
             gidx, scale, su_scale, yoff, lim, ucap, (_Float16*) xe16, overflow);
     return hipGetLastError() == hipSuccess;
   }
-  if (max_cnt > mm::kTile || (osmos_cuda && n_mat >= 16u && T != quant::kQ4_128)) {
+  if (max_cnt > mm::kTile) {
     constexpr uint32_t BM = mm::kTile * 1 * 4, BN = mm::kTile * 1 * 2;
     mm::group_gemm_swiglu_kernel<T, S, 1, 1, 4, 2, INK2>
         <<<dim3(rows / BM, n_mat, (max_cnt + BN - 1) / BN), 256, 0, s>>>(
@@ -1480,6 +1508,28 @@ bool group_swiglu_launch_shape(const void* const* wg, const void* const* wu, con
             gidx, scale, su_scale, yoff, lim, ucap, (_Float16*) xe16, overflow);
     return hipGetLastError() == hipSuccess;
   }
+#if defined(__CUDACC__)
+  if (n_mat >= 16u && T != quant::kQ4_128) {
+    if constexpr (S::kSlab <= 64) {
+      if (rows % (mm::kTile * 8) == 0) {
+        constexpr uint32_t BM = mm::kTile * 1 * 8, BN = mm::kTile * 1 * 1;
+        mm::group_gemm_swiglu_kernel<T, S, 1, 1, 8, 1, INK2>
+            <<<dim3(rows / BM, n_mat, (max_cnt + BN - 1) / BN), 256, 0, s>>>(
+                (const uint8_t* const*) wg, (const uint8_t* const*) wu, cnt, rows, cols, (const _Float16*) x16, xoff,
+                gidx, scale, su_scale, yoff, lim, ucap, (_Float16*) xe16, overflow);
+        return hipGetLastError() == hipSuccess;
+      }
+    }
+    if constexpr (T != quant::kFP8_128 && T != quant::kQ8_0) {
+      constexpr uint32_t BM = mm::kTile * 1 * 4, BN = mm::kTile * 1 * 2;
+      mm::group_gemm_swiglu_kernel<T, S, 1, 1, 4, 2, INK2>
+          <<<dim3(rows / BM, n_mat, (max_cnt + BN - 1) / BN), 256, 0, s>>>(
+              (const uint8_t* const*) wg, (const uint8_t* const*) wu, cnt, rows, cols, (const _Float16*) x16, xoff,
+              gidx, scale, su_scale, yoff, lim, ucap, (_Float16*) xe16, overflow);
+      return hipGetLastError() == hipSuccess;
+    }
+  }
+#endif
   const uint32_t ct = col_tiles<T>(max_cnt);
   const uint32_t z = (max_cnt + mm::kTile * ct - 1) / (mm::kTile * ct);
   switch (ct) {

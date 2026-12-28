@@ -152,8 +152,13 @@ static inline bool mm_group_tile_runs(uint32_t type, const void *const *ptr, con
   for (uint32_t r = 0; ok && r < n_runs; r++)
     if (count[r] && (r == 0 || limit > (uint32_t)MM_TILE << (r - 1)))
     {
-      const uint32_t at = first[r];
-      ok = mm_group(type, ptr + at, cnt + at, count[r], (uint32_t)MM_TILE << r, rows, cols, x16, xo ? xo + at : NULL,
+      const uint32_t at = first[r], cap = (uint32_t)MM_TILE << r;
+#ifndef __HIP_PLATFORM_AMD__
+      const uint32_t mc = (limit && limit < cap) ? limit : cap;
+#else
+      const uint32_t mc = cap;
+#endif
+      ok = mm_group(type, ptr + at, cnt + at, count[r], mc, rows, cols, x16, xo ? xo + at : NULL,
                     cols, y, yo + at, rows, stream);
     }
   return ok;
@@ -168,8 +173,13 @@ static inline bool mm_group_tile_runs_vram(uint32_t type, const void *const *ptr
   for (uint32_t r = 0; ok && r < n_runs; r++)
     if (count[r] && (r == 0 || limit > (uint32_t)MM_TILE << (r - 1)))
     {
-      const uint32_t at = first[r];
-      ok = mm_group_vram(type, ptr + at, cnt + at, count[r], (uint32_t)MM_TILE << r, rows, cols, x16,
+      const uint32_t at = first[r], cap = (uint32_t)MM_TILE << r;
+#ifndef __HIP_PLATFORM_AMD__
+      const uint32_t mc = (limit && limit < cap) ? limit : cap;
+#else
+      const uint32_t mc = cap;
+#endif
+      ok = mm_group_vram(type, ptr + at, cnt + at, count[r], mc, rows, cols, x16,
                          xo ? xo + at : NULL, cols, y, yo + at, rows, stream);
     }
   return ok;
@@ -204,8 +214,13 @@ static inline bool mm_group_tile_runs_swiglu(uint32_t type, const void *const *p
   for (uint32_t r = 0; ok && r < n_runs; r++)
     if (count[r] && (r == 0 || limit > (uint32_t)MM_TILE << (r - 1)))
     {
-      const uint32_t at = first[r];
-      ok = mm_group_swiglu(type, pg + at, pu + at, cnt + at, count[r], (uint32_t)MM_TILE << r, rows, cols, x16,
+      const uint32_t at = first[r], cap = (uint32_t)MM_TILE << r;
+#ifndef __HIP_PLATFORM_AMD__
+      const uint32_t mc = (limit && limit < cap) ? limit : cap;
+#else
+      const uint32_t mc = cap;
+#endif
+      ok = mm_group_swiglu(type, pg + at, pu + at, cnt + at, count[r], mc, rows, cols, x16,
                            xo + at, gidx, scale, yo + at, lim, xe16, overflow, stream);
     }
   return ok;
@@ -222,8 +237,13 @@ static inline bool mm_group_tile_runs_swiglu_vram(uint32_t type, const void *con
   for (uint32_t r = 0; ok && r < n_runs; r++)
     if (count[r] && (r == 0 || limit > (uint32_t)MM_TILE << (r - 1)))
     {
-      const uint32_t at = first[r];
-      ok = mm_group_swiglu_vram(type, pg + at, pu + at, cnt + at, count[r], (uint32_t)MM_TILE << r, rows, cols, x16,
+      const uint32_t at = first[r], cap = (uint32_t)MM_TILE << r;
+#ifndef __HIP_PLATFORM_AMD__
+      const uint32_t mc = (limit && limit < cap) ? limit : cap;
+#else
+      const uint32_t mc = cap;
+#endif
+      ok = mm_group_swiglu_vram(type, pg + at, pu + at, cnt + at, count[r], mc, rows, cols, x16,
                                 xo + at, gidx, scale, yo + at, lim, xe16, overflow, stream);
     }
   return ok;

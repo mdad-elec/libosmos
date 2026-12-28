@@ -98,7 +98,11 @@ __global__ __launch_bounds__(kThreads) void hc_norm_base_kernel(float* __restric
 // chunks l, l + 32, ... of the token's row in order, 8 fmaf a chunk, the stream's chunks as each stream is done, then
 // the tree - mv's sums (mv.h: any tile), so mv_strided's bits - without reading xn back (hc dim F32 a token)
 template <bool COMBINE, quant::Type WT>
+#if defined(__CUDACC__)
+__global__ __launch_bounds__(kThreads, 2) void hc_norm_inject_kernel(float* __restrict__ h, const float* __restrict__ out,
+#else
 __global__ __launch_bounds__(kThreads) void hc_norm_inject_kernel(float* __restrict__ h, const float* __restrict__ out,
+#endif
                                       const float* inject, uint32_t hc, uint32_t dim, float inject_scale,
                                       const float* __restrict__ w, float eps, float* __restrict__ xn, Q4xX16 side,
                                       const uint8_t* __restrict__ winj, float* inj) {  // inject, inj: one buffer

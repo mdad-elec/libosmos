@@ -402,7 +402,11 @@ constexpr int kMarkovMerge = 256;  // power of 2 >= kMarkovSplit for block_argma
 constexpr int kMarkovNone = INT32_MAX;
 
 template <quant::Type T, int WAVE_W, int MAX_T, bool FUSE_EMBED>
+#if defined(__CUDACC__)
+__global__ __launch_bounds__(kMarkovThreads, 2) void markov_part_kernel(
+#else
 __global__ __launch_bounds__(kMarkovThreads) void markov_part_kernel(
+#endif
     const uint8_t* __restrict__ w, const float* __restrict__ x, const uint8_t* __restrict__ w1,
     const int32_t* __restrict__ prev, float* __restrict__ mrow_out, const float* __restrict__ logits,
     uint32_t logits_stride, uint32_t rows, uint32_t cols, uint32_t n_tok, float* __restrict__ pv,

@@ -240,6 +240,51 @@ __global__ __launch_bounds__(kThreads) void conv_hist_runs_kernel(ConvBatch<N> b
   conv_hist_body(c, run.x, run.n_tok, ch, h, run.ring, slots, run.cur, keep);
 }
 
+// Device-control-table PLE / general conv kernels for CUDA Graph capture/replay (0-ULP identical to q4x_conv_runs).
+__global__ __launch_bounds__(kThreads) void conv1_ctrl_kernel(Q4xConvCtrl ctrl, uint32_t ch, uint32_t taps,
+                                                              uint32_t dil, const float* w, uint32_t slots) {
+  const uint32_t c = blockIdx.x * kThreads + threadIdx.x;
+  if (c >= ch) return;
+  const uint32_t r = blockIdx.y;
+  const uint64_t t0 = ctrl.off[r];
+  const uint32_t cur = ctrl.cur[r];
+  float* ring = ctrl.rings[r];
+  const uint32_t h = (taps - 1u) * dil;
+  const uint64_t slot = (uint64_t) h * ch;
+  const float* old_slot = ring + (uint64_t) cur * slot;
+  const float xc = ctrl.x[t0 * ch + c];
+  float sum = 0.0f;
+  for (uint32_t k = 0; k + 1u < taps; k++)
+    sum += old_slot[(uint64_t) (k * dil) * ch + c] * w[(uint64_t) c * taps + k];
+  sum += xc * w[(uint64_t) c * taps + (taps - 1u)];
+  ctrl.y[t0 * ch + c] = silu(sum);
+  float* dst = ring + (((uint64_t) cur + 1u) % slots) * slot;
+  for (uint32_t k = 0; k + 1u < h; k++) dst[(uint64_t) k * ch + c] = old_slot[(uint64_t) (k + 1u) * ch + c];
+  dst[(uint64_t) (h - 1u) * ch + c] = xc;
+}
+
+__global__ __launch_bounds__(kThreads) void conv_ctrl_kernel(Q4xConvCtrl ctrl, uint32_t ch, uint32_t taps,
+                                                             uint32_t dil, const float* w) {
+  const uint64_t i = (uint64_t) blockIdx.x * kThreads + threadIdx.x;
+  const uint32_t r = blockIdx.y;
+  const uint32_t n_tok = ctrl.len[r];
+  if (i >= (uint64_t) n_tok * ch) return;
+  const uint64_t t0 = ctrl.off[r];
+  const uint32_t h = (taps - 1u) * dil;
+  conv_elem(i, ctrl.x + t0 * ch, ch, taps, dil, w, ctrl.rings[r] + (uint64_t) ctrl.cur[r] * h * ch, ctrl.y + t0 * ch);
+}
+
+__global__ __launch_bounds__(kThreads) void conv_hist_ctrl_kernel(Q4xConvCtrl ctrl, uint32_t ch, uint32_t h,
+                                                                  uint32_t slots) {
+  const uint32_t c = blockIdx.x * kThreads + threadIdx.x;
+  if (c >= ch) return;
+  const uint32_t r = blockIdx.y;
+  const uint64_t t0 = ctrl.off[r];
+  const uint32_t n_tok = ctrl.len[r];
+  const uint32_t keep = n_tok < slots ? n_tok : slots;
+  conv_hist_body(c, ctrl.x + t0 * ch, n_tok, ch, h, ctrl.rings[r], slots, ctrl.cur[r], keep);
+}
+
 __global__ __launch_bounds__(kThreads) void gates_kernel(const float* alpha, const float* beta, const float* dt,
                                                          const float* a, uint32_t n_tok, uint32_t heads, float* g,
                                                          float* b) {
@@ -886,9 +931,9 @@ bool launch_delta_norm_n(const Q4xDeltaNormRun* runs, uint32_t m, uint32_t k_hea
       uint32_t max_tok = 0;
       for (uint32_t i = 0; i < m; i++)
         if (runs[i].n_tok > max_tok) max_tok = runs[i].n_tok;
-      // Multi-token verify/prefill: single-wave 0-barrier SPLIT=8 (VOPD dual-issue on HIP, 256*m CTAs) + coalesced
-      // gated_norm beats SPLIT=1 8-wave delta_norm (3 __syncthreads()/token) at strict 0-ULP parity.
-      if (max_tok >= 2u && (!osmos_cuda || (uint64_t) m * v_heads <= 64u)) {
+      // Single-wave 0-barrier SPLIT=8 (VOPD dual-issue on HIP; on CUDA also covers max_tok==1 for m*v_heads<=64
+      // to saturate 170 SMs with 256..512 CTAs instead of 32..64) + coalesced gated_norm at strict 0-ULP parity.
+      if (osmos_cuda ? ((uint64_t) m * v_heads <= 64u) : (max_tok >= 2u)) {
         DeltaBatch<N> db{};
         for (uint32_t i = 0; i < m; i++)
           db.r[i] = {runs[i].qkv, runs[i].g, runs[i].b, runs[i].qk, runs[i].ring, runs[i].out, runs[i].n_tok, runs[i].cur};
@@ -1205,6 +1250,26 @@ extern "C" bool q4x_gated_norm(const float* x, const float* w, const float* z, u
   return ok();
 }
 
+extern "C" bool q4x_conv_ctrl(const Q4xConvCtrl* ctrl, uint32_t ch, uint32_t taps, uint32_t dilation, const float* w,
+                              uint32_t slots, void* stream) {
+  if (!ctrl || !ctrl->n_runs || ctrl->n_runs > launches::kMaxGridY || !ctrl->max_len || !ctrl->x || !ctrl->y ||
+      !ctrl->rings || !ctrl->off || !ctrl->len || !ctrl->cur || !w || !ch || taps < 2 || taps > kMaxTaps || !dilation ||
+      dilation > kMaxTaps || !slots)
+    return false;
+  const hipStream_t s = st(stream);
+  if (ctrl->max_len == 1u) {
+    conv1_ctrl_kernel<<<dim3(grid(ch), ctrl->n_runs), kThreads, 0, s>>>(*ctrl, ch, taps, dilation, w, slots);
+    return ok();
+  }
+  const uint64_t work = (uint64_t) ctrl->max_len * ch;
+  if (!launches::grid_ok(work)) return false;
+  const uint32_t h = (taps - 1u) * dilation;
+  conv_ctrl_kernel<<<dim3(grid(work), ctrl->n_runs), kThreads, 0, s>>>(*ctrl, ch, taps, dilation, w);
+  if (!ok()) return false;
+  conv_hist_ctrl_kernel<<<dim3(grid(ch), ctrl->n_runs), kThreads, 0, s>>>(*ctrl, ch, h, slots);
+  return ok();
+}
+
 extern "C" bool q4x_ssm_prep_ctrl(const Q4xSsmPrepCtrl* ctrl, uint32_t k_heads, uint32_t v_heads, uint32_t dim,
                                   uint32_t taps, const float* conv_w, const float* dt, const float* a, float eps,
                                   uint32_t slots, void* stream) {
@@ -1232,7 +1297,7 @@ extern "C" bool q4x_delta_fused_ctrl(const Q4xDeltaFusedCtrl* ctrl, uint32_t k_h
     return false;
   if (side && side->x16 && side->cols != (uint64_t) v_heads * kHead) return false;
   const hipStream_t s = st(stream);
-  if (ctrl->max_len >= 2u && (!osmos_cuda || (ctrl->n_runs <= 8u && (uint64_t) ctrl->n_runs * v_heads <= 64u))) {
+  if (osmos_cuda ? (ctrl->n_runs <= 8u && (uint64_t) ctrl->n_runs * v_heads <= 64u) : (ctrl->max_len >= 2u)) {
     delta_split8_ctrl_kernel<<<dim3(v_heads, kDeltaSplit, ctrl->n_runs), 2 * kHead / kDeltaSplit, 0, s>>>(
         *ctrl, k_heads, v_heads, slots);
     if (!ok()) return false;
