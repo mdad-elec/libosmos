@@ -149,8 +149,21 @@ bool q4x_head_need(void *ctx, uint32_t slot, uint32_t n, float margin)
   Q4xHead *h = &f->head;
   if (!h->rows)
     return true; /* scored in step */
-  if (!n || slot >= h->rows || n > h->rows - slot)
+  if (!n || slot >= f->logit_rows || n > f->logit_rows - slot)
     return false;
+  if (f->logit_rows < f->max_tokens)
+  {
+    if (slot >= h->rows || n > h->rows - slot)
+      return false;
+  }
+  else
+  {
+    /* Non-compact table: slots [0, h->rows) are deferred; slots [h->rows, logit_rows) were already scored in place */
+    if (slot >= h->rows)
+      return true;
+    if (n > h->rows - slot)
+      n = h->rows - slot;
+  }
   if (!(margin >= 0.0f && margin <= M5_HEAD_MARGIN_MAX))
     margin = INFINITY;
   bool have = true, rough = true;

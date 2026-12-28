@@ -885,7 +885,7 @@ static void check_bf16r_moe_parity() {
   Q4xWeights* w = q4x_weights_create_with(g, tab, nullptr, err);
   CHECK(w);
   Q4xOptions o{};
-  o.max_ctx = 256, o.max_tokens = 128, o.stream_ngram = true, o.budget = 64ull << 30;
+  o.max_ctx = 256, o.max_tokens = 128, o.kv_tokens = 1024, o.stream_ngram = true, o.budget = 64ull << 30;
   Q4xForward* f = q4x_forward_create_with(w, nullptr, &o, err);
   CHECK(f);
   const Q4xLayer* L = &w->layer[0];
@@ -946,6 +946,44 @@ static void check_bf16r_moe_parity() {
     CHECK(std::memcmp(base_lg.data(), mod_lg.data(), (size_t) V * 4) != 0);
     q4x_seq_destroy(sp);
     std::printf("  P1-1 result_norm probe teacher-forcing (x16_head bypassed): ok\n");
+  }
+  // Multi-step non-compact logits table fill with deferred Q4_0 head:
+  // (a) row0=0 (deferred) then row0=2 (must flush 0..1); (b) row0=2 then row0=0 (deferred, q4x_greedy(0, 4) spans both);
+  // (c) row0=0 n=4 (deferred) then row0=0 n=2 (must flush 2..3)
+  if (f->head.q4 && f->logit_rows >= f->max_tokens) {
+    Q4xSeq* sa = q4x_seq_create(f, err);
+    Q4xSeq* sb = q4x_seq_create(f, err);
+    CHECK(sa && sb);
+    q4x_forward_reading(f, false);
+    const int32_t ta[4] = {1000, 1001, 1002, 1003};
+    const int32_t tb[2] = {2000, 2001};
+    // Reference: single 4-token step at row0=0, and 2-token step for sb
+    int32_t ref_a[4] = {-1, -1, -1, -1}, ref_b[2] = {-1, -1};
+    CHECK(q4x_batch(f, sa, ta, 4, 0, err) && q4x_greedy(f, 0, 4, ref_a, err));
+    CHECK(q4x_batch(f, sb, tb, 2, 0, err) && q4x_greedy(f, 0, 2, ref_b, err));
+    // (a) Step 1 fills row0=0..1 (deferred), Step 2 fills row0=2..3 -> q4x_greedy(0, 4) must match ref_a
+    CHECK(q4x_seq_reset(sa));
+    int32_t got_a[4] = {-1, -1, -1, -1};
+    CHECK(q4x_batch(f, sa, ta, 2, 0, err) && f->head.rows == 2);
+    CHECK(q4x_batch(f, sa, ta + 2, 2, 2, err) && f->head.rows == 0);
+    CHECK(q4x_greedy(f, 0, 4, got_a, err) && std::memcmp(got_a, ref_a, sizeof got_a) == 0);
+    // (b) Step 1 fills row0=2..3 (scored directly), Step 2 fills row0=0..1 (deferred) -> q4x_greedy(0, 4) & (2, 2)
+    CHECK(q4x_seq_reset(sa) && q4x_seq_reset(sb));
+    int32_t got_b[4] = {-1, -1, -1, -1}, got_hi[2] = {-1, -1};
+    CHECK(q4x_batch(f, sb, tb, 2, 2, err) && f->head.rows == 0);
+    CHECK(q4x_batch(f, sa, ta, 2, 0, err) && f->head.rows == 2);
+    CHECK(q4x_greedy(f, 2, 2, got_hi, err) && std::memcmp(got_hi, ref_b, sizeof got_hi) == 0);
+    CHECK(q4x_greedy(f, 0, 4, got_b, err));
+    CHECK(got_b[0] == ref_a[0] && got_b[1] == ref_a[1] && got_b[2] == ref_b[0] && got_b[3] == ref_b[1]);
+    // (c) Step 1 fills row0=0..3 (deferred), Step 2 overwrites row0=0..1 -> rows 2..3 survive exact
+    CHECK(q4x_seq_reset(sa) && q4x_seq_reset(sb));
+    int32_t got_c[4] = {-1, -1, -1, -1};
+    CHECK(q4x_batch(f, sa, ta, 4, 0, err) && f->head.rows == 4);
+    CHECK(q4x_batch(f, sb, tb, 2, 0, err) && f->head.rows == 2);
+    CHECK(q4x_greedy(f, 0, 4, got_c, err));
+    CHECK(got_c[0] == ref_b[0] && got_c[1] == ref_b[1] && got_c[2] == ref_a[2] && got_c[3] == ref_a[3]);
+    q4x_seq_destroy(sa), q4x_seq_destroy(sb);
+    std::printf("  Multi-step non-compact deferred head flush (0->2, 2->0, 0..3->0..1): ok\n");
   }
 
   q4x_forward_destroy(f);

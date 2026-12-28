@@ -327,6 +327,9 @@ static void build_ram_batches(Hy4Forward *f, uint32_t ML, uint32_t E)
 /* Initialize CUDA-only hybrid CPU Q4_128 AVX-512 VNNI decode path for Tier-1 pinned-RAM experts (0-ULP vs GPU). */
 static void setup_cpu_q4(Hy4Forward *f, uint32_t ML, uint32_t E)
 {
+  const char *en = getenv("OSMOS_HY4_CPU");
+  if (en && en[0] == '0' && en[1] == '\0')
+    return;
   const char *env = getenv("OSMOS_HY4_CPU_THREADS");
   if (env && env[0] == '0' && env[1] == '\0')
     return;

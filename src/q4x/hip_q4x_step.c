@@ -770,6 +770,12 @@ bool q4x_step_spans(Q4xForward *f, Q4xSeq *const *seqs, const uint32_t *lens, ui
       }
     }
   }
+  if (f->head.rows && f->logit_rows >= f->max_tokens && (row0 > 0u || n < f->head.rows))
+  {
+    /* Non-compact table: materialize surviving prior deferred rows before this step overwrites head.xn / resets rows */
+    if (!q4x_head_need(f, 0u, f->head.rows, INFINITY))
+      return osmos_fail(err, "a GPU call failed (the prior step's logits)");
+  }
   for (uint32_t i = 0; i < runs; i++) /* from here a failure leaves the rings part written: advance clears it */
     r[i].s->broken = true;
   f->head.rows = 0;
@@ -969,9 +975,12 @@ const float *q4x_logits(const Q4xForward *f)
 {
   if (!f)
     return NULL;
-  if (f->head.rows &&
-      (!q4x_head_need((Q4xForward *)f, 0u, f->head.rows, INFINITY) || !q4x_kept_settle((Q4xForward *)f)))
-    return NULL;
+  if (f->head.rows)
+  {
+    if (!q4x_head_need((Q4xForward *)f, 0u, f->head.rows, INFINITY) || !q4x_kept_settle((Q4xForward *)f))
+      return NULL;
+    ((Q4xForward *)f)->head.rows = 0;
+  }
   return f->b.logits;
 }
 void q4x_kept_view(const Q4xForward *f, KeptView *k)
