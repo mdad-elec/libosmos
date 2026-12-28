@@ -47,12 +47,10 @@ static bool h_head_ready(void *c, const float *x, uint32_t xs, uint32_t n, float
   const uint32_t V = f->df_vocab, D = (uint32_t)f->df->geo.n_embd;
   if (!f->probe && f->mtp_head && f->mtp_head_rows >= V && xs >= D)
   {
-#ifndef __HIP_PLATFORM_AMD__
+    /* mm at every row count: lanes drafted together are more rows than a lane alone, their bits the same */
     if (n <= MM_MAX_TOKENS && mm_known(f->mtp_head_type) && mm_fits(f->mtp_head_type, V, D))
       return mm_tokens(f->mtp_head_type, f->mtp_head, V, logits, V, NULL, 0, NULL, 0, D, x, xs, n, f->b.x16,
                        f->df_overflow, ready, f->s0);
-#endif
-    /* one kernel at every row count: the lanes drafted together are more rows than a lane alone, their bits the same */
     return mv_strided(f->mtp_head_type, f->mtp_head, V, D, x, xs, n, logits, V, f->s0);
   }
   return q4x_mat(f, f->w->output, V, D, x, xs, n, logits, V, ready);
