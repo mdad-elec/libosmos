@@ -972,6 +972,28 @@ __global__ __launch_bounds__(kWave* WPB) void split_nt_kernel(const uint8_t* __r
 #pragma unroll
         for (int j = 0; j < quant::kChunk; j++) v[q][j] = quant::mul((float) qs[j], d);
       }
+    } else if constexpr (T == quant::kQ4_0) {
+      const uint32_t q_off = 2u + (uint32_t) (c & 1u) * quant::kChunk;
+      const uint32_t sh = 4u * ((c >> 1) & 1u);
+      uint16_t qd[R];
+      uint64_t qq[R];
+#pragma unroll
+      for (int q = 0; q < R; q++) {
+        int k;
+        const uint8_t* b = quant::chunk_at<T>(base[q], rid[q], c, &k);
+        qd[q] = __ldg((const uint16_t*) b);
+        qq[q] = quant::ldg64_u(b + q_off);
+      }
+#pragma unroll
+      for (int q = 0; q < R; q++) {
+        const float d = quant::f16(qd[q]);
+        const uint32_t w0 = ((uint32_t) qq[q] >> sh) & 0x0F0F0F0Fu;
+        const uint32_t w1 = ((uint32_t) (qq[q] >> 32) >> sh) & 0x0F0F0F0Fu;
+#pragma unroll
+        for (int j = 0; j < 4; j++) v[q][j] = quant::mul(d, (float) ((int) ((w0 >> (8 * j)) & 0x0Fu) - 8));
+#pragma unroll
+        for (int j = 0; j < 4; j++) v[q][4 + j] = quant::mul(d, (float) ((int) ((w1 >> (8 * j)) & 0x0Fu) - 8));
+      }
     }
 #pragma unroll
     for (int t = 0; t < SUB_NT; t++) {
@@ -1324,13 +1346,13 @@ __global__ __launch_bounds__(kWave* kWavesPerBlock) void wide_crelu2_kernel(cons
 }
 
 #if defined(__CUDACC__)
-// Double-buffered + 2D L2-swizzled + coalesced-epilogue exact-F32 wide BF16 matmul on CUDA (1 __syncthreads() per
-// 256 cols, half-chunk decode keeps REG:128 STACK:0 at 2 CTAs/SM -> +69% on Engram eg_kv 15360x1536, 0-ULP == solo).
+// Double-buffered + 2D L2-swizzled + coalesced-epilogue exact-F32 wide matmul on CUDA (BF16 / Q4_0;
+// 1 __syncthreads() per 256 cols, half-chunk decode keeps REG<=128 STACK:0 at 2 CTAs/SM, 0-ULP == solo).
 template <quant::Type T, int R, int NW, int WPB, typename Out>
 __global__ __launch_bounds__(kWave* WPB, 2) void wide_dbl_kernel(const uint8_t* __restrict__ w, uint32_t rows,
                                                                   uint32_t cols, const float* __restrict__ x,
                                                                   uint32_t xs, uint32_t n_tok, Out out) {
-  static_assert(T == quant::kBF16, "wide_dbl_kernel is specialized for BF16");
+  static_assert(T == quant::kBF16 || T == quant::kQ4_0, "wide_dbl_kernel is specialized for BF16/Q4_0");
   static_assert(NW * WPB * R <= 2 * NW * 2 * kWave * 4, "epilogue fits in double-buffered xl");
   __shared__ float4 xl[2][NW][2][kWave];
   uint32_t bx = blockIdx.x, by = blockIdx.y;
@@ -1386,45 +1408,107 @@ __global__ __launch_bounds__(kWave* WPB, 2) void wide_dbl_kernel(const uint8_t* 
     const bool has_next = c0 + (uint32_t) kWave < chunks;
     if (has_next) load_x_to(cur ^ 1, c0 + (uint32_t) kWave);
     if (c < chunks) {
-      uint4 bf[R];
+      if constexpr (T == quant::kBF16) {
+        uint4 bf[R];
 #pragma unroll
-      for (int q = 0; q < R; q++) bf[q] = *(const uint4*) (base[q] + (uint64_t) c * 16u);
-      {
-        float4 wv[R];
+        for (int q = 0; q < R; q++) bf[q] = *(const uint4*) (base[q] + (uint64_t) c * 16u);
+        {
+          float4 wv[R];
 #pragma unroll
-        for (int q = 0; q < R; q++)
-          wv[q] = make_float4(__uint_as_float(bf[q].x << 16), __uint_as_float(bf[q].x & 0xFFFF0000u),
-                              __uint_as_float(bf[q].y << 16), __uint_as_float(bf[q].y & 0xFFFF0000u));
+          for (int q = 0; q < R; q++)
+            wv[q] = make_float4(__uint_as_float(bf[q].x << 16), __uint_as_float(bf[q].x & 0xFFFF0000u),
+                                __uint_as_float(bf[q].y << 16), __uint_as_float(bf[q].y & 0xFFFF0000u));
 #pragma unroll
-        for (int t = 0; t < NW; t++) {
-          const float4 xv = xl[cur][t][0][lane];
+          for (int t = 0; t < NW; t++) {
+            const float4 xv = xl[cur][t][0][lane];
 #pragma unroll
-          for (int q = 0; q < R; q++) acc[q][t] = fmaf(wv[q].x, xv.x, acc[q][t]);
+            for (int q = 0; q < R; q++) acc[q][t] = fmaf(wv[q].x, xv.x, acc[q][t]);
 #pragma unroll
-          for (int q = 0; q < R; q++) acc[q][t] = fmaf(wv[q].y, xv.y, acc[q][t]);
+            for (int q = 0; q < R; q++) acc[q][t] = fmaf(wv[q].y, xv.y, acc[q][t]);
 #pragma unroll
-          for (int q = 0; q < R; q++) acc[q][t] = fmaf(wv[q].z, xv.z, acc[q][t]);
+            for (int q = 0; q < R; q++) acc[q][t] = fmaf(wv[q].z, xv.z, acc[q][t]);
 #pragma unroll
-          for (int q = 0; q < R; q++) acc[q][t] = fmaf(wv[q].w, xv.w, acc[q][t]);
+            for (int q = 0; q < R; q++) acc[q][t] = fmaf(wv[q].w, xv.w, acc[q][t]);
+          }
         }
-      }
-      {
-        float4 wv[R];
+        {
+          float4 wv[R];
 #pragma unroll
-        for (int q = 0; q < R; q++)
-          wv[q] = make_float4(__uint_as_float(bf[q].z << 16), __uint_as_float(bf[q].z & 0xFFFF0000u),
-                              __uint_as_float(bf[q].w << 16), __uint_as_float(bf[q].w & 0xFFFF0000u));
+          for (int q = 0; q < R; q++)
+            wv[q] = make_float4(__uint_as_float(bf[q].z << 16), __uint_as_float(bf[q].z & 0xFFFF0000u),
+                                __uint_as_float(bf[q].w << 16), __uint_as_float(bf[q].w & 0xFFFF0000u));
 #pragma unroll
-        for (int t = 0; t < NW; t++) {
-          const float4 xv = xl[cur][t][1][lane];
+          for (int t = 0; t < NW; t++) {
+            const float4 xv = xl[cur][t][1][lane];
 #pragma unroll
-          for (int q = 0; q < R; q++) acc[q][t] = fmaf(wv[q].x, xv.x, acc[q][t]);
+            for (int q = 0; q < R; q++) acc[q][t] = fmaf(wv[q].x, xv.x, acc[q][t]);
 #pragma unroll
-          for (int q = 0; q < R; q++) acc[q][t] = fmaf(wv[q].y, xv.y, acc[q][t]);
+            for (int q = 0; q < R; q++) acc[q][t] = fmaf(wv[q].y, xv.y, acc[q][t]);
 #pragma unroll
-          for (int q = 0; q < R; q++) acc[q][t] = fmaf(wv[q].z, xv.z, acc[q][t]);
+            for (int q = 0; q < R; q++) acc[q][t] = fmaf(wv[q].z, xv.z, acc[q][t]);
 #pragma unroll
-          for (int q = 0; q < R; q++) acc[q][t] = fmaf(wv[q].w, xv.w, acc[q][t]);
+            for (int q = 0; q < R; q++) acc[q][t] = fmaf(wv[q].w, xv.w, acc[q][t]);
+          }
+        }
+      } else if constexpr (T == quant::kQ4_0) {
+        const uint64_t blk_off = (uint64_t) (c >> 2) * 18u;
+        const uint32_t q_off = 2u + (uint32_t) (c & 1u) * 8u;
+        const uint32_t sh = 4u * ((c >> 1) & 1u);
+        uint16_t qd[R];
+        uint64_t qq[R];
+#pragma unroll
+        for (int q = 0; q < R; q++) {
+          const uint8_t* b = base[q] + blk_off;
+          qd[q] = __ldg((const uint16_t*) b);
+          qq[q] = quant::ldg64_u(b + q_off);
+        }
+        {
+          float4 wv[R];
+#pragma unroll
+          for (int q = 0; q < R; q++) {
+            const float d = quant::f16(qd[q]);
+            const uint32_t w0 = ((uint32_t) qq[q] >> sh) & 0x0F0F0F0Fu;
+            wv[q] = make_float4(quant::mul(d, (float) ((int) (w0 & 0x0Fu) - 8)),
+                                quant::mul(d, (float) ((int) ((w0 >> 8) & 0x0Fu) - 8)),
+                                quant::mul(d, (float) ((int) ((w0 >> 16) & 0x0Fu) - 8)),
+                                quant::mul(d, (float) ((int) ((w0 >> 24) & 0x0Fu) - 8)));
+          }
+#pragma unroll
+          for (int t = 0; t < NW; t++) {
+            const float4 xv = xl[cur][t][0][lane];
+#pragma unroll
+            for (int q = 0; q < R; q++) acc[q][t] = fmaf(wv[q].x, xv.x, acc[q][t]);
+#pragma unroll
+            for (int q = 0; q < R; q++) acc[q][t] = fmaf(wv[q].y, xv.y, acc[q][t]);
+#pragma unroll
+            for (int q = 0; q < R; q++) acc[q][t] = fmaf(wv[q].z, xv.z, acc[q][t]);
+#pragma unroll
+            for (int q = 0; q < R; q++) acc[q][t] = fmaf(wv[q].w, xv.w, acc[q][t]);
+          }
+        }
+        {
+          float4 wv[R];
+#pragma unroll
+          for (int q = 0; q < R; q++) {
+            const float d = quant::f16(qd[q]);
+            const uint32_t w1 = ((uint32_t) (qq[q] >> 32) >> sh) & 0x0F0F0F0Fu;
+            wv[q] = make_float4(quant::mul(d, (float) ((int) (w1 & 0x0Fu) - 8)),
+                                quant::mul(d, (float) ((int) ((w1 >> 8) & 0x0Fu) - 8)),
+                                quant::mul(d, (float) ((int) ((w1 >> 16) & 0x0Fu) - 8)),
+                                quant::mul(d, (float) ((int) ((w1 >> 24) & 0x0Fu) - 8)));
+          }
+#pragma unroll
+          for (int t = 0; t < NW; t++) {
+            const float4 xv = xl[cur][t][1][lane];
+#pragma unroll
+            for (int q = 0; q < R; q++) acc[q][t] = fmaf(wv[q].x, xv.x, acc[q][t]);
+#pragma unroll
+            for (int q = 0; q < R; q++) acc[q][t] = fmaf(wv[q].y, xv.y, acc[q][t]);
+#pragma unroll
+            for (int q = 0; q < R; q++) acc[q][t] = fmaf(wv[q].z, xv.z, acc[q][t]);
+#pragma unroll
+            for (int q = 0; q < R; q++) acc[q][t] = fmaf(wv[q].w, xv.w, acc[q][t]);
+          }
         }
       }
     }

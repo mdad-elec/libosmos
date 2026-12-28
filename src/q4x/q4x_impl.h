@@ -4,6 +4,7 @@
 #include <hip/hip_runtime_api.h>
 
 #include "osmos/gpu/graph.h"
+#include "osmos/gpu/m5_head.h"
 #include "osmos/gpu/mv.h"
 #include "osmos/gpu/npu_pack.h"
 #include "osmos/gpu/ops.h"
@@ -148,7 +149,19 @@ typedef struct Q4xGraphShape
   uint8_t ix_chunked;
   uint8_t step_q8;
   uint8_t pending_in;
+  uint8_t defer_head;
 } Q4xGraphShape;
+
+typedef struct Q4xHead
+{
+  void *q4;      /* Q4_0 copy of w->output [V][D]: borrowed from mtp_head when shared, else owned in bufs */
+  void *slab;    /* single GPU slab holding bounds, scratch, and xn (owned in bufs) */
+  void *bounds;
+  void *scratch;
+  float *xn;     /* [M5_HEAD_MAX_ROWS * D] saved contiguous normalized hidden rows for deferred head */
+  uint32_t rows; /* deferred kept rows from the last step (0 = already scored) */
+  float have[M5_HEAD_MAX_ROWS];
+} Q4xHead;
 
 typedef struct Q4xGraphEntry
 {
@@ -280,6 +293,7 @@ struct Q4xForward
   void *mtp_head;               /* optional Q4_0 draft-only lm_head shared by MTP & DFlash2 (NULL: use w->output) */
   uint32_t mtp_head_type;
   uint32_t mtp_head_rows;
+  Q4xHead head;                 /* optional deferred Q4_0-screened target lm_head (hip_q4x_head.c) */
   bool exp_units;               /* the experts behind the store (q4x_weights_experts: none an overlay's) */
   bool whole;                   /* every expert resident in GPU/RAM (no NVMe membrane streaming) */
   uint32_t lanes;               /* planned concurrent sequence lanes (Q4xOptions.lanes; 0: 1) */
@@ -447,6 +461,12 @@ bool q4x_repack_w4a4(Q4xForward *f, char *err);
 bool q4x_repack_bf16r(Q4xForward *f, char *err);
 uint64_t q4x_mtp_head_bytes(const Q4xForward *f);
 bool q4x_build_mtp_head(Q4xForward *f, char *err);
+uint64_t q4x_seq_vram_bytes(const Q4xForward *f);
+bool q4x_head_wants_raw_output(const Q4xForward *f);
+bool q4x_head_make(Q4xForward *f, uint64_t budget, char *err);
+bool q4x_head_can_defer(const Q4xForward *f, uint32_t kept, bool compact, uint32_t row0, uint32_t ns, uint32_t sp0_t);
+void q4x_head_arm(Q4xForward *f, uint32_t kept);
+bool q4x_head_need(void *ctx, uint32_t slot, uint32_t n, float margin);
 /* the NPU's (hip_q4x_npu.c): a layer's share of n tokens' picks taken from its tables and packed (0: none); its gate and
    up, then its down, once the GPU's of each are queued */
 int q4x_npu_take(Q4xForward *f, const Q4xLayer *L, uint32_t n, const Q4xExpertBounds *bd, const Q4xExpertTiles *et,

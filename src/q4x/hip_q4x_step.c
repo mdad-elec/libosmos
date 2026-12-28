@@ -1,3 +1,4 @@
+#include <math.h>
 #include <stddef.h>
 #include <string.h>
 
@@ -300,9 +301,18 @@ static uint32_t kept_spans(const Q4xRun *r, uint32_t runs, uint32_t *sp_t, uint3
   return total;
 }
 
+static bool head_proj(Q4xForward *f, const float *x, uint32_t n, float *y, bool x16_ready)
+{
+  const Q4xGeometry *g = &f->w->geo;
+  const uint32_t V = (uint32_t)g->n_vocab, D = (uint32_t)g->n_embd;
+  if (f->head.q4)
+    return mv_strided(q4x_type(f, f->w->output), q4x_dev(f, f->w->output), V, D, x, D, n, y, V, f->s0);
+  return q4x_mat(f, f->w->output, V, D, x, D, n, y, V, x16_ready);
+}
+
 /* the output head over the step's kept spans: every row in one call, or coalesced contiguous spans, or gathered into
    b.x / b.ga for a single weight read when spans are scattered (each row's logits land at row0 + t, untouched rows stay
-   untouched, and every token's bits are its own) */
+   untouched, and every token's bits are its own); when q4x_head defers, saves the kept hidden rows into f->head.xn */
 static bool head(Q4xForward *f, const uint32_t *sp_t, const uint32_t *sp_k, uint32_t ns, uint32_t total, uint32_t row0,
                  bool x16_ready)
 {
@@ -312,11 +322,24 @@ static bool head(Q4xForward *f, const uint32_t *sp_t, const uint32_t *sp_k, uint
   if (!total)
     return true;
   const bool compact = f->logit_rows < f->max_tokens;
+  if (q4x_head_can_defer(f, total, compact, row0, ns, sp_t[0]))
+  {
+    uint32_t dst = 0;
+    for (uint32_t s = 0; s < ns; s++)
+    {
+      if (hipMemcpyAsync(f->head.xn + (uint64_t)dst * D, b->mixed + (uint64_t)sp_t[s] * D,
+                         (uint64_t)sp_k[s] * D * sizeof(float), hipMemcpyDeviceToDevice, f->s0) != hipSuccess)
+        return false;
+      dst += sp_k[s];
+    }
+    if (!f->gs)
+      q4x_head_arm(f, total);
+    return true;
+  }
   if (ns == 1)
   {
     const uint64_t out_row = compact ? 0u : (uint64_t)(row0 + sp_t[0]);
-    return q4x_mat(f, f->w->output, V, D, b->mixed + (uint64_t)sp_t[0] * D, D, sp_k[0], b->logits + out_row * V, V,
-                   x16_ready);
+    return head_proj(f, b->mixed + (uint64_t)sp_t[0] * D, sp_k[0], b->logits + out_row * V, x16_ready);
   }
   if (compact)
   {
@@ -328,7 +351,7 @@ static bool head(Q4xForward *f, const uint32_t *sp_t, const uint32_t *sp_k, uint
         return false;
       dst += sp_k[s];
     }
-    return q4x_mat(f, f->w->output, V, D, b->x, D, total, b->logits, V, false);
+    return head_proj(f, b->x, total, b->logits, false);
   }
   const uint64_t ga_floats = (uint64_t)f->max_tokens * (uint64_t)g->n_used * (uint64_t)g->ff_exp;
   if ((uint64_t)total * V <= ga_floats)
@@ -341,7 +364,7 @@ static bool head(Q4xForward *f, const uint32_t *sp_t, const uint32_t *sp_k, uint
         return false;
       dst += sp_k[s];
     }
-    if (!q4x_mat(f, f->w->output, V, D, b->x, D, total, b->ga, V, false))
+    if (!head_proj(f, b->x, total, b->ga, false))
       return false;
     dst = 0;
     for (uint32_t s = 0; s < ns; s++)
@@ -354,8 +377,7 @@ static bool head(Q4xForward *f, const uint32_t *sp_t, const uint32_t *sp_k, uint
     return true;
   }
   for (uint32_t s = 0; s < ns; s++)
-    if (!q4x_mat(f, f->w->output, V, D, b->mixed + (uint64_t)sp_t[s] * D, D, sp_k[s],
-                 b->logits + (uint64_t)(row0 + sp_t[s]) * V, V, false))
+    if (!head_proj(f, b->mixed + (uint64_t)sp_t[s] * D, sp_k[s], b->logits + (uint64_t)(row0 + sp_t[s]) * V, false))
       return false;
   return true;
 }
@@ -399,8 +421,8 @@ static bool end_mix_span(Q4xForward *f, uint32_t k0, uint32_t k, bool pending)
 {
   const Q4xWeights *w = f->w;
   const Q4xGeometry *g = &w->geo;
-  const bool out_x16 = q4x_mm_takes(f, w->output, (uint32_t)g->n_vocab, (uint32_t)g->n_embd, (uint32_t)g->n_embd,
-                                    (uint32_t)g->n_vocab);
+  const bool out_x16 = !f->head.q4 && q4x_mm_takes(f, w->output, (uint32_t)g->n_vocab, (uint32_t)g->n_embd,
+                                                   (uint32_t)g->n_embd, (uint32_t)g->n_vocab);
   if (!k0 && k <= MM_MAX_TOKENS)
     return q4x_mix(f, w->out_hc_norm, w->out_hc_down, w->out_hc_up, NULL, k, pending, out_x16);
   for (uint32_t off = 0; off < k; off += MM_MAX_TOKENS)
@@ -518,6 +540,7 @@ bool q4x_graph_stage(Q4xForward *f, const Q4xRun *r, uint32_t runs, uint32_t n, 
   gs.ix_chunked = ix_chunked ? 1u : 0u;
   gs.step_q8 = f->step_q8 ? 1u : 0u;
   gs.pending_in = pending_in ? 1u : 0u;
+  gs.defer_head = (with_tail && q4x_head_can_defer(f, n, f->logit_rows < f->max_tokens, 0u, 1u, 0u)) ? 1u : 0u;
   int hit_idx = -1;
   for (uint32_t i = 0; i < f->n_graphs; i++)
     if (memcmp(&f->graphs[i].shape, &gs, sizeof gs) == 0)
@@ -749,6 +772,7 @@ bool q4x_step_spans(Q4xForward *f, Q4xSeq *const *seqs, const uint32_t *lens, ui
   }
   for (uint32_t i = 0; i < runs; i++) /* from here a failure leaves the rings part written: advance clears it */
     r[i].s->broken = true;
+  f->head.rows = 0;
   if (f->logit_rows < f->max_tokens)
     memset(b->slot, 0xff, (size_t)f->max_tokens * sizeof *b->slot); /* compact logits overwritten: clear prior slots */
   else
@@ -828,6 +852,8 @@ bool q4x_step_spans(Q4xForward *f, Q4xSeq *const *seqs, const uint32_t *lens, ui
     }
   }
   const bool graphed_tail = graphed && f->n_stages == 1u;
+  if (ok && graphed_tail && q4x_head_can_defer(f, kept, f->logit_rows < f->max_tokens, row0, ns, sp_t[0]))
+    q4x_head_arm(f, kept);
   f->visit = NULL; /* (the MTP head's layer, after: no visit's) */
   const bool narrow_mix = !f->probe && kept < n;
   if (ok && !graphed_tail)
@@ -879,6 +905,7 @@ bool q4x_step_spans(Q4xForward *f, Q4xSeq *const *seqs, const uint32_t *lens, ui
     f->st_busy = false;
   if (!done)
   {
+    f->head.rows = 0;
     (void)q4x_drain_streams(f); /* drain all stages and side streams before releasing membrane holds */
     f->inj_side = false;
     f->moe_side = false;
@@ -898,6 +925,7 @@ bool q4x_step_spans(Q4xForward *f, Q4xSeq *const *seqs, const uint32_t *lens, ui
   }
   if (!q4x_overflow_ok(f, err))
   {
+    f->head.rows = 0;
     for (uint32_t i = 0; i < runs; i++)
     {
       kv_pool_trim(f->kv_pool, &r[i].s->kv, (uint64_t)r[i].s->pos);
@@ -937,13 +965,21 @@ static bool q4x_kept_settle(void *ctx)
   return ok;
 }
 
-const float *q4x_logits(const Q4xForward *f) { return f ? f->b.logits : NULL; }
+const float *q4x_logits(const Q4xForward *f)
+{
+  if (!f)
+    return NULL;
+  if (f->head.rows &&
+      (!q4x_head_need((Q4xForward *)f, 0u, f->head.rows, INFINITY) || !q4x_kept_settle((Q4xForward *)f)))
+    return NULL;
+  return f->b.logits;
+}
 void q4x_kept_view(const Q4xForward *f, KeptView *k)
 {
   *k = (KeptView){0};
   if (f) /* (the picks' scratch: b->tok is always max_tokens * 4 and free between steps) */
     *k = (KeptView){f->b.slot, f->max_tokens, f->b.logits, (uint32_t)f->w->geo.n_vocab, f->b.tok, f->b.top_part, f->s0,
-                    f->b.pin_ids, q4x_kept_settle, (void *)f, NULL};
+                    f->b.pin_ids, q4x_kept_settle, (void *)f, q4x_head_need};
 }
 
 bool q4x_kept(const Q4xForward *f, uint32_t row)

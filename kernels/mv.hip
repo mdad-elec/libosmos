@@ -271,6 +271,17 @@ bool launch(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_
   // NT=3..6 -> {2, 1} (uses VOPD j-outer q-inner in mv::step at NT=5..6);
   // NT=7..8 tall -> LDS wide {4, NT} (avoids {2, 2} register cliff: -42% at NT=7, -10% at NT=8), else {2, 1}.
   if constexpr (T == quant::kQ4_0) {
+#if defined(__CUDACC__)
+    if constexpr (NT == 1) {
+      if (cols >= kWideCols && rows >= kCudaRowsFp8) return call_nt<T, NT, 1, 4, 8>(w, rows, cols, x, xs, out, s);
+    } else if constexpr (NT >= 5) {
+      if (rows >= kCudaRowsFp8) return call_wide_dbl<T, 4, 8, 8>(w, rows, cols, x, xs, NT, out, s);
+    } else if constexpr (NT >= 3) {
+      if (rows >= kCudaRowsFp8) return call_split_nt<T, 4, 1, 4, 2>(w, rows, cols, x, xs, NT, out, s);
+    } else if constexpr (NT == 2) {
+      if (rows >= kCudaRowsFp8) return call_split_nt<T, 2, 1, 4, 2>(w, rows, cols, x, xs, NT, out, s);
+    }
+#endif
     if constexpr (NT == 1) {
       if (cols >= kMidCols && rows < cols) return call_nt<T, NT, 1, 8>(w, rows, cols, x, xs, out, s);
       return call_nt<T, NT, 1, 2>(w, rows, cols, x, xs, out, s);
@@ -428,7 +439,7 @@ bool by_tokens(const void* w, uint32_t rows, uint32_t cols, const float* x, uint
     }
 #if defined(__CUDACC__)
     if constexpr (T == quant::kBF16) {
-      if (n_tok >= 32u && rows >= 32u) return call_wide_dbl<T, 4, 16, 8>(w, rows, cols, x, xs, n_tok, out, s);
+      if (rows >= 32u) return call_wide_dbl<T, 4, 16, 8>(w, rows, cols, x, xs, n_tok, out, s);
     }
 #endif
 #if !defined(__CUDACC__)

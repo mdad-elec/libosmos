@@ -543,7 +543,11 @@ template <> __device__ inline void decode<kIQ4_XS>(const uint8_t* b, int k, floa
 // f16 times a 4-bit integer, exact in F32 (ggml's dequantize_row_q4_0); wide 64-bit load, 0-ULP identical to byte loads
 template <> __device__ inline void decode<kQ4_0>(const uint8_t* b, int k, float* v) {
   const float d = f16(ld16(b));
+#if defined(__CUDACC__)
+  const uint64_t q = ldg64_u(b + 2 + (k % 2) * kChunk);
+#else
   const uint64_t q = ld64_u(b + 2 + (k % 2) * kChunk);
+#endif
   const uint32_t sh = 4 * (k / 2);
   const uint32_t w0 = ((uint32_t) q >> sh) & 0x0F0F0F0Fu;
   const uint32_t w1 = ((uint32_t) (q >> 32) >> sh) & 0x0F0F0F0Fu;

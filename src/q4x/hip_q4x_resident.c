@@ -200,7 +200,8 @@ bool q4x_repack_bf16r(Q4xForward *f, char *err)
     return osmos_fail(err, "out of memory (bf16r table)");
   bool ok = true;
   if (f->is_primary)
-    ok = (w->output == w->embed || repack_one_bf16r(f, w->output)) && repack_one_bf16r(f, w->out_hc_down);
+    ok = (w->output == w->embed || q4x_head_wants_raw_output(f) || repack_one_bf16r(f, w->output)) &&
+         repack_one_bf16r(f, w->out_hc_down);
   for (int l = f->layer_lo; ok && l < f->layer_hi; l++)
     ok = repack_layer_bf16r(f, &w->layer[l]);
   if (ok && f->is_primary && f->mtp)
@@ -228,10 +229,15 @@ static bool q4x_mtp_head_eligible(const Q4xForward *f, uint32_t *out_ty, uint32_
   if (!quant_known(ty))
     return false;
   uint32_t dv = 0u;
-  if (f->mtp)
-    dv = Q4X_MTP_VOCAB < V ? Q4X_MTP_VOCAB : V;
-  if (f->df && f->df_vocab > dv)
-    dv = f->df_vocab < V ? f->df_vocab : V;
+  if ((f->mtp || f->df) && q4x_head_wants_raw_output(f))
+    dv = V;
+  else
+  {
+    if (f->mtp)
+      dv = Q4X_MTP_VOCAB < V ? Q4X_MTP_VOCAB : V;
+    if (f->df && f->df_vocab > dv)
+      dv = f->df_vocab < V ? f->df_vocab : V;
+  }
   if (!dv)
     return false;
   if (out_ty)
@@ -377,7 +383,7 @@ static bool on_membrane(const Q4xForward *f, const GgufTensor *t)
   return false;
 }
 
-static uint64_t q4x_seq_vram_bytes(const Q4xForward *f)
+uint64_t q4x_seq_vram_bytes(const Q4xForward *f)
 {
   const Q4xGeometry *g = &f->w->geo;
   const Q4xSeqBytes sb = q4x_seq_bytes(g);
