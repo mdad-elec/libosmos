@@ -89,7 +89,7 @@ static int32_t tag_call(BuildCtx *bc, const ToolSpec *t, const void *arg)
 /* a tool's arguments as one JSON object */
 static int32_t json_args(BuildCtx *bc, const ToolSpec *t)
 {
-  if (!t->strict || !t->params)
+  if (!t->strict || !t->params || t->params->type == JSON_NULL)
     return schema_compile_json_object_into(bc->b, bc->err);
   /* arguments are an object, whether or not the schema says so */
   char object[] = "object", k_type[] = "type", k_all[] = "allOf";
@@ -115,7 +115,8 @@ static int32_t hy4_calls(const Calls *c)
   char named[256];
   if ((size_t)snprintf(named, sizeof named, "%s%s", ht->key_end, ht->value) >= sizeof named)
     return gram_build_fail(bc->b, "grammar: hy4 template tokens too long"), -1;
-  const TagCall call = {"", ht->call_end, {.open = ht->key, .named = named, .close = ht->value_end, .ws_between = true}};
+  const TagCall call = {
+      "", ht->call_end, {.open = ht->key, .named = named, .no_name = "<", .close = ht->value_end, .ws_between = true}};
   const int32_t ws = bc->r_ws, one = wrap(bc, ht->call, names(c, tag_call, &call, NULL, -1), "");
   const int32_t s = dg_open(bc);
   dg_tag(bc, s, ht->calls), dg_rule(bc, s, ws), dg_rule(bc, s, list(c, one, ws)), dg_rule(bc, s, ws);
@@ -127,7 +128,7 @@ static int32_t hy4_calls(const Calls *c)
 static int32_t qwen_calls(const Calls *c)
 {
   static const TagCall call = {
-      ">", "</function>", {.open = "<parameter=", .named = ">\n", .no_name = ">", .close = "\n</parameter>", .ws_between = true}};
+      ">", "</function>", {.open = "<parameter=", .named = ">\n", .no_name = "<>", .close = "\n</parameter>", .ws_between = true}};
   BuildCtx *bc = c->bc;
   const int32_t ws = bc->r_ws, fn = wrap(bc, "<function=", names(c, tag_call, &call, NULL, -1), "");
   const int32_t tc = dg_open(bc), s = dg_open(bc);
@@ -162,7 +163,7 @@ static int32_t mc5_calls(const Calls *c)
   static const TagCall call = {
       "\">",
       "</function>",
-      {.open = "<param name=\"", .named = "\">", .no_name = "\">", .close = "</param>", .ws_between = true, .cdata = true}};
+      {.open = "<param name=\"", .named = "\">", .no_name = "\"<>", .close = "</param>", .ws_between = true, .cdata = true}};
   BuildCtx *bc = c->bc;
   const int32_t ws = bc->r_ws, one = wrap(bc, MCHAT_CALL_OPEN, names(c, tag_call, &call, NULL, -1), "");
   const int32_t s = dg_open(bc);
@@ -219,7 +220,7 @@ static int32_t ink2_calls(const Calls *c)
 static const TagCall MUSE_CALL = {
     "\">",
     MUSECHAT_INVOKE_CLOSE,
-    {.open = MUSECHAT_PARAM_OPEN, .named = "\">", .no_name = "\">&", .close = MUSECHAT_PARAM_CLOSE, .ws_between = true}};
+    {.open = MUSECHAT_PARAM_OPEN, .named = "\">", .no_name = "\"<>&", .close = MUSECHAT_PARAM_CLOSE, .ws_between = true}};
 
 /* <|message|><atem:function_calls>\nINVOKE\n..</atem:function_calls> */
 static int32_t muse_block(const Calls *c, int32_t invoke)
@@ -261,7 +262,7 @@ static int32_t muse_calls(const Calls *c)
   BuildCtx *bc = c->bc;
   const MuseCalls m = {c, malloc(c->tl->n * sizeof *m.rest)};
   if (!m.rest)
-    return -1;
+    return gram_build_fail(bc->b, "grammar: out of memory"), -1;
   for (size_t i = 0; i < c->tl->n; i++)
     m.rest[i] = -1;
   const int32_t any = wrap(bc, MUSECHAT_INVOKE_OPEN, names(c, muse_rest, &m, NULL, -1), "");

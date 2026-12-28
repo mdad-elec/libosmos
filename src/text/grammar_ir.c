@@ -213,7 +213,7 @@ bool grammar_ir_validate(const GrammarIr *ir, int32_t vocab, char err[OSMOS_ERR]
   for (uint32_t a = 0; a < ir->n_alts; a++)
   {
     const GramAlt *al = &ir->alts[a];
-    if (al->elem_off > ir->n_elems || al->n_elems > ir->n_elems - al->elem_off)
+    if (al->elem_off > ir->n_elems || al->n_elems > ir->n_elems - al->elem_off || al->n_elems > 65535u)
       return osmos_fail(err, "grammar: invalid alt %u elements", a), false;
   }
   for (uint32_t i = 0; i < ir->n_elems; i++)
@@ -230,6 +230,8 @@ bool grammar_ir_validate(const GrammarIr *ir, int32_t vocab, char err[OSMOS_ERR]
     case GRAM_UTF8_CHAR:
       if (e.a >= ir->n_classes)
         return osmos_fail(err, "grammar: class index %u out of range", e.a), false;
+      if (e.kind != GRAM_BYTE_CLASS && gram_class_has(&ir->classes[e.a], GRAM_CLASS_JSON_ESC))
+        return osmos_fail(err, "grammar: JSON escape class bit is valid on spans only"), false;
       break;
     case GRAM_RULE:
       if (e.a >= ir->n_rules)
@@ -368,7 +370,7 @@ bool grammar_ir_validate(const GrammarIr *ir, int32_t vocab, char err[OSMOS_ERR]
     }
   }
 
-  bool wide = false;
+  bool wide = !cycle && open[ir->root_rule] > GRAM_MAX_STACKS;
   for (uint32_t a = 0; a < ir->n_alts && !cycle && !wide; a++)
     for (uint32_t i = 0; i < ir->alts[a].n_elems && !wide; i++)
       wide = alt_open(ir, &ir->alts[a], i, nullable, open) > GRAM_MAX_STACKS;
@@ -506,19 +508,42 @@ void gram_build_destroy(GrammarBuilder *b)
 
 bool gram_build_ok(const GrammarBuilder *b) { return b && !b->failed; }
 const char *gram_build_why(const GrammarBuilder *b) { return b ? b->err : "grammar: null builder"; }
-int32_t *gram_build_slots(GrammarBuilder *b) { return b->slots; }
+int32_t *gram_build_slots(GrammarBuilder *b) { return b ? b->slots : NULL; }
 
 bool gram_build_writes(const GrammarBuilder *b, int32_t first_rule, uint8_t byte)
 {
+  if (!b || b->failed || first_rule < 0)
+    return false;
   for (uint32_t r = (uint32_t)first_rule; r < b->n_rules; r++)
     for (uint32_t a = 0; a < b->rules[r].n_alts; a++)
       for (uint32_t i = 0; i < b->rules[r].alts[a].n_elems; i++)
       {
         const GramElem e = b->rules[r].alts[a].elems[i];
-        if (e.kind == GRAM_LIT ? memchr(b->bytes + e.a, byte, e.b) != NULL
-                               : (e.kind == GRAM_BYTE_CLASS || e.kind == GRAM_UTF8_STAR || e.kind == GRAM_UTF8_CHAR) &&
-                                     gram_class_has(&b->classes[e.a], byte))
+        if (e.kind == GRAM_LIT && e.a <= b->n_bytes && e.b <= b->n_bytes - e.a &&
+            memchr(b->bytes + e.a, byte, e.b) != NULL)
           return true;
+        if (e.kind == GRAM_BYTE_CLASS && e.a < b->n_classes && gram_class_has(&b->classes[e.a], byte))
+          return true;
+        if ((e.kind == GRAM_UTF8_STAR || e.kind == GRAM_UTF8_CHAR) && e.a < b->n_classes &&
+            gram_class_has(&b->classes[e.a], byte < 0x80u ? byte : GRAM_CLASS_NON_ASCII))
+          return true;
+        if (e.kind == GRAM_SPAN && e.a < b->n_spans)
+        {
+          const GramSpan *sp = &b->spans[e.a];
+          if (sp->cls < b->n_classes &&
+              (gram_class_has(&b->classes[sp->cls], byte < 0x80u ? byte : GRAM_CLASS_NON_ASCII) ||
+               (gram_class_has(&b->classes[sp->cls], GRAM_CLASS_JSON_ESC) &&
+                (byte == '\\' || byte == '"' || byte == '/' || byte == 'b' || byte == 'f' || byte == 'n' ||
+                 byte == 'r' || byte == 't' || byte == 'u' || (byte >= '0' && byte <= '9') ||
+                 (byte >= 'a' && byte <= 'f') || (byte >= 'A' && byte <= 'F')))))
+            return true;
+        }
+        if (e.kind == GRAM_FORBID_STAR && e.a < b->n_forbids)
+        {
+          const BuildText *fb = &b->forbids[e.a];
+          if (!(fb->len == 1u && b->bytes[fb->off] == byte))
+            return true;
+        }
       }
   return false;
 }
@@ -566,6 +591,8 @@ bool gram_build_set_trigger(GrammarBuilder *b, GramTrigKind kind, const int32_t 
 
 static bool add_token(GrammarBuilder *b, int32_t *toks, uint32_t *n, uint32_t max, int32_t id, const char *what)
 {
+  if (!b || b->failed)
+    return false;
   if (id < 0)
     gram_build_fail(b, "grammar: negative %s token", what);
   for (uint32_t i = 0; i < *n; i++)
@@ -581,16 +608,20 @@ static bool add_token(GrammarBuilder *b, int32_t *toks, uint32_t *n, uint32_t ma
 
 bool gram_build_add_stop(GrammarBuilder *b, int32_t tok_id)
 {
-  return add_token(b, b->stop_tokens, &b->n_stops, GRAM_MAX_STOPS, tok_id, "stop");
+  return b && add_token(b, b->stop_tokens, &b->n_stops, GRAM_MAX_STOPS, tok_id, "stop");
 }
 
 bool gram_build_add_ban(GrammarBuilder *b, int32_t tok_id)
 {
-  return add_token(b, b->ban_tokens, &b->n_bans, GRAM_MAX_BANS, tok_id, "ban");
+  return b && add_token(b, b->ban_tokens, &b->n_bans, GRAM_MAX_BANS, tok_id, "ban");
 }
 
 int32_t gram_build_add_class(GrammarBuilder *b, const GramByteClass *cls)
 {
+  if (!b || b->failed)
+    return -1;
+  if (!cls)
+    return gram_build_fail(b, "grammar: null byte class"), -1;
   for (uint32_t i = 0; i < b->n_classes; i++)
     if (memcmp(&b->classes[i], cls, sizeof *cls) == 0)
       return (int32_t)i;
@@ -630,7 +661,9 @@ static bool append_bytes(GrammarBuilder *b, const char *s, size_t len, uint32_t 
 
 int32_t gram_build_add_forbid(GrammarBuilder *b, const char *s, size_t len)
 {
-  if (len == 0 || len > GRAM_MAX_FORBID_LEN)
+  if (!b || b->failed)
+    return -1;
+  if (!s || len == 0 || len > GRAM_MAX_FORBID_LEN)
     return gram_build_fail(b, "grammar: invalid forbid string length"), -1;
   for (uint32_t i = 0; i < b->n_forbids; i++)
     if (b->forbids[i].len == len && memcmp(b->bytes + b->forbids[i].off, s, len) == 0)
@@ -646,6 +679,10 @@ int32_t gram_build_add_forbid(GrammarBuilder *b, const char *s, size_t len)
 
 int32_t gram_build_add_span(GrammarBuilder *b, const GramSpan *span)
 {
+  if (!b || b->failed)
+    return -1;
+  if (!span)
+    return gram_build_fail(b, "grammar: null span"), -1;
   for (uint32_t i = 0; i < b->n_spans; i++)
     if (memcmp(&b->spans[i], span, sizeof *span) == 0)
       return (int32_t)i;
@@ -719,6 +756,8 @@ GrammarIr *gram_build_finish(GrammarBuilder *b, char err[OSMOS_ERR])
     snprintf(err, OSMOS_ERR, "%s", b->err[0] ? b->err : "grammar: build failed");
     return NULL;
   }
+  if (b->mode == GRAM_MODE_CFG && b->root_rule < 0)
+    return osmos_fail(err, "grammar: root rule not set"), NULL;
   GrammarIr *ir = calloc(1, sizeof *ir);
   if (!ir)
     return osmos_fail(err, "grammar: out of memory"), NULL;

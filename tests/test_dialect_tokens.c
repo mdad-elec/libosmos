@@ -348,6 +348,97 @@ static void call_edges(const Family *f, const Dialect *d, const Tokenizer *tok)
   if (!strcmp(f->name, "mistral5") || !strcmp(f->name, "inkling2"))
     expect(f, "thinking, where it is off", !takes(tok, ir, f->head) && !walk(tok, ir, none.p, false), none.p);
   grammar_ir_destroy(ir), json_free(tools);
+
+  /* Inkling2 tool_choice=none rejects <|message_model|>f immediately (no prefix trap) while taking text */
+  if (!strcmp(f->name, "inkling2"))
+  {
+    tools = tools_of(STR_X);
+    ir = grammar_of(f, d, tok, tools, TC_NONE);
+    VocabTrie *vt = vocab_trie_create(tok, err);
+    GrammarState *st = grammar_state_create(ir, err);
+    assert(vt && st);
+    int32_t ids[64];
+    const char *trap = "<|message_model|>f";
+    const int64_t n = tokenizer_encode(tok, trap, strlen(trap), true, ids, N_OF(ids));
+    assert(n == 2);
+    expect(f, "none: <|message_model|> allowed", grammar_state_accept(st, vt, ids[0]), trap);
+    expect(f, "none: tool name rejected right after <|message_model|>", !grammar_state_allows_token(st, vt, ids[1]), trap);
+    grammar_state_destroy(st), vocab_trie_destroy(vt);
+    Out ok_txt = {0};
+    put_s(&ok_txt, f->head), put_s(&ok_txt, f->text);
+    expect(f, "none: thinking + text block", takes(tok, ir, ok_txt.p), ok_txt.p);
+    grammar_ir_destroy(ir), json_free(tools);
+  }
+
+  /* strict parameter name containing '<' refused on all XML/tag families; parameters: false refused on all families;
+     parameters: null accepted on all families */
+  const bool is_json_args = !strcmp(f->name, "mistral5") || !strcmp(f->name, "inkling2");
+  if (!is_json_args)
+  {
+    tools = tools_of("{\"type\":\"object\",\"properties\":{\"a<b\":{\"type\":\"string\"}},\"required\":[\"a<b\"]}");
+    const DialectConstraint dc = {.tool_choice = TC_REQUIRED, .tools = tools, .prompt_opened_think = f->opened};
+    ir = dialect_grammar_build(d, tok, &dc, err);
+    expect(f, "param name with '<' refused", ir == NULL, err);
+    grammar_ir_destroy(ir), json_free(tools);
+  }
+  tools = tools_of("false");
+  {
+    const DialectConstraint dc = {.tool_choice = TC_REQUIRED, .tools = tools, .prompt_opened_think = f->opened};
+    ir = dialect_grammar_build(d, tok, &dc, err);
+    expect(f, "strict parameters: false refused", ir == NULL, err);
+    grammar_ir_destroy(ir), json_free(tools);
+  }
+  tools = tools_of("null");
+  {
+    const DialectConstraint dc = {.tool_choice = TC_REQUIRED, .tools = tools, .prompt_opened_think = f->opened};
+    ir = dialect_grammar_build(d, tok, &dc, err);
+    expect(f, "strict parameters: null accepted", ir != NULL, err);
+    grammar_ir_destroy(ir), json_free(tools);
+  }
+  /* format: uri succeeds across all 8 families (including CDATA + XML) */
+  tools = tools_of("{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"string\",\"format\":\"uri\"}},\"required\":[\"x\"]}");
+  ir = grammar_of(f, d, tok, tools, TC_REQUIRED);
+  Out uri_call = {0};
+  put_s(&uri_call, f->head), put_s(&uri_call, f->open);
+  if (!strcmp(f->name, "mc5"))
+    put_s(&uri_call, "<param name=\"x\"><![CDATA[https://example.com/?a=1&b=2]]></param>");
+  else
+    put_arg(&uri_call, f, "https://example.com/?a=1&b=2", true);
+  put_s(&uri_call, f->close);
+  expect(f, "format: uri accepted and parsed", run(d, tok, ir, tools, uri_call.p, false).calls == 1, uri_call.p);
+  grammar_ir_destroy(ir), json_free(tools);
+
+  /* Muse: other_name excludes '&' AND namespace member outer strict: true is honored */
+  if (!strcmp(f->name, "muse"))
+  {
+    tools = tools_of("{\"type\":\"object\",\"properties\":{},\"additionalProperties\":true}");
+    ir = grammar_of(f, d, tok, tools, TC_REQUIRED);
+    Out bad_amp = {0};
+    put_s(&bad_amp, f->head), put_s(&bad_amp, f->open);
+    put_s(&bad_amp, "<atem:parameter name=\"a&apos;b\">ok</atem:parameter>\n"), put_s(&bad_amp, f->close);
+    expect(f, "muse other_name rejects '&'", !takes(tok, ir, bad_amp.p), bad_amp.p);
+    grammar_ir_destroy(ir), json_free(tools);
+
+    const char *ns_json =
+        "[{\"type\":\"namespace\",\"name\":\"ns\",\"tools\":[{\"type\":\"function\",\"strict\":true,"
+        "\"function\":{\"name\":\"f\",\"parameters\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"integer\"}},"
+        "\"required\":[\"x\"],\"additionalProperties\":false}}}]}]";
+    tools = json_parse(ns_json, strlen(ns_json), err);
+    assert(tools);
+    const DialectConstraint ns_dc = {.tool_choice = TC_AUTO, .tools = tools};
+    expect(f, "muse namespace outer strict active", dialect_constraint_active(&ns_dc), ns_json);
+    ir = dialect_grammar_build(d, tok, &ns_dc, err);
+    assert(ir);
+    const char *bad_ns =
+        " to=ns.f<|message|><atem:function_calls>\n<atem:invoke name=\"ns.f\">\n"
+        "<atem:parameter name=\"x\">notanint</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
+    const char *ok_ns =
+        " to=ns.f<|message|><atem:function_calls>\n<atem:invoke name=\"ns.f\">\n"
+        "<atem:parameter name=\"x\">42</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
+    expect(f, "muse namespace outer strict rejects non-int", !takes(tok, ir, bad_ns), bad_ns);
+    expect(f, "muse namespace outer strict accepts int", takes(tok, ir, ok_ns), ok_ns);
+    grammar_ir_destroy(ir), json_free(tools);
+  }
 }
 
 int main(void)

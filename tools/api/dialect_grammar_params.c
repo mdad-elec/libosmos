@@ -32,6 +32,8 @@ static int32_t other_name(Params *ps)
   gram_class_set_range(&c, 0x21u, 0x7Eu);
   for (const char *p = "<>\"="; *p; p++)
     gram_class_clr(&c, (unsigned char)*p);
+  for (const char *p = ps->fmt->no_name; p && *p; p++)
+    gram_class_clr(&c, (unsigned char)*p);
   SchemaKey *keys = calloc(ps->n + 1u, sizeof *keys);
   if (!keys)
     return gram_build_fail(ps->bc->b, "grammar: out of memory"), -1;
@@ -183,7 +185,7 @@ static bool read_params(Params *ps, const Json *flat, const char *tool)
 int32_t dg_params(BuildCtx *bc, const DgParamFmt *fmt, const ToolSpec *tool)
 {
   Params ps = {.bc = bc, .fmt = fmt};
-  if (!tool->strict || !tool->params || tool->params->type != JSON_OBJECT)
+  if (!tool->strict || !tool->params || tool->params->type == JSON_NULL || tool->params->type == JSON_TRUE)
   {
     if (bc->r_any_params < 0)
       bc->r_any_params = param_chain(&ps, true, NULL);

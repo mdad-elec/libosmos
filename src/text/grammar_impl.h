@@ -188,6 +188,7 @@ enum
   GRAM_DFA_DEAD = -2,
   GRAM_DFA_FULL = -3,
   GRAM_DFA_OOM = -4,
+  GRAM_DFA_OVERFLOW = -5,
 };
 
 struct GramMaskCache

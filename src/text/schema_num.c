@@ -2,7 +2,6 @@
 #include "schema_impl.h"
 
 #include <math.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -67,6 +66,39 @@ static int cmp_bound(const Bound *a, const Bound *b)
   return a->neg ? -c : c;
 }
 
+/* j (a JSON number) as a decimal Bound, exact to shortest IEEE-754 round-trip for floats */
+static bool read_num(SchemaCtx *ctx, const char *kw, const Json *j, Bound *out)
+{
+  if (j->type != JSON_INT && j->type != JSON_FLOAT)
+    return schema_fail(ctx, "schema: '%s' must be a number", kw), false;
+  if (j->type == JSON_INT)
+  {
+    if (!read_decimal(j->s, out))
+      return schema_fail(ctx, "schema: '%s' is out of the supported range", kw), false;
+    return true;
+  }
+  if (!isfinite(j->f))
+    return schema_fail(ctx, "schema: '%s' is out of the supported range", kw), false;
+  JsonBuf jb = {0};
+  json_dump(&jb, j);
+  if (jb.oom || !jb.p)
+    return free(jb.p), schema_fail(ctx, "schema: out of memory"), false;
+  const bool ok = read_decimal(jb.p, out);
+  free(jb.p);
+  if (!ok)
+    return schema_fail(ctx, "schema: '%s' is out of the supported range", kw), false;
+  return true;
+}
+
+bool schema_cmp_num(SchemaCtx *ctx, const char *kw, const Json *a, const Json *b, int *out)
+{
+  Bound ba = {0}, bb = {0};
+  if (!read_num(ctx, kw, a, &ba) || !read_num(ctx, kw, b, &bb))
+    return false;
+  *out = cmp_bound(&ba, &bb);
+  return true;
+}
+
 /* schema's end on one side (side 1: lower, -1: upper), the tighter of kw and its exclusive form */
 static bool read_bound(SchemaCtx *ctx, const Json *schema, const char *kw, const char *excl_kw, int side, Bound *out)
 {
@@ -77,14 +109,9 @@ static bool read_bound(SchemaCtx *ctx, const Json *schema, const char *kw, const
     const Json *j = json_get(schema, k);
     if (!j)
       continue;
-    if (j->type != JSON_INT && j->type != JSON_FLOAT)
-      return schema_fail(ctx, "schema: '%s' must be a number", k), false;
-    char text[64];
-    if (j->type == JSON_FLOAT)
-      snprintf(text, sizeof text, "%.15g", j->f);
     Bound b = {.excl = excl};
-    if ((j->type == JSON_FLOAT && !isfinite(j->f)) || !read_decimal(j->type == JSON_INT ? j->s : text, &b))
-      return schema_fail(ctx, "schema: '%s' is out of the supported range", k), false;
+    if (!read_num(ctx, k, j, &b))
+      return false;
     if (out->none || cmp_bound(&b, out) * side >= 0)
       *out = b;
   }

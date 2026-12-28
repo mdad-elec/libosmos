@@ -13,7 +13,7 @@ bool grammar_state_reset(GrammarState *st)
   st->triggered = (st->ir->trig_kind == GRAM_TRIG_IMMEDIATE);
   gram_ss_clear(&st->cur);
   if (st->triggered && st->ir->mode == GRAM_MODE_CFG)
-    return gram_ss_init_root(st->ir, &st->cur);
+    return gram_ss_init_root(st->ir, &st->cur) && !st->cur.overflowed;
   gram_ss_rehash(&st->cur);
   return true;
 }
@@ -29,8 +29,9 @@ GrammarState *grammar_state_create(const GrammarIr *ir, char err[OSMOS_ERR])
   st->ir = ir;
   if (!grammar_state_reset(st))
   {
+    const bool ovf = st->cur.overflowed;
     grammar_state_destroy(st);
-    return osmos_fail(err, "grammar: out of memory"), NULL;
+    return osmos_fail(err, "%s", ovf ? "grammar: stack limit exceeded" : "grammar: out of memory"), NULL;
   }
   return st;
 }
@@ -78,7 +79,7 @@ bool grammar_state_can_stop(const GrammarState *st)
     return !st->ir->trig_ban_stops;
   if (st->ir->mode == GRAM_MODE_BAN)
     return true;
-  return st->cur.can_stop;
+  return !st->cur.overflowed && st->cur.can_stop;
 }
 
 bool grammar_state_triggered(const GrammarState *st) { return st && st->triggered; }
@@ -172,7 +173,7 @@ bool grammar_state_accept(GrammarState *st, const VocabTrie *vt, int32_t token_i
     {
       if (ir->mode == GRAM_MODE_CFG)
       {
-        if (!gram_ss_init_root(ir, &st->scratch))
+        if (!gram_ss_init_root(ir, &st->scratch) || st->scratch.overflowed)
           return false;
         GramStackSet sw = st->cur;
         st->cur = st->scratch;
@@ -209,6 +210,8 @@ bool grammar_state_accept(GrammarState *st, const VocabTrie *vt, int32_t token_i
   }
 
   /* GRAM_MODE_CFG */
+  if (st->cur.overflowed)
+    return false;
   GramStackSet next_tok = {0};
   if (!gram_ss_step_tok(ir, &st->cur, token_id, &next_tok))
     return gram_ss_free(&next_tok), false;
@@ -222,12 +225,13 @@ bool grammar_state_accept(GrammarState *st, const VocabTrie *vt, int32_t token_i
     const size_t blen = vt->piece_len[token_id];
     if (!cfg_step_bytes(ir, &st->cur, bytes, blen, &st->scratch))
       return gram_ss_free(&next_tok), false;
+    overflowed |= st->scratch.overflowed;
     if (st->scratch.n_stacks > 0 || st->scratch.can_stop)
     {
       if (!gram_ss_merge(&next_tok, &st->scratch))
         return gram_ss_free(&next_tok), false;
       accepted = true;
-      overflowed = next_tok.overflowed;
+      overflowed |= next_tok.overflowed;
     }
   }
   if (overflowed)
@@ -273,6 +277,8 @@ bool grammar_state_allows_token(const GrammarState *st, const VocabTrie *vt, int
     return ban_step_bytes(ir, next_kmp, vt->piece_bytes + vt->piece_off[token_id], vt->piece_len[token_id]);
   }
 
+  if (st->cur.overflowed)
+    return false;
   if (st->cur.can_stop && gram_ir_is_stop(ir, token_id))
     return true;
 
@@ -320,6 +326,8 @@ bool grammar_state_accept_bytes(GrammarState *st, const char *bytes, size_t len)
     memcpy(st->ban_kmp, next_kmp, ir->n_forbids);
     return true;
   }
+  if (st->cur.overflowed)
+    return false;
   if (len == 0)
     return true;
   if (!cfg_step_bytes(ir, &st->cur, (const uint8_t *)bytes, len, &st->scratch))

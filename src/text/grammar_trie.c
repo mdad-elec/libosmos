@@ -268,22 +268,24 @@ VocabTrie *vocab_trie_create_raw(int32_t vocab, const char *const *pieces, const
   if (vocab <= 0 || !pieces || !lens || !is_special)
     return osmos_fail(err, "vocab_trie: invalid arguments"), NULL;
 
-  VocabTrie *vt = calloc(1, sizeof *vt);
-  if (!vt)
-    return osmos_fail(err, "vocab_trie: out of memory"), NULL;
-  vt->vocab = vocab;
-  vt->mask_words = ((uint32_t)vocab + 31u) / 32u;
-
   size_t total_bytes = 0;
   uint32_t n_normal = 0;
   for (int32_t i = 0; i < vocab; i++)
   {
     if (!is_special[i] && lens[i] > 0 && pieces[i])
     {
+      if (lens[i] > TOKENIZER_PIECE_MAX)
+        return osmos_fail(err, "vocab_trie: token %d piece exceeds %u bytes", i, (unsigned)TOKENIZER_PIECE_MAX), NULL;
       total_bytes += lens[i];
       n_normal++;
     }
   }
+
+  VocabTrie *vt = calloc(1, sizeof *vt);
+  if (!vt)
+    return osmos_fail(err, "vocab_trie: out of memory"), NULL;
+  vt->vocab = vocab;
+  vt->mask_words = ((uint32_t)vocab + 31u) / 32u;
 
   vt->is_special = calloc((size_t)vocab, 1);
   vt->piece_off = calloc((size_t)vocab, sizeof *vt->piece_off);

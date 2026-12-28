@@ -357,8 +357,6 @@ Json *schema_json_type_of_mask(uint32_t mask)
   return arr;
 }
 
-static double json_num_approx(const Json *j) { return j->type == JSON_INT ? strtod(j->s, NULL) : j->f; }
-
 /* base merged with other, base freed */
 static Json *merge_into(SchemaCtx *ctx, Json *base, const Json *other, uint32_t depth)
 {
@@ -425,18 +423,9 @@ static Json *merge_values(const Json *a, const Json *b, bool both)
   return out;
 }
 
-static bool is_one_of(const char *k, const char *const *names)
-{
-  while (*names && strcmp(k, *names))
-    names++;
-  return *names != NULL;
-}
-
 /* keyword k of both schemas, as one value (NULL: ctx failed, or no memory) */
 static Json *merge_keyword(SchemaCtx *ctx, const char *k, const Json *a, const Json *b, uint32_t depth)
 {
-  static const char *const LOWER[] = {"minimum", "exclusiveMinimum", "minLength", "minItems", NULL};
-  static const char *const UPPER[] = {"maximum", "exclusiveMaximum", "maxLength", "maxItems", NULL};
   if (!strcmp(k, "type"))
   {
     uint32_t ma = 0, mb = 0;
@@ -466,13 +455,24 @@ static Json *merge_keyword(SchemaCtx *ctx, const char *k, const Json *a, const J
   }
   if (!strcmp(k, "additionalProperties") || !strcmp(k, "items"))
     return schema_merge_two(ctx, a, b, depth);
-  const bool lower = is_one_of(k, LOWER);
-  if (lower || is_one_of(k, UPPER))
+  const bool is_len = !strcmp(k, "minLength") || !strcmp(k, "maxLength");
+  const bool is_items = !strcmp(k, "minItems") || !strcmp(k, "maxItems");
+  if (is_len || is_items)
   {
-    if ((a->type != JSON_INT && a->type != JSON_FLOAT) || (b->type != JSON_INT && b->type != JSON_FLOAT))
-      return schema_fail(ctx, "schema: '%s' must be a number", k), NULL;
-    const double na = json_num_approx(a), nb = json_num_approx(b);
+    const uint32_t cap = is_len ? SCHEMA_MAX_LENGTH : SCHEMA_MAX_REPEAT;
+    uint32_t na = 0, nb = 0;
+    if (!schema_parse_nonneg_int(ctx, a, k, cap, &na) || !schema_parse_nonneg_int(ctx, b, k, cap, &nb))
+      return NULL;
+    const bool lower = k[1] == 'i';
     return schema_json_clone((lower ? nb > na : nb < na) ? b : a);
+  }
+  const bool lower = !strcmp(k, "minimum") || !strcmp(k, "exclusiveMinimum");
+  if (lower || !strcmp(k, "maximum") || !strcmp(k, "exclusiveMaximum"))
+  {
+    int cmp = 0;
+    if (!schema_cmp_num(ctx, k, a, b, &cmp))
+      return NULL;
+    return schema_json_clone((lower ? cmp < 0 : cmp > 0) ? b : a);
   }
   if ((strcmp(k, "const") && strcmp(k, "pattern") && strcmp(k, "format")) || !schema_json_equal(a, b))
     return schema_fail(ctx, "schema: different '%s' constraints in allOf are not supported", k), NULL;

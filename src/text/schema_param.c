@@ -125,6 +125,16 @@ static void add_values(ParamCtx *p, const Json *const *values, size_t n)
   free(text), free(alts);
 }
 
+static bool may_write_all(const GrammarBuilder *b, int32_t first, const char *s, size_t n)
+{
+  if (!n)
+    return false;
+  for (size_t i = 0; i < n; i++)
+    if (!gram_build_writes(b, first, (uint8_t)s[i]))
+      return false;
+  return true;
+}
+
 static void add_text(ParamCtx *p, const Json *schema)
 {
   GrammarBuilder *b = p->s->b;
@@ -143,12 +153,19 @@ static void add_text(ParamCtx *p, const Json *schema)
     /* its first rule, made before the pattern's: what follows it is the pattern's alone */
     const int32_t first = gram_build_rule(b);
     GRAM_ALT(b, first, gram_elem_rule(schema_compile_limited(p->s, &lim, true)));
-    /* bare only where nothing in it could be read as an entity or a tag */
-    const bool bare = !p->fmt->cdata || (!gram_build_writes(b, first, '&') && !gram_build_writes(b, first, '<'));
-    if (p->fmt->cdata)
+    if (!gram_build_ok(b))
+      return;
+    /* bare only where nothing in it could be read as an entity, a tag, or the parameter's close; CDATA only where it
+       cannot write ]]> */
+    const bool bare = (!p->fmt->cdata || (!gram_build_writes(b, first, '&') && !gram_build_writes(b, first, '<'))) &&
+                      !may_write_all(b, first, p->fmt->forbid, p->fmt->forbid_len);
+    const bool cdata = p->fmt->cdata && !may_write_all(b, first, CDATA_CLOSE, strlen(CDATA_CLOSE));
+    if (cdata)
       add_to(p, &p->text, true, gram_elem_rule(first));
     if (bare)
       add_to(p, &p->text, false, gram_elem_rule(first));
+    if (!cdata && !bare)
+      schema_fail(p->s, "schema: pattern could emit the text that closes its parameter");
   }
 }
 
@@ -182,7 +199,10 @@ static void add_param(ParamCtx *p, const Json *schema, uint32_t depth)
   if (!flat)
     return;
   if (flat->type == JSON_FALSE)
+  {
     schema_fail(s, "schema: false schema accepts no JSON values");
+    return;
+  }
   if (flat->type == JSON_TRUE || !flat->n) /* any value: its JSON is text too, but where the two are told apart */
   {
     add_run(p, 0, GRAM_SPAN_UNBOUNDED);
@@ -215,10 +235,26 @@ static void add_param(ParamCtx *p, const Json *schema, uint32_t depth)
   uint32_t mask = 0;
   if (!gram_build_ok(s->b) || !schema_type_mask(s, flat, &mask))
     return;
-  const uint32_t other = mask & ~(uint32_t)TY_STRING;
-  const bool text = (mask & TY_STRING) && has_value_of(flat, TY_STRING), json = other && has_value_of(flat, other);
+  const Json *cv = json_get(flat, "const");
+  if (cv && en)
+  {
+    bool in_enum = false;
+    for (size_t i = 0; i < en->n; i++)
+      in_enum |= schema_json_equal(cv, en->item[i]);
+    if (!in_enum)
+    {
+      schema_fail(s, "schema: 'const' value is not in 'enum'");
+      return;
+    }
+  }
+  const uint32_t eff = (cv || en) && !json_get(flat, "type") ? TY_ALL : mask;
+  const uint32_t other = eff & ~(uint32_t)TY_STRING;
+  const bool text = (eff & TY_STRING) && has_value_of(flat, TY_STRING), json = other && has_value_of(flat, other);
   if (!text && !json)
+  {
     schema_fail(s, "schema: no 'enum' or 'const' value matches 'type'");
+    return;
+  }
   if (text)
     add_text(p, flat);
   if (!json)
@@ -246,8 +282,9 @@ Json *schema_flatten(GrammarBuilder *b, const Json *root, const Json *schema, ch
 {
   SchemaCtx ctx;
   schema_ctx_init(&ctx, b, root);
-  Json *flat = schema_resolve_and_flatten(&ctx, schema, 0);
-  schema_ctx_end(&ctx, 0, err);
+  Json *flat = gram_build_ok(b) ? schema_resolve_and_flatten(&ctx, schema, 0) : NULL;
+  if (schema_ctx_end(&ctx, 0, err) < 0)
+    return json_free(flat), NULL;
   return flat;
 }
 

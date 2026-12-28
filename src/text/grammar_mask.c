@@ -132,7 +132,7 @@ static bool cursor_step(DfsCtx *ctx, Cursor *c, uint8_t byte, GramStackSet *own)
     const int32_t id = gram_dfa_step(ctx->dfa, ctx->ir, c->id, byte);
     if (id == GRAM_DFA_DEAD)
       return false;
-    if (id == GRAM_DFA_OOM)
+    if (id == GRAM_DFA_OOM || id == GRAM_DFA_OVERFLOW)
       return ctx->failed = true, false;
     if (id >= 0)
     {

@@ -141,12 +141,23 @@ static int32_t emit_rx(SchemaCtx *ctx, const RxNode *n, bool raw_mode, bool non_
 static size_t branch_end(const char *pat, size_t len, size_t i)
 {
   int paren = 0;
-  for (bool set = false; i < len; i++)
+  for (bool set = false, first = false; i < len; i++)
   {
     if (pat[i] == '\\')
-      i++;
-    else if (set || pat[i] == '[')
-      set = pat[i] != ']';
+      i++, first = false;
+    else if (set)
+    {
+      if (!first && pat[i] == ']')
+        set = false;
+      else
+        first = false;
+    }
+    else if (pat[i] == '[')
+    {
+      set = true, first = true;
+      if (i + 1u < len && pat[i + 1u] == '^')
+        i++;
+    }
     else if (pat[i] == '|' && !paren)
       return i;
     else
@@ -168,12 +179,7 @@ int32_t schema_compile_pattern(SchemaCtx *ctx, const char *pat, size_t len, bool
   GrammarBuilder *b = ctx->b;
   if (len > SCHEMA_MAX_REGEX_LEN)
     return schema_fail(ctx, "schema: regex pattern exceeds %u bytes", SCHEMA_MAX_REGEX_LEN), -1;
-  const int32_t any = raw_mode ? gram_build_rule(b) : schema_prim(ctx, PRIM_CHARS);
-  if (raw_mode)
-  {
-    const GramByteClass all = gram_text_any();
-    GRAM_ALT(b, any, gram_elem_utf8_star(gram_build_add_class(b, &all)));
-  }
+  int32_t any = -1;
   const int32_t root = gram_build_rule(b);
   /* each alternative has its own anchors; where one has none, any text may stand */
   for (size_t at = 0, end; at <= len && gram_build_ok(b); at = end + 1u)
@@ -190,6 +196,15 @@ int32_t schema_compile_pattern(SchemaCtx *ctx, const char *pat, size_t len, bool
     rx_mark_nullable(ast);
     const int32_t body = emit_rx(ctx, ast, raw_mode, false);
     schema_rx_free(ast);
+    if ((!start || !stop) && any < 0)
+    {
+      any = raw_mode ? gram_build_rule(b) : schema_prim(ctx, PRIM_CHARS);
+      if (raw_mode)
+      {
+        const GramByteClass all = gram_text_any();
+        GRAM_ALT(b, any, gram_elem_utf8_star(gram_build_add_class(b, &all)));
+      }
+    }
     gram_build_alt(b, root);
     if (!start)
       gram_build_put(b, root, gram_elem_rule(any));

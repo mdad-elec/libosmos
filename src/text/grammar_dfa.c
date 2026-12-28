@@ -75,9 +75,9 @@ int32_t gram_dfa_step(GramDfa *d, const GrammarIr *ir, int32_t from, uint8_t byt
   GramStackSet to = {0};
   int32_t id = GRAM_DFA_OOM;
   if (gram_ss_step_byte(ir, d->states[from], byte, &to))
-    id = to.n_stacks || to.can_stop || to.overflowed ? gram_dfa_state(d, &to) : GRAM_DFA_DEAD;
+    id = to.overflowed ? GRAM_DFA_OVERFLOW : (to.n_stacks || to.can_stop) ? gram_dfa_state(d, &to) : GRAM_DFA_DEAD;
   gram_ss_free(&to);
-  if (id >= 0 || id == GRAM_DFA_DEAD)
+  if (id >= 0 || id == GRAM_DFA_DEAD || id == GRAM_DFA_OVERFLOW)
     d->next[from][byte] = id;
   return id;
 }

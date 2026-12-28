@@ -117,6 +117,7 @@ int32_t schema_compile_object(SchemaCtx *ctx, const Json *schema);
 int32_t schema_compile_array(SchemaCtx *ctx, const Json *schema);
 
 int32_t schema_compile_number(SchemaCtx *ctx, const Json *schema, bool integer); /* schema_num.c */
+bool schema_cmp_num(SchemaCtx *ctx, const char *kw, const Json *a, const Json *b, int *out);
 
 /* schema_regex.c. raw_mode == false: matches JSON-escaped string content (WITHOUT surrounding quotes)
  * raw_mode == true:  matches raw unescaped UTF-8 string content */

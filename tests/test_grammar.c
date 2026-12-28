@@ -509,6 +509,160 @@ static void test_tco_long_list_and_validation(const VocabTrie *vt)
   assert(grammar_ir_decode_b64("AB==", 4, vocab_trie_vocab(vt), err) == NULL); /* non-zero padding bits */
 }
 
+static void test_hardening_edges(void)
+{
+  char err[OSMOS_ERR] = "";
+
+  /* 1. vocab_trie_create_raw refuses oversized normal piece (> TOKENIZER_PIECE_MAX) without stack OOB */
+  char *big = malloc(TOKENIZER_PIECE_MAX + 32u);
+  assert(big);
+  memset(big, 'a', TOKENIZER_PIECE_MAX + 31u);
+  big[TOKENIZER_PIECE_MAX + 31u] = '\0';
+  const char *pieces[2] = {"a", big};
+  const uint16_t lens[2] = {1u, (uint16_t)(TOKENIZER_PIECE_MAX + 1u)};
+  const uint8_t spec[2] = {0, 0};
+  assert(vocab_trie_create_raw(2, pieces, lens, spec, err) == NULL);
+  assert(strstr(err, "exceeds") != NULL);
+  free(big);
+
+  /* 2. grammar_ir_validate rejects > GRAM_MAX_STACKS open choices at root */
+  GrammarBuilder *b = gram_build_create();
+  assert(b);
+  const int32_t root = gram_build_rule(b);
+  for (uint32_t i = 0; i < GRAM_MAX_STACKS + 1u; i++)
+  {
+    char lit[16];
+    snprintf(lit, sizeof lit, "c%u", i);
+    GRAM_ALT(b, root, gram_build_text(b, lit));
+  }
+  assert(gram_build_set_mode(b, GRAM_MODE_CFG, root));
+  assert(gram_build_finish(b, err) == NULL);
+  assert(strstr(err, "choices open") != NULL);
+  gram_build_destroy(b);
+
+  /* 3. grammar_ir_validate rejects GRAM_CLASS_JSON_ESC on GRAM_UTF8_STAR and GRAM_UTF8_CHAR */
+  for (int k = 0; k < 2; k++)
+  {
+    b = gram_build_create();
+    assert(b);
+    const int32_t r = gram_build_rule(b);
+    GramByteClass c = gram_text_any();
+    gram_class_set(&c, GRAM_CLASS_JSON_ESC);
+    const int32_t cid = gram_build_add_class(b, &c);
+    GRAM_ALT(b, r, k ? gram_elem_utf8_char(cid) : gram_elem_utf8_star(cid));
+    assert(gram_build_set_mode(b, GRAM_MODE_CFG, r));
+    assert(gram_build_finish(b, err) == NULL);
+    assert(strstr(err, "spans only") != NULL);
+    gram_build_destroy(b);
+  }
+
+  /* 4. gram_build_finish rejects CFG mode with unset root_rule */
+  b = gram_build_create();
+  assert(b);
+  (void)gram_build_rule(b);
+  assert(gram_build_finish(b, err) == NULL);
+  assert(strstr(err, "root rule") != NULL);
+  gram_build_destroy(b);
+
+  /* 5. GramDfa / runtime stack overflow: exact 256 stacks ("ax") vs 257 overflowed stacks ("bx") whose first 256
+     stacks are bit-for-bit identical (static open <= 17 everywhere, overflows at runtime on "bx") */
+  b = gram_build_create();
+  assert(b);
+  const int32_t r0 = gram_build_rule(b);
+  const int32_t r16_tail = gram_build_rule(b);
+  const int32_t r16_mid = gram_build_rule(b);
+  const int32_t r17_mid = gram_build_rule(b);
+  const int32_t extra_leaf = gram_build_rule(b);
+  GRAM_ALT(b, extra_leaf, gram_build_text(b, "y"));
+  for (uint32_t i = 0; i < 16u; i++)
+  {
+    const int32_t leaf = gram_build_rule(b);
+    GRAM_ALT(b, leaf, gram_build_text(b, "y"));
+    GRAM_ALT(b, r16_tail, gram_elem_rule(leaf));
+  }
+  for (uint32_t i = 0; i < 16u; i++)
+  {
+    const int32_t w = gram_build_rule(b);
+    GRAM_ALT(b, w, gram_build_text(b, "x"), gram_elem_rule(r16_tail), gram_build_text(b, "z"));
+    GRAM_ALT(b, r16_mid, gram_elem_rule(w));
+    GRAM_ALT(b, r17_mid, gram_elem_rule(w));
+  }
+  /* 17th branch on r17_mid adds 1 more stack after "x" -> 16*16 + 1 = 257 stacks (overflowed!) */
+  const int32_t w17 = gram_build_rule(b);
+  GRAM_ALT(b, w17, gram_build_text(b, "x"), gram_elem_rule(extra_leaf), gram_build_text(b, "z"));
+  GRAM_ALT(b, r17_mid, gram_elem_rule(w17));
+  GRAM_ALT(b, r0, gram_build_text(b, "a"), gram_elem_rule(r16_mid));
+  GRAM_ALT(b, r0, gram_build_text(b, "b"), gram_elem_rule(r17_mid));
+  assert(gram_build_set_mode(b, GRAM_MODE_CFG, r0));
+  assert(gram_build_add_stop(b, 0));
+  GrammarIr *ir = gram_build_finish(b, err);
+  gram_build_destroy(b);
+  assert(ir);
+
+  const char *vp[] = {"<eos>", "a", "b", "x", "y", "z", "ax", "bx"};
+  const uint16_t vl[] = {5, 1, 1, 1, 1, 1, 2, 2};
+  const uint8_t vs[] = {1, 0, 0, 0, 0, 0, 0, 0};
+  VocabTrie *vt = vocab_trie_create_raw(8, vp, vl, vs, err);
+  assert(vt);
+  GrammarState *st = grammar_state_create(ir, err);
+  assert(st);
+  /* "a" -> "x" produces 256 exact stacks (not overflowed): must allow "y" -> "z" and stop */
+  assert(grammar_state_accept(st, vt, 1));
+  assert(grammar_state_allows_token(st, vt, 3));
+  assert(grammar_state_accept(st, vt, 3));
+  assert(grammar_state_allows_token(st, vt, 4));
+  assert(grammar_state_accept(st, vt, 4));
+  assert(grammar_state_accept(st, vt, 5));
+  assert(grammar_state_can_stop(st));
+  /* "b" -> "x" produces 257 stacks (overflowed, same first 256): BOTH accept/allows_token and DFA mask fail closed */
+  assert(grammar_state_reset(st));
+  assert(grammar_state_accept(st, vt, 2));
+  assert(!grammar_state_allows_token(st, vt, 3));
+  assert(!grammar_state_accept_bytes(st, "x", 1));
+  assert(grammar_state_reset(st));
+  assert(grammar_state_accept(st, vt, 2));
+  uint32_t mask[1] = {0}, n_ok = 0;
+  /* mask steps into 'x' -> hits GRAM_DFA_OVERFLOW (never collides with cached 256-stack DFA state!) */
+  assert(!grammar_state_mask(st, vt, 8, mask, NULL, &n_ok, NULL));
+  grammar_state_destroy(st), vocab_trie_destroy(vt), grammar_ir_destroy(ir);
+
+  /* 6. gram_ss_plain_room: span at GRAM_MAX_DEPTH-1 whose exit drops at GRAM_MAX_DEPTH must match allows_token */
+  b = gram_build_create();
+  assert(b);
+  const int32_t sp_r = gram_build_rule(b);
+  GramByteClass any_a;
+  gram_class_clear(&any_a);
+  gram_class_set(&any_a, 'a');
+  const GramSpan sp = {.cls = (uint32_t)gram_build_add_class(b, &any_a), .forbid = -1, .min = 0, .max = GRAM_SPAN_UNBOUNDED};
+  const int32_t tail_r = gram_build_rule(b);
+  GRAM_ALT(b, tail_r, gram_build_text(b, "z"));
+  GRAM_ALT(b, sp_r, gram_elem_span(gram_build_add_span(b, &sp)), gram_elem_rule(tail_r));
+  int32_t cur = sp_r;
+  /* Wrap sp_r in GRAM_MAX_DEPTH - 1 wrapper rules so sp_r sits at depth GRAM_MAX_DEPTH - 1; pushing tail_r hits
+     GRAM_MAX_DEPTH and is dropped (can_stop == false, n_stacks == 0) */
+  for (uint32_t d = 0; d < GRAM_MAX_DEPTH - 1u; d++)
+  {
+    const int32_t w = gram_build_rule(b);
+    GRAM_ALT(b, w, gram_elem_rule(cur));
+    cur = w;
+  }
+  assert(gram_build_set_mode(b, GRAM_MODE_CFG, cur));
+  assert(gram_build_add_stop(b, 0));
+  ir = gram_build_finish(b, err);
+  gram_build_destroy(b);
+  assert(ir);
+  const char *dp[] = {"<eos>", "a", "aa", "az", "z"};
+  const uint16_t dl[] = {5, 1, 2, 2, 1};
+  const uint8_t ds[] = {1, 0, 0, 0, 0};
+  vt = vocab_trie_create_raw(5, dp, dl, ds, err);
+  assert(vt);
+  st = grammar_state_create(ir, err);
+  assert(st);
+  /* Every token's mask bit MUST match grammar_state_allows_token (no false fast-accept on "a" or "aa") */
+  assert_mask_matches_oracle(st, vt, 5, NULL);
+  grammar_state_destroy(st), vocab_trie_destroy(vt), grammar_ir_destroy(ir);
+}
+
 int main(void)
 {
   VocabTrie *vt = make_test_vocab();
@@ -517,6 +671,7 @@ int main(void)
   test_trigger_and_until_tok_and_ban_mode(vt);
   test_span_counts();
   test_tco_long_list_and_validation(vt);
+  test_hardening_edges();
   vocab_trie_destroy(vt);
   printf("test_grammar: OK\n");
   return 0;

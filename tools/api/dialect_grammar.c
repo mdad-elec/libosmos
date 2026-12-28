@@ -95,8 +95,8 @@ static bool extract_tools(const Json *tools, FamilyKind fam, ToolList *out, char
       const Json *ns = json_get(t, "name"), *sub = json_get(t, "tools");
       for (size_t k = 0; ok && ns && ns->type == JSON_STRING && sub && sub->type == JSON_ARRAY && k < sub->n; k++)
       {
-        const Json *fn = chat_fn_obj(sub->item[k]);
-        ok = add_tool(out, fn, ns, ".", json_get(fn, "strict"));
+        const Json *fn = chat_fn_obj(sub->item[k]), *strict = json_get(fn, "strict");
+        ok = add_tool(out, fn, ns, ".", strict ? strict : json_get(sub->item[k], "strict"));
       }
       continue;
     }
@@ -199,6 +199,8 @@ void dg_text(BuildCtx *bc, int32_t to, const char *text)
 static int64_t tag_ids(const BuildCtx *bc, const char *tag, int32_t ids[DG_TAG_MAX])
 {
   const int64_t n = dg_tag_has_special(bc, tag) ? tokenizer_encode(bc->tok, tag, strlen(tag), true, ids, DG_TAG_MAX) : 0;
+  if (n < 0)
+    return gram_build_fail(bc->b, "grammar: out of memory"), 0;
   if (n <= DG_TAG_MAX)
     return n;
   gram_build_fail(bc->b, "grammar: more than %d tokens in the tag '%s'", DG_TAG_MAX, tag);
@@ -471,10 +473,10 @@ GrammarIr *dialect_grammar_build(const Dialect *d, const Tokenizer *tok, const D
   {
     BuildCtx bc = {.d = d, .tok = tok, .b = b, .fam = fam, .err = err, .r_ws = gram_build_ws(b), .r_any_params = -1};
     add_stops(&bc);
-    if (c->tool_choice == TC_NONE && c->rf_kind == RF_NONE && fam != FAM_MUSE)
+    if (c->tool_choice == TC_NONE && c->rf_kind == RF_NONE && fam != FAM_MUSE && fam != FAM_INK2)
     {
-      /* written freely, but for what the dialect says opens a call or its parse refuses. Muse's calls are messages to a
-         tool: its grammar has none */
+      /* written freely, but for what the dialect says opens a call or its parse refuses. Muse and Inkling2 name the
+         tool before the call opener: their grammar has no calls */
       gram_build_set_mode(b, GRAM_MODE_BAN, 0);
       set_trigger(&bc, c, false);
       ban_calls(&bc);

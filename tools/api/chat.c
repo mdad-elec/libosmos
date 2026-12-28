@@ -228,14 +228,27 @@ size_t reply_reasoning_tokens(const Answer *s, const Request *rq)
   return rtoks;
 }
 
-/* dc's grammar. a response_format schema it can't hold, not asked to be strict, that the prompt says to the model: JSON
-   of the schema's type instead, and said in the log. any other is refused: nothing would tell the client */
-static GrammarIr *constraint_grammar(const Api *a, const Request *rq, DialectConstraint dc, bool count_only,
-                                     char err[OSMOS_ERR])
+static char *encode_constraint(const Api *a, const DialectConstraint *dc, uint64_t *hash_out, size_t *len_out,
+                               char err[OSMOS_ERR])
 {
-  GrammarIr *ir = dialect_grammar_build(a->d, a->tok, &dc, err);
-  if (ir || dc.rf_kind != RF_JSON_SCHEMA || rq->rf_strict || !a->d->has_format || strstr(err, "out of memory"))
-    return ir;
+  GrammarIr *ir = dialect_grammar_build(a->d, a->tok, dc, err);
+  if (!ir)
+    return NULL;
+  *hash_out = grammar_ir_hash(ir);
+  char *b64 = grammar_ir_encode_b64(ir, len_out, err);
+  grammar_ir_destroy(ir);
+  return b64;
+}
+
+/* dc's encoded grammar. a response_format schema it can't hold (including over the wire cap), not asked to be strict,
+   that the prompt says to the model: JSON of the schema's type instead, and said in the log. any other is refused:
+   nothing would tell the client */
+static char *constraint_grammar(const Api *a, const Request *rq, DialectConstraint dc, bool count_only,
+                                uint64_t *hash_out, size_t *len_out, char err[OSMOS_ERR])
+{
+  char *b64 = encode_constraint(a, &dc, hash_out, len_out, err);
+  if (b64 || dc.rf_kind != RF_JSON_SCHEMA || rq->rf_strict || !a->d->has_format || strstr(err, "out of memory"))
+    return b64;
   char why[OSMOS_ERR];
   snprintf(why, sizeof why, "%s", err);
   Json *type = (Json *)json_get(dc.rf_schema, "type");
@@ -243,10 +256,10 @@ static GrammarIr *constraint_grammar(const Api *a, const Request *rq, DialectCon
   size_t klen = 4;
   const Json loose = {.type = JSON_OBJECT, .item = &type, .key = &key, .klen = &klen, .n = type ? 1 : 0};
   dc.rf_schema = &loose;
-  ir = dialect_grammar_build(a->d, a->tok, &dc, err);
-  if (ir && !count_only)
+  b64 = encode_constraint(a, &dc, hash_out, len_out, err);
+  if (b64 && !count_only)
     fprintf(stderr, "osmos-api: a response_format not held (not strict: JSON only): %s\n", why);
-  return ir;
+  return b64;
 }
 
 ChatPrepErr chat_prepare(Api *a, int client_fd, Request *rq, bool count_only, Run **run_out, size_t *n_out,
@@ -316,24 +329,9 @@ ChatPrepErr chat_prepare(Api *a, int client_fd, Request *rq, bool count_only, Ru
     };
     if (dialect_constraint_active(&dc))
     {
-      GrammarIr *ir = constraint_grammar(a, rq, dc, count_only, err);
-      if (!ir)
-      {
-        free(ids), ids = NULL;
-        if (strstr(err, "out of memory"))
-          gram_oom = true;
-      }
-      else
-      {
-        gram_hash = grammar_ir_hash(ir);
-        if (!count_only)
-        {
-          gram_b64 = grammar_ir_encode_b64(ir, &gram_b64_len, err);
-          if (!gram_b64)
-            free(ids), ids = NULL, gram_oom = strstr(err, "out of memory") != NULL;
-        }
-        grammar_ir_destroy(ir);
-      }
+      gram_b64 = constraint_grammar(a, rq, dc, count_only, &gram_hash, &gram_b64_len, err);
+      if (!gram_b64)
+        free(ids), ids = NULL, gram_oom = strstr(err, "out of memory") != NULL;
     }
   }
   Run *pre = NULL;

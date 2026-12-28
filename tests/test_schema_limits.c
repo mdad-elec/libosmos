@@ -325,6 +325,17 @@ static void test_edges(void)
       {"{\"type\":\"string\",\"pattern\":\"^a\\\\$\"}", {"\"a$\"", "\"a$b\""}, {"\"a\"", "\"a\\\\\""}},
       {"{\"type\":\"string\",\"pattern\":\"^(a?b?)+$\"}", {"\"\"", "\"ab\"", "\"abba\""}, {"\"c\""}},
       {"{\"type\":\"string\",\"pattern\":\"^(a?b?c?){2}$\"}", {"\"\"", "\"abcabc\"", "\"ca\""}, {"\"cba\""}},
+      /* leading ']' inside character class before '|' */
+      {"{\"type\":\"string\",\"pattern\":\"^[]|a]$\"}", {"\"]\"", "\"|\"", "\"a\""}, {"\"b\"", "\"\"\""}},
+      {"{\"type\":\"string\",\"pattern\":\"^[^]|a]$\"}", {"\"b\"", "\"z\""}, {"\"]\"", "\"|\"", "\"a\""}},
+      /* 16-17 digit float bounds (exact IEEE-754 shortest round-trip, not %.15g truncated) */
+      {"{\"type\":\"number\",\"minimum\":1000000000000001.0,\"maximum\":1000000000000002.0}",
+       {"1000000000000001", "1000000000000002"}, {"1000000000000000", "1000000000000003"}},
+      {"{\"type\":\"number\",\"minimum\":1.0000000000000002,\"maximum\":1.0000000000000004}",
+       {"1.0000000000000002", "1.0000000000000003", "1.0000000000000004"}, {"1.0", "1.0000000000000001", "1.0000000000000005"}},
+      /* allOf exact decimal merge above 2^53 (double loses 1 ULP here) */
+      {"{\"allOf\":[{\"type\":\"integer\",\"minimum\":9007199254740992},{\"minimum\":9007199254740993}]}",
+       {"9007199254740993", "9007199254740994"}, {"9007199254740992", "9007199254740991"}},
   };
   for (size_t i = 0; i < N_OF(T); i++)
     for (int k = 0; k < 4; k++)
@@ -334,11 +345,107 @@ static void test_edges(void)
       if (T[i].out[k])
         check(T[i].schema, T[i].out[k], false);
     }
+
+  /* allOf rejects invalid minLength/minItems even when the other branch is tighter */
+  char err[OSMOS_ERR] = "";
+  assert(!compile("{\"allOf\":[{\"type\":\"string\",\"minLength\":-5},{\"minLength\":2}]}", err) && strstr(err, "minLength"));
+  assert(!compile("{\"allOf\":[{\"type\":\"array\",\"minItems\":1.5},{\"minItems\":2}]}", err) && strstr(err, "minItems"));
+  assert(!compile("{\"allOf\":[{\"type\":\"string\",\"maxLength\":70000},{\"maxLength\":10}]}", err) && strstr(err, "maxLength"));
+}
+
+static Json *parse_j(const char *src)
+{
+  char err[OSMOS_ERR] = "";
+  Json *j = json_parse(src, strlen(src), err);
+  if (!j)
+    fprintf(stderr, "parse_j: %s: %s\n", err, src);
+  assert(j);
+  return j;
+}
+
+static void test_param_edges(void)
+{
+  char err[OSMOS_ERR] = "";
+  const SchemaTextFmt xml = {.forbid = "</parameter>", .forbid_len = 12};
+  const SchemaTextFmt cdata = {.forbid = "</param>", .forbid_len = 8, .cdata = true};
+
+  /* 1. const + enum contradiction refused */
+  Json *s = parse_j("{\"const\":\"a\",\"enum\":[\"b\",\"c\"]}");
+  GrammarBuilder *b = gram_build_create();
+  SchemaParamRules out;
+  assert(!schema_compile_param_into(b, s, s, &xml, &out, err) && strstr(err, "const"));
+  gram_build_destroy(b), json_free(s);
+
+  /* 2. omitted type with numeric/object keyword + enum/const preserves all matching enum/const values */
+  s = parse_j("{\"minimum\":0,\"enum\":[\"none\",1]}");
+  b = gram_build_create();
+  assert(schema_compile_param_into(b, s, s, &xml, &out, err));
+  assert(out.text >= 0 && out.json >= 0);
+  gram_build_destroy(b), json_free(s);
+
+  s = parse_j("{\"properties\":{\"a\":{\"type\":\"integer\"}},\"const\":null}");
+  b = gram_build_create();
+  assert(schema_compile_param_into(b, s, s, &xml, &out, err));
+  assert(out.text < 0 && out.json >= 0);
+  gram_build_destroy(b), json_free(s);
+
+  /* 3. pattern that could emit XML closing tag or CDATA close fails closed, safe patterns and uri format pass */
+  static const char *const BAD_XML[] = {
+      "{\"type\":\"string\",\"pattern\":\"^a</parameter>b$\"}",
+      "{\"type\":\"string\",\"pattern\":\"^.*$\"}",
+      "{\"type\":\"string\",\"pattern\":\"foo\"}",
+  };
+  for (size_t i = 0; i < N_OF(BAD_XML); i++)
+  {
+    s = parse_j(BAD_XML[i]);
+    b = gram_build_create();
+    err[0] = '\0';
+    const bool ok = schema_compile_param_into(b, s, s, &xml, &out, err);
+    if (ok || !strstr(err, "close"))
+      fprintf(stderr, "BAD_XML[%zu] %s: ok=%d err='%s'\n", i, BAD_XML[i], ok, err), assert(0);
+    gram_build_destroy(b), json_free(s);
+  }
+  /* CDATA: ^a]]>b$ cannot be CDATA (writes ]]>), allowed bare (!writes & or <); ^a&]]>b$ refused */
+  s = parse_j("{\"type\":\"string\",\"pattern\":\"^a]]>b$\"}");
+  b = gram_build_create();
+  err[0] = '\0';
+  assert(schema_compile_param_into(b, s, s, &cdata, &out, err) && out.text >= 0);
+  assert(gram_build_set_mode(b, GRAM_MODE_CFG, out.text));
+  GrammarIr *ir = gram_build_finish(b, err);
+  assert(ir);
+  assert(takes(ir, "a]]>b") && !takes(ir, "<![CDATA[a]]>b]]>"));
+  grammar_ir_destroy(ir), gram_build_destroy(b), json_free(s);
+
+  s = parse_j("{\"type\":\"string\",\"pattern\":\"^a&]]>b$\"}");
+  b = gram_build_create();
+  err[0] = '\0';
+  assert(!schema_compile_param_into(b, s, s, &cdata, &out, err) && strstr(err, "close"));
+  gram_build_destroy(b), json_free(s);
+
+  /* format: uri passes on both XML and CDATA (cannot write '<' or '>') */
+  s = parse_j("{\"type\":\"string\",\"format\":\"uri\"}");
+  for (int k = 0; k < 2; k++)
+  {
+    b = gram_build_create();
+    err[0] = '\0';
+    assert(schema_compile_param_into(b, s, s, k ? &cdata : &xml, &out, err) && out.text >= 0);
+    gram_build_destroy(b);
+  }
+  json_free(s);
+
+  /* 4. schema_flatten returns NULL when builder is already failed */
+  s = parse_j("{\"type\":\"object\"}");
+  b = gram_build_create();
+  err[0] = '\0';
+  gram_build_fail(b, "pre-failed");
+  assert(schema_flatten(b, s, s, err) == NULL && strstr(err, "pre-failed"));
+  gram_build_destroy(b), json_free(s);
 }
 
 int main(void)
 {
   test_edges();
+  test_param_edges();
   test_whitespace();
   test_other_keys();
   test_merged_schemas();

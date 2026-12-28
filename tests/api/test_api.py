@@ -4165,6 +4165,11 @@ class LooseSchema:
     def wire(self):
         return [l.split()[-1] for l in self.log() if l.startswith("GRAMMAR rid=")][-1]
 
+    # builds under GRAM_MAX_ELEMS (65536) and GRAM_MAX_RULES (8192) but exceeds GRAM_MAX_IR_BYTES (768 KiB) at encode
+    WIRE_CAP = {"type": "object", "required": ["a", "b", "c", "d"], "additionalProperties": False, "properties": {
+        k: {"type": "string", "pattern": "^" + (k + "{128}") * 124 + "$"} for k in "abcd"
+    }}
+
     def falls_back(self, said):
         self.ready()
         for strict in (None, False):
@@ -4183,6 +4188,20 @@ class LooseSchema:
         r = self.loose(True)
         self.assertEqual(r.status, 400)
         self.assertIn("not", r.read().decode())
+        # wire-cap overflow in grammar_ir_encode_b64: non-strict falls back to JSON of schema.type, strict refuses 400
+        self.reply(said)
+        r = self.loose(False, self.WIRE_CAP)
+        self.assertEqual(r.status, 200, r.read())
+        r.read()
+        got_arr = self.wire()
+        self.reply(said)
+        r = self.loose(False, {"type": "object"})
+        self.assertEqual(r.status, 200, r.read())
+        r.read()
+        self.assertEqual(got_arr, self.wire())
+        r = self.loose(True, self.WIRE_CAP)
+        self.assertEqual(r.status, 400)
+        self.assertIn("bytes (at most", r.read().decode())
         # a strict tool is a promise of its own
         r = self.loose(False, tools=[{"type": "function", "function": {
             "name": "f", "strict": True, "parameters": {"type": "object", "not": {}}}}])
@@ -6421,6 +6440,16 @@ class ConstrainedApi(Served, unittest.TestCase):
         self.assertEqual(st, 200, raw)
         self.assertIn("grammar=1", self.last_gen())
         self.assertEqual(json.loads(json.loads(raw)["content"][0]["text"]), {"ok": True})
+
+        # /v1/messages/count_tokens enforces the same wire-cap check as /v1/messages
+        for path in ("/v1/messages/count_tokens", "/v1/messages"):
+            st, raw = self.post_path(path, {
+                "model": "claude-sonnet-4-6", "max_tokens": 32,
+                "output_config": {"format": {"type": "json_schema", "schema": LooseSchema.WIRE_CAP}},
+                "messages": [{"role": "user", "content": "hi"}],
+            })
+            self.assertEqual(st, 400, (path, raw))
+            self.assertIn("bytes (at most", raw.decode(), path)
 
 
 if __name__ == "__main__":

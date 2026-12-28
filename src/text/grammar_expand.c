@@ -55,7 +55,7 @@ bool gram_ss_copy(GramStackSet *dst, const GramStackSet *src)
 
 bool gram_ss_equal(const GramStackSet *a, const GramStackSet *b)
 {
-  if (a->hash != b->hash || a->can_stop != b->can_stop || a->n_stacks != b->n_stacks)
+  if (a->hash != b->hash || a->can_stop != b->can_stop || a->overflowed != b->overflowed || a->n_stacks != b->n_stacks)
     return false;
   const uint32_t nf = a->off[a->n_stacks];
   if (nf != b->off[b->n_stacks])
@@ -140,8 +140,8 @@ static bool ss_add_unique(GramStackSet *ss, const GramFrame *frames, uint32_t de
 void gram_ss_rehash(GramStackSet *ss)
 {
   uint64_t h = gram_fnv1a_init();
-  const uint8_t cs = ss->can_stop ? 1 : 0;
-  h = gram_fnv1a_update(h, &cs, 1);
+  const uint8_t flags = (uint8_t)((ss->can_stop ? 1u : 0u) | (ss->overflowed ? 2u : 0u));
+  h = gram_fnv1a_update(h, &flags, 1);
   h = gram_fnv1a_update(h, &ss->n_stacks, sizeof ss->n_stacks);
   h = gram_fnv1a_update(h, ss->off, (size_t)(ss->n_stacks + 1u) * sizeof *ss->off);
   const uint32_t nf = ss->off[ss->n_stacks];
@@ -734,7 +734,7 @@ bool gram_ss_plain_room(const GrammarIr *ir, const GramStackSet *ss, uint32_t *r
       memcpy(ws.f, f, depth * sizeof *f);
       ws.f[depth - 1u].elem++, ws.f[depth - 1u].count = 0;
       gram_ss_clear(&after);
-      ok = expand_into(ir, &ws, 1, &after) && !after.overflowed;
+      ok = expand_into(ir, &ws, 1, &after) && !after.overflowed && (after.n_stacks > 0 || after.can_stop);
       gram_ss_first_bytes(ir, &after, &first, &until, NULL);
     }
     else
