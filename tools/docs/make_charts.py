@@ -941,9 +941,9 @@ def make_blackwell_scaling(mode):
     ]
     is_int4 = ["--int4" in lb for lb in labels]
     # Best of drafted/plain per stream count (S=8=0 for S=4-only configs)
-    s1 = [294.6,  322.6,  256.5, 329.5, 271.7, 249.7, 208.4, 106.5, 114.0,  71.7,  61.9,  46.3, 31.6]
-    s4 = [781.9,  818.6,  669.8, 631.1, 547.7, 536.0, 505.1, 203.6, 172.0, 143.8, 133.7, 102.7, 94.9]
-    s8 = [1262.1, 1254.1, 1086.8, 864.1, 816.9, 795.9, 685.2, 332.7, 188.7,   0.0,   0.0,   0.0,  0.0]
+    s1 = [299.4,  326.6,  266.5, 329.5, 272.0, 249.7, 208.4, 106.5, 114.0,  71.7,  61.9,  46.3, 31.6]
+    s4 = [792.3,  810.6,  685.9, 631.1, 557.4, 536.0, 505.1, 203.6, 172.0, 143.8, 133.7, 102.7, 94.9]
+    s8 = [1276.8, 1260.4, 1111.1, 864.1, 831.5, 795.9, 685.2, 332.7, 188.7,   0.0,   0.0,   0.0,  0.0]
 
     x = np.arange(len(labels))
     w = 0.265
@@ -982,15 +982,15 @@ def make_blackwell_scaling(mode):
         "DS-1214-s Q5 (2×5090)\nDSpark S=1",
         "DS-1214-s Q5 (2×5090)\nDSpark S=4",
         "Hy4.1 180B (2×5090)\nAuto-Skip S=8",
+        "osmos35b (1×5090)\n4K Prefill",
         "Qwen4-FP8 (2×5090)\nDFlash2 S=1",
-        "Qwen4 --int4 (1×5090)\nPlain S=1",
         "Nemo Q8 (2×5090)\n4K Prefill",
     ]
-    v_before = [56.5,  51.4,  44.0,  97.7, 223.2, 182.2, 160.6, 7470.2]
-    v_after  = [106.5, 94.9,  71.7, 143.8, 324.9, 208.6, 178.1, 8245.3]
+    v_before = [56.5,  51.4,  44.0,  97.7, 223.2, 7168.0, 182.2, 7470.2]
+    v_after  = [106.5, 94.9,  71.7, 143.8, 324.9, 9953.9, 217.0, 8245.3]
     colors_r = [
         t["models"]["Hy4.1-flash"], t["models"]["DS-1214-Q2XL"], t["models"]["DS-1214-s"], t["models"]["DS-1214-s"],
-        t["models"]["Hy4.1-flash"], t["models"]["Qwen4-FP8"], t["models"]["Qwen4-FP8-int4"], t["models"]["NemoChonk-Q8"],
+        t["models"]["Hy4.1-flash"], t["models"]["osmos35b"], t["models"]["Qwen4-FP8"], t["models"]["NemoChonk-Q8"],
     ]
     speedups = [b / a for a, b in zip(v_before, v_after)]
     y2 = np.arange(len(metrics))[::-1]
@@ -1037,7 +1037,7 @@ def make_blackwell_scaling(mode):
         0.5, 0.012,
         "2× RTX 5090 (sm_120, 32 GB each) · Threadripper 7960X · 96 GB DDR5-6400 · Samsung 990 PRO · osmos v0.38.6 · 0-ULP bit-exact (drafted == plain == 1×GPU == 2×GPU)\n"
         "†Hy4.1-flash (180B INT4 + --picks): 106.5 S=1 DFly2.1, 324.9 S=8 auto-skip / 332.7 plain, 2,294 tok/s 4K PP  ·  "
-        "*Auto-hybrid AVX-512 CPU + GPU offload on RAM-spilled 768B/180B packs  ·  -111 kernel spills (443 → 332)",
+        "*Auto-hybrid AVX-512 CPU + GPU offload on RAM-spilled 768B/180B packs  ·  -250 kernel spills (443 → 193)",
         ha="center", va="bottom", fontsize=7.2, color=t["muted"], linespacing=1.35,
     )
 
