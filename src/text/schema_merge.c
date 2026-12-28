@@ -371,7 +371,7 @@ static Json *json_make_str(const char *s)
   return j;
 }
 
-static Json *json_make_type_from_mask(uint32_t mask)
+Json *schema_json_type_of_mask(uint32_t mask)
 {
   static const struct
   {
@@ -529,7 +529,7 @@ Json *schema_merge_two(SchemaCtx *ctx, const Json *a_raw, const Json *b_raw, uin
         schema_fail(ctx, "schema: contradictory 'type' constraints in allOf");
         goto fail;
       }
-      if (!schema_json_obj_set(out, "type", json_make_type_from_mask(inter)))
+      if (!schema_json_obj_set(out, "type", schema_json_type_of_mask(inter)))
         goto oom;
     }
     else if (!strcmp(k, "properties"))

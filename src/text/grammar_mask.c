@@ -41,6 +41,7 @@ void gram_mask_cache_destroy(GramMaskCache *cache)
     }
     free(cache->slots);
   }
+  gram_dfa_free(&cache->dfa);
   free(cache);
 }
 
@@ -109,81 +110,98 @@ static uint32_t mask_popcount(const uint32_t *mask, int32_t valid_vocab, int32_t
 
 /* ---- Trie-Pruned DFS for CFG mode ---- */
 
+/* where the walk stands: a state of the DFA, or (its states full) a set of the walk's own */
+typedef struct Cursor
+{
+  int32_t id;
+  const GramStackSet *own;
+} Cursor;
+
 typedef struct DfsCtx
 {
   const GrammarIr *ir;
   const VocabTrie *vt;
+  GramDfa *dfa;
   int32_t limit_vocab;
   uint32_t *allow_mask;
   uint8_t fast_skip_flags; /* 0 = no subtree skipping */
-  GramStackSet *levels;    /* levels[0..max_depth+1] */
+  GramStackSet *levels;    /* levels[d]: the own set at depth d */
   GramStackSet tmp;
-  bool oom;
+  bool failed; /* out of memory, or a set that overflowed */
 } DfsCtx;
 
-static void dfs_visit(DfsCtx *ctx, uint32_t node_idx, uint32_t depth)
+static const GramStackSet *cursor_set(const DfsCtx *ctx, Cursor c) { return c.id >= 0 ? ctx->dfa->states[c.id] : c.own; }
+
+/* the cursor after byte, its own set (when it needs one) in *own; false: dead, or ctx->failed */
+static bool cursor_step(DfsCtx *ctx, Cursor *c, uint8_t byte, GramStackSet *own)
 {
-  if (ctx->oom)
-    return;
-  const TrieNode *nd = &ctx->vt->nodes[node_idx];
-  const GramStackSet *cur = &ctx->levels[depth];
-
-  if (nd->term_n > 0)
+  if (c->id >= 0)
   {
-    const int32_t *toks = ctx->vt->term_toks + nd->term_off;
-    for (uint32_t i = 0; i < nd->term_n; i++)
-      set_bit(ctx->allow_mask, toks[i], ctx->limit_vocab);
+    const int32_t id = gram_dfa_step(ctx->dfa, ctx->ir, c->id, byte);
+    if (id == GRAM_DFA_DEAD)
+      return false;
+    if (id == GRAM_DFA_OOM)
+      return ctx->failed = true, false;
+    if (id >= 0)
+    {
+      ctx->failed |= ctx->dfa->states[id]->overflowed;
+      return c->id = id, !ctx->failed;
+    }
   }
+  if (!gram_ss_step_byte(ctx->ir, cursor_set(ctx, *c), byte, &ctx->tmp) || ctx->tmp.overflowed)
+    return ctx->failed = true, false;
+  GramStackSet sw = *own;
+  *own = ctx->tmp, ctx->tmp = sw;
+  *c = (Cursor){-1, own};
+  return own->n_stacks > 0 || own->can_stop;
+}
 
-  if (nd->n_children == 0 || cur->n_stacks == 0)
-    return;
+static void dfs_visit(DfsCtx *ctx, uint32_t node_idx, uint32_t depth, Cursor cur)
+{
+  const TrieNode *nd = &ctx->vt->nodes[node_idx];
+  for (uint32_t i = 0; i < nd->term_n; i++)
+    set_bit(ctx->allow_mask, ctx->vt->term_toks[nd->term_off + i], ctx->limit_vocab);
 
-  GramByteClass first;
-  gram_ss_first_bytes(ctx->ir, cur, &first, NULL, NULL);
-
-  GramStackSet *next = &ctx->levels[depth + 1u];
-  for (uint32_t c = 0; c < nd->n_children; c++)
+  for (uint32_t c = 0; c < nd->n_children && !ctx->failed; c++)
   {
-    const uint32_t ch_idx = nd->child_off + c;
-    const TrieNode *ch = &ctx->vt->nodes[ch_idx];
-
-    /* 1. Exact first-byte pruning */
-    if (!gram_class_has(&first, ch->first_byte))
-      continue;
-
-    /* 2. Exact fast-accept subtree pruning (all tokens in subtree already marked allowed) */
+    const TrieNode *ch = &ctx->vt->nodes[nd->child_off + c];
+    /* every token below is decided already */
     if (ctx->fast_skip_flags && !(ch->sub_flags & ctx->fast_skip_flags))
       continue;
-
-    /* 3. Advance along compressed edge bytes, aborting on first dead byte */
     const uint8_t *eb = ctx->vt->edge_bytes + ch->edge_off;
-    const uint16_t elen = ch->edge_len;
-    if (!gram_ss_step_byte(ctx->ir, cur, eb[0], next))
-    {
-      ctx->oom = true;
-      return;
-    }
-    bool alive = (next->n_stacks > 0 || next->can_stop);
-    for (uint16_t bi = 1; alive && bi < elen; bi++)
-    {
-      if (next->n_stacks == 0)
-      {
-        alive = false;
-        break;
-      }
-      if (!gram_ss_step_byte(ctx->ir, next, eb[bi], &ctx->tmp))
-      {
-        ctx->oom = true;
-        return;
-      }
-      GramStackSet sw = *next;
-      *next = ctx->tmp;
-      ctx->tmp = sw;
-      alive = (next->n_stacks > 0 || next->can_stop);
-    }
+    Cursor at = cur;
+    bool alive = true;
+    for (uint16_t b = 0; alive && b < ch->edge_len; b++)
+      alive = cursor_step(ctx, &at, eb[b], &ctx->levels[depth + 1u]);
     if (alive)
-      dfs_visit(ctx, ch_idx, depth + 1u);
+      dfs_visit(ctx, nd->child_off + c, depth + 1u, at);
   }
+}
+
+/* the tokens the walk finds from set, added to allow_mask */
+static bool walk_vocab(const GrammarIr *ir, const VocabTrie *vt, const GramStackSet *set, GramDfa *dfa,
+                       int32_t limit_vocab, uint8_t skip_flags, uint32_t *allow_mask)
+{
+  GramDfa own_dfa = {0};
+  if (!dfa)
+    dfa = &own_dfa;
+  if (dfa->ir_hash != ir->hash)
+    gram_dfa_reset(dfa, ir->hash);
+  int32_t id = gram_dfa_state(dfa, set);
+  if (id == GRAM_DFA_FULL)
+    gram_dfa_reset(dfa, ir->hash), id = gram_dfa_state(dfa, set);
+  const uint32_t n_lv = vt->max_depth + 2u;
+  GramStackSet *levels = calloc(n_lv, sizeof *levels);
+  DfsCtx ctx = {.ir = ir, .vt = vt, .dfa = dfa, .limit_vocab = limit_vocab, .allow_mask = allow_mask,
+                .fast_skip_flags = skip_flags, .levels = levels, .failed = id < 0 || !levels};
+  if (!ctx.failed)
+    dfs_visit(&ctx, 0, 0, (Cursor){id, NULL});
+  for (uint32_t i = 0; levels && i < n_lv; i++)
+    gram_ss_free(&levels[i]);
+  gram_ss_free(&ctx.tmp);
+  free(levels);
+  gram_dfa_free(&own_dfa);
+  return !ctx.failed;
 }
 
 /* ---- Trie DFS for BAN mode with forbid_strs[] ---- */
@@ -285,6 +303,8 @@ bool grammar_state_mask(const GrammarState *st, const VocabTrie *vt, int32_t mas
 
   if (out_unconstrained)
     *out_unconstrained = false;
+  if (st->cur.overflowed)
+    return false;
 
   /* 1. Trigger-wait phase */
   if (!st->triggered)
@@ -379,6 +399,9 @@ bool grammar_state_mask(const GrammarState *st, const VocabTrie *vt, int32_t mas
         fast_bs = vt->bs_no_lt, skip_flags = TF_BADUTF8 | TF_LT;
       else if (fast_kind == 3)
         fast_bs = vt->bs_json_str, skip_flags = TF_BADUTF8 | TF_CTRL | TF_QUOTE | TF_BSLASH;
+      uint32_t room = UINT32_MAX;
+      if (!fast_bs && gram_ss_plain_room(ir, &st->cur, &room))
+        fast_bs = vt->bs_plain, skip_flags = TF_ANY;
 
       if (fast_bs)
       {
@@ -387,6 +410,8 @@ bool grammar_state_mask(const GrammarState *st, const VocabTrie *vt, int32_t mas
         const uint32_t rem = (uint32_t)limit_vocab & 31u;
         if (rem && copy_words > 0)
           allow_mask[copy_words - 1u] &= (UINT32_C(1) << rem) - 1u;
+        for (uint32_t i = 0; i < vt->n_by_chars && vt->n_chars[i] > room; i++)
+          clear_bit(allow_mask, vt->by_chars[i], limit_vocab);
       }
 
       /* Direct GRAM_TOK matches */
@@ -397,33 +422,9 @@ bool grammar_state_mask(const GrammarState *st, const VocabTrie *vt, int32_t mas
         for (uint32_t i = 0; i < ir->n_stops; i++)
           set_bit(allow_mask, ir->stop_tokens[i], limit_vocab);
 
-      /* Trie-pruned DFS if any byte transition exists */
-      if ((first.bits[0] | first.bits[1] | first.bits[2] | first.bits[3]) != 0 && vt->n_nodes > 0)
-      {
-        const uint32_t n_lv = vt->max_depth + 2u;
-        GramStackSet *levels = calloc(n_lv, sizeof *levels);
-        if (!levels)
-          return false;
-        if (!gram_ss_copy(&levels[0], &st->cur))
-        {
-          free(levels);
-          return false;
-        }
-        DfsCtx ctx = {.ir = ir,
-                      .vt = vt,
-                      .limit_vocab = limit_vocab,
-                      .allow_mask = allow_mask,
-                      .fast_skip_flags = skip_flags,
-                      .levels = levels};
-        dfs_visit(&ctx, 0, 0);
-        const bool oom = ctx.oom;
-        for (uint32_t i = 0; i < n_lv; i++)
-          gram_ss_free(&levels[i]);
-        gram_ss_free(&ctx.tmp);
-        free(levels);
-        if (oom)
-          return false;
-      }
+      if ((first.bits[0] | first.bits[1] | first.bits[2] | first.bits[3]) != 0 && vt->n_nodes > 0 &&
+          !walk_vocab(ir, vt, &st->cur, cache ? &cache->dfa : NULL, limit_vocab, skip_flags, allow_mask))
+        return false;
     }
   }
 

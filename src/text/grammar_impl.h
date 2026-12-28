@@ -15,6 +15,7 @@ enum
   TF_QUOTE   = 1u << 2, /* contains '"' (0x22) */
   TF_BSLASH  = 1u << 3, /* contains '\\' (0x5C) */
   TF_LT      = 1u << 4, /* contains '<' (0x3C) */
+  TF_ANY     = 0x1Fu,
 };
 
 typedef struct GramRule
@@ -70,6 +71,9 @@ struct GrammarIr
   uint32_t n_forbids;
   GramForbid *forbids;
 
+  uint32_t n_spans;
+  GramSpan *spans;
+
   uint64_t hash; /* deterministic FNV-1a identity of IR */
 };
 
@@ -79,13 +83,15 @@ typedef struct GramFrame
   uint16_t rule;
   uint16_t alt;
   uint16_t elem;
-  uint16_t sub; /* GRAM_LIT: byte offset; GRAM_UTF8_*: utf8 state 0..7; GRAM_FORBID_STAR: (utf8<<8)|kmp */
+  uint16_t sub;   /* GRAM_LIT: byte offset; GRAM_UTF8_*: utf8 state 0..7; GRAM_FORBID_STAR, GRAM_SPAN: (text<<8)|kmp */
+  uint16_t count; /* GRAM_SPAN: characters taken (an unbounded one's up to its min) */
 } GramFrame;
 
 typedef struct GramStackSet
 {
   uint16_t n_stacks;
   bool can_stop;
+  bool overflowed; /* an alternative was dropped at a cap: the set is not exact, and nothing may be decided from it */
   uint64_t hash;
   uint32_t off[GRAM_MAX_STACKS + 1]; /* frame offsets in frames[]; off[n_stacks] == n_frames */
   GramFrame *frames;
@@ -97,7 +103,6 @@ struct GrammarState
   const GrammarIr *ir;
   bool triggered;
   uint8_t trig_pos; /* KMP/prefix progress matching ir->trig_toks */
-  bool overflowed;  /* safety flag if stack limit exceeded */
   uint8_t ban_kmp[GRAM_MAX_FORBIDS];
   GramStackSet cur;
   GramStackSet scratch; /* reusable swap target for accept_token / accept_bytes */
@@ -143,6 +148,12 @@ struct VocabTrie
   uint32_t *bs_all_utf8;    /* normal tokens with !(flags & TF_BADUTF8) */
   uint32_t *bs_no_lt;       /* normal tokens with !(flags & (TF_BADUTF8 | TF_LT)) */
   uint32_t *bs_json_str;    /* normal tokens with !(flags & (TF_BADUTF8 | TF_CTRL | TF_QUOTE | TF_BSLASH)) */
+  uint32_t *bs_plain;       /* normal tokens with no flag */
+
+  /* the plain tokens, the most characters first */
+  int32_t *by_chars;
+  uint16_t *n_chars; /* by_chars[i]'s characters */
+  uint32_t n_by_chars;
 };
 
 /* Direct-mapped exact-verified bitmask cache */
@@ -160,8 +171,28 @@ typedef struct GramCacheSlot
   bool valid;
 } GramCacheSlot;
 
+/* the stack sets a grammar reaches byte by byte, each stepped once (grammar_dfa.c) */
+typedef struct GramDfa
+{
+  uint64_t ir_hash;
+  GramStackSet **states;
+  int32_t (*next)[256]; /* a state's successor by byte, or GRAM_DFA_* */
+  uint32_t n, cap;
+  uint32_t *slots; /* open addressing by hash: index + 1, 0 empty */
+  uint32_t n_slots;
+} GramDfa;
+
+enum
+{
+  GRAM_DFA_UNKNOWN = -1,
+  GRAM_DFA_DEAD = -2,
+  GRAM_DFA_FULL = -3,
+  GRAM_DFA_OOM = -4,
+};
+
 struct GramMaskCache
 {
+  GramDfa dfa;
   int32_t mask_vocab;
   uint32_t mask_words;
   uint32_t n_slots;
@@ -174,6 +205,18 @@ void gram_kmp_build(const uint8_t *pat, uint32_t len, uint8_t *fail);
 uint8_t gram_kmp_step(const uint8_t *pat, uint32_t len, const uint8_t *fail, uint8_t state, uint8_t byte);
 uint64_t gram_fnv1a_init(void);
 uint64_t gram_fnv1a_update(uint64_t h, const void *data, size_t len);
+
+/* the character automaton (grammar_text.c): state 0 between characters, 1..7 inside UTF-8, 8..12 inside a JSON escape */
+int gram_text_next(const GramByteClass *cls, uint8_t state, uint8_t b); /* -1: b not allowed */
+void gram_text_bytes(const GramByteClass *cls, uint8_t state, GramByteClass *out);
+GramByteClass gram_text_any(void);
+
+void gram_dfa_reset(GramDfa *d, uint64_t ir_hash);
+void gram_dfa_free(GramDfa *d);
+/* ss's state, or GRAM_DFA_FULL / GRAM_DFA_OOM */
+int32_t gram_dfa_state(GramDfa *d, const GramStackSet *ss);
+/* the state after byte from `from`, or GRAM_DFA_DEAD / _FULL / _OOM */
+int32_t gram_dfa_step(GramDfa *d, const GrammarIr *ir, int32_t from, uint8_t byte);
 
 /* StackSet operations (implemented in grammar_expand.c) */
 void gram_ss_free(GramStackSet *ss);
@@ -194,6 +237,9 @@ void gram_ss_first_bytes(const GrammarIr *ir, const GramStackSet *ss, GramByteCl
  *   3 = bs_json_str  (skip_flags = TF_BADUTF8 | TF_CTRL | TF_QUOTE | TF_BSLASH)
  */
 bool gram_ss_has_direct_toks(const GrammarIr *ir, const GramStackSet *ss, int32_t vocab, uint32_t *allow_mask);
+/* whether every plain token (no TF_*) is allowed at ss exactly when it has at most *room characters: spans take them,
+   and nothing else at ss, nor what follows a span, begins with a plain character */
+bool gram_ss_plain_room(const GrammarIr *ir, const GramStackSet *ss, uint32_t *room);
 bool gram_ir_is_stop(const GrammarIr *ir, int32_t tok_id);
 bool gram_ir_is_ban_tok(const GrammarIr *ir, int32_t tok_id);
 

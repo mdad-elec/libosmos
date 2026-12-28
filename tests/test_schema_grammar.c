@@ -363,9 +363,11 @@ static void test_raw_string_mode_and_fail_closed(void)
   Json *s = json_parse(raw_s, strlen(raw_s), err);
   assert(s);
   GrammarBuilder *b = gram_build_create();
-  const int32_t r = schema_compile_raw_string_into(b, s, "</parameter>", 12, err);
-  assert(r >= 0 && !err[0]);
-  assert(gram_build_set_mode(b, GRAM_MODE_CFG, r));
+  SchemaParamRules pr;
+  const SchemaTextFmt fmt = {.forbid = "</parameter>", .forbid_len = 12};
+  assert(schema_compile_param_into(b, s, s, &fmt, &pr, err) && !err[0]);
+  assert(pr.text >= 0 && pr.json < 0);
+  assert(gram_build_set_mode(b, GRAM_MODE_CFG, pr.text));
   GrammarIr *ir = gram_build_finish(b, err);
   gram_build_destroy(b);
   json_free(s);

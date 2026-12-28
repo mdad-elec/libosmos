@@ -12,19 +12,21 @@
 #include <stdint.h>
 
 /* Hard DoS bounds enforced on both compile/build and wire IR decode */
-#define GRAM_MAX_RULES      4096u
-#define GRAM_MAX_ALTS       8192u
-#define GRAM_MAX_ELEMS      32768u
+#define GRAM_MAX_RULES      8192u
+#define GRAM_MAX_ALTS       16384u
+#define GRAM_MAX_ELEMS      65536u
 #define GRAM_MAX_BYTES      65536u
 #define GRAM_MAX_CLASSES    1024u
 #define GRAM_MAX_FORBIDS    32u
+#define GRAM_MAX_SPANS      1024u
 #define GRAM_MAX_FORBID_LEN 128u
 #define GRAM_MAX_STOPS      16u
 #define GRAM_MAX_BANS       32u
 #define GRAM_MAX_TRIG_SEQS  4u
-#define GRAM_MAX_IR_BYTES   (256u << 10)
+#define GRAM_MAX_IR_BYTES   (768u << 10)
 #define GRAM_MAX_STACKS     256u
 #define GRAM_MAX_DEPTH      128u
+#define GRAM_SPAN_UNBOUNDED 0xFFFFu /* a span's max: none (counts are uint16_t) */
 
 typedef enum GramMode
 {
@@ -48,9 +50,13 @@ typedef enum GramElemKind
   GRAM_UTF8_CHAR = 5,   /* single valid UTF-8 codepoint allowed by classes[a] (bits 0..127 = ASCII, bit 128 = non-ASCII) */
   GRAM_FORBID_STAR = 6, /* (valid UTF-8 bytes never completing forbids[a])* */
   GRAM_UNTIL_TOK = 7,   /* any non-stop token != (int32_t)a, terminating when (int32_t)a is consumed */
+  GRAM_SPAN = 8,        /* spans[a]: a counted run of characters */
 } GramElemKind;
 
-/* 256-bit byte/class bitmap: bit k is (bits[k >> 6] >> (k & 63)) & 1 */
+/* 256-bit byte/class bitmap: bit k is (bits[k >> 6] >> (k & 63)) & 1. a character class: bits 0..127 the ASCII
+   characters, then these two */
+#define GRAM_CLASS_NON_ASCII 128u
+#define GRAM_CLASS_JSON_ESC  129u /* spans only: a JSON escape (\n, \u00e9) is one character */
 typedef struct GramByteClass
 {
   uint64_t bits[4];
@@ -91,6 +97,14 @@ typedef struct GramElem
   uint32_t b;   /* len for GRAM_LIT, else 0 */
 } GramElem;
 
+/* min..max characters of classes[cls], never completing forbids[forbid] (-1: none) */
+typedef struct GramSpan
+{
+  uint32_t cls;
+  int32_t forbid;
+  uint32_t min, max;
+} GramSpan;
+
 typedef struct GrammarIr GrammarIr;
 typedef struct GrammarBuilder GrammarBuilder;
 typedef struct VocabTrie VocabTrie;
@@ -110,6 +124,7 @@ bool gram_build_add_stop(GrammarBuilder *b, int32_t tok_id);
 bool gram_build_add_ban(GrammarBuilder *b, int32_t tok_id);
 int32_t gram_build_add_class(GrammarBuilder *b, const GramByteClass *cls);
 int32_t gram_build_add_forbid(GrammarBuilder *b, const char *s, size_t len);
+int32_t gram_build_add_span(GrammarBuilder *b, const GramSpan *span);
 
 /* Append literal bytes to builder pool and return a GRAM_LIT element (b->failed set on OOM/cap) */
 GramElem gram_build_lit(GrammarBuilder *b, const char *s, size_t len);
@@ -130,9 +145,32 @@ static inline GramElem gram_elem_forbid_star(int32_t forbid_idx)
 }
 static inline GramElem gram_elem_until_tok(int32_t tok_id) { return (GramElem){GRAM_UNTIL_TOK, (uint32_t)tok_id, 0}; }
 
+/* a rule of JSON whitespace, up to GRAM_WS_MAX of it: more is a model writing to its token limit */
+#define GRAM_WS_MAX 64u
+int32_t gram_build_ws(GrammarBuilder *b);
+static inline GramElem gram_elem_span(int32_t span_idx) { return (GramElem){GRAM_SPAN, (uint32_t)span_idx, 0}; }
+
 /* Add an alternative (n_elems == 0 is epsilon) to rule_id in any order */
 bool gram_build_add_alt(GrammarBuilder *b, int32_t rule_id, const GramElem *elems, uint32_t n_elems);
+/* alternatives of a rule: the text s[0..len), then tail. shared prefixes are factored, so a set of n texts opens one
+   parser stack a distinct next byte, not n */
+typedef struct GramLitAlt
+{
+  const char *s;
+  size_t len;
+  const GramElem *tail;
+  uint32_t n_tail;
+} GramLitAlt;
+bool gram_build_add_lit_alts(GrammarBuilder *b, int32_t rule_id, const GramLitAlt *alts, size_t n);
+
 bool gram_build_ok(const GrammarBuilder *b);
+/* what failed the builder ("" when nothing has) */
+const char *gram_build_why(const GrammarBuilder *b);
+/* a table of ids for a compiler that adds to b more than once, to make its common rules once (-1: not yet made) */
+#define GRAM_BUILD_SLOTS 32
+int32_t *gram_build_slots(GrammarBuilder *b);
+/* whether an alternative of the rules from first on writes byte itself */
+bool gram_build_writes(const GrammarBuilder *b, int32_t first_rule, uint8_t byte);
 
 /* Finalize builder into an immutable validated GrammarIr (returns NULL with err on invalid/OOM/cycle) */
 GrammarIr *gram_build_finish(GrammarBuilder *b, char err[OSMOS_ERR]);

@@ -6327,10 +6327,16 @@ class ConstrainedApi(Served, unittest.TestCase):
             ({"messages": msg, "tool_choice": "required"}, "tools"),
             ({"messages": msg, "tools": TOOLS, "tool_choice": {"type": "function", "function": {"name": "nope"}}},
              "nope"),
+            # more than a grammar holds: the request's fault, in either of the two places it is found
+            ({"messages": msg, "response_format": {"type": "json_schema", "json_schema": {
+                "name": "big", "schema": {"type": "object", "additionalProperties": False, "properties": {
+                    "p%d" % i: {"type": "integer"} for i in range(300)}}}}}, "choices open"),
+            ({"messages": msg, "response_format": {"type": "json_schema", "json_schema": {
+                "name": "big", "schema": {"enum": ["%d" % i * 9 for i in range(20000)]}}}}, "too large"),
         ]:
             r = self.post(body)
-            self.assertEqual(r.status, 400, body)
-            self.assertIn(needle, r.read().decode().lower(), body)
+            self.assertEqual(r.status, 400, str(body)[:300])
+            self.assertIn(needle, r.read().decode().lower(), str(body)[:300])
 
     def test_3_anthropic_constraints_and_output_config_format(self):
         self.ready()

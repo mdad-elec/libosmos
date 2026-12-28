@@ -183,6 +183,9 @@ $(BIN_DIR)/test_api_safety: $(TEST_DIR)/test_api_safety.c $(API_LIB_OBJS) $(LIB)
 $(BIN_DIR)/test_dialect_grammar: $(TEST_DIR)/test_dialect_grammar.c $(API_LIB_OBJS) $(LIB) | $(BIN_DIR)
 	$(CC) $(CFLAGS) $(DEPFLAGS) -Itools/api -Isrc/text -MF $(OBJ_DIR)/tests/test_dialect_grammar.d $< $(API_LIB_OBJS) -L$(LIB_DIR) -losmos $(LDLIBS) -o $@
 
+$(BIN_DIR)/test_dialect_tokens: $(TEST_DIR)/test_dialect_tokens.c $(API_LIB_OBJS) $(LIB) | $(BIN_DIR)
+	$(CC) $(CFLAGS) $(DEPFLAGS) -Itools/api -Isrc/text -MF $(OBJ_DIR)/tests/test_dialect_tokens.d $< $(API_LIB_OBJS) -L$(LIB_DIR) -losmos $(LDLIBS) -o $@
+
 # osmos-api against a fake engine (tests/api: the protocol's, scripted)
 api-test: $(API)
 	python3 tests/api/test_api.py

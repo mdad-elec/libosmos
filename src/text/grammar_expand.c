@@ -1,95 +1,8 @@
-/* CFG stack-set expansion with TCO, exact RFC 3629 UTF-8 byte automaton, and byte/token stepping (grammar_impl.h) */
+/* CFG stack-set expansion with TCO and byte/token stepping (grammar_impl.h) */
 #include "grammar_impl.h"
 
 #include <stdlib.h>
 #include <string.h>
-
-/* ---- Exact RFC 3629 UTF-8 byte automaton (matches utf8.h bit-for-bit) ---- */
-
-static int utf8_next_state(const GramByteClass *cls, uint8_t sub, uint8_t b)
-{
-  switch (sub)
-  {
-  case 0:
-    if (b < 0x80u)
-      return gram_class_has(cls, b) ? 0 : -1;
-    if (!gram_class_has(cls, 128u))
-      return -1;
-    if (b >= 0xC2u && b <= 0xDFu)
-      return 1;
-    if (b == 0xE0u)
-      return 2;
-    if ((b >= 0xE1u && b <= 0xECu) || (b >= 0xEEu && b <= 0xEFu))
-      return 3;
-    if (b == 0xEDu)
-      return 4;
-    if (b == 0xF0u)
-      return 5;
-    if (b >= 0xF1u && b <= 0xF3u)
-      return 6;
-    if (b == 0xF4u)
-      return 7;
-    return -1;
-  case 1:
-    return (b >= 0x80u && b <= 0xBFu) ? 0 : -1;
-  case 2:
-    return (b >= 0xA0u && b <= 0xBFu) ? 1 : -1;
-  case 3:
-    return (b >= 0x80u && b <= 0xBFu) ? 1 : -1;
-  case 4:
-    return (b >= 0x80u && b <= 0x9Fu) ? 1 : -1;
-  case 5:
-    return (b >= 0x90u && b <= 0xBFu) ? 3 : -1;
-  case 6:
-    return (b >= 0x80u && b <= 0xBFu) ? 3 : -1;
-  case 7:
-    return (b >= 0x80u && b <= 0x8Fu) ? 3 : -1;
-  default:
-    return -1;
-  }
-}
-
-static void utf8_allowed_bytes(const GramByteClass *cls, uint8_t sub, GramByteClass *out)
-{
-  switch (sub)
-  {
-  case 0:
-    out->bits[0] |= cls->bits[0];
-    out->bits[1] |= cls->bits[1];
-    if (gram_class_has(cls, 128u))
-      gram_class_set_range(out, 0xC2u, 0xF4u);
-    break;
-  case 1:
-  case 3:
-  case 6:
-    gram_class_set_range(out, 0x80u, 0xBFu);
-    break;
-  case 2:
-    gram_class_set_range(out, 0xA0u, 0xBFu);
-    break;
-  case 4:
-    gram_class_set_range(out, 0x80u, 0x9Fu);
-    break;
-  case 5:
-    gram_class_set_range(out, 0x90u, 0xBFu);
-    break;
-  case 7:
-    gram_class_set_range(out, 0x80u, 0x8Fu);
-    break;
-  default:
-    break;
-  }
-}
-
-static GramByteClass make_utf8_all_class(void)
-{
-  GramByteClass c;
-  c.bits[0] = ~UINT64_C(0);
-  c.bits[1] = ~UINT64_C(0);
-  c.bits[2] = UINT64_C(1); /* bit 128 = non-ASCII valid UTF-8 */
-  c.bits[3] = 0;
-  return c;
-}
 
 /* ---- StackSet helpers ---- */
 
@@ -120,6 +33,7 @@ void gram_ss_clear(GramStackSet *ss)
 {
   ss->n_stacks = 0;
   ss->can_stop = false;
+  ss->overflowed = false;
   ss->hash = 0;
   ss->off[0] = 0;
 }
@@ -131,6 +45,7 @@ bool gram_ss_copy(GramStackSet *dst, const GramStackSet *src)
     return false;
   dst->n_stacks = src->n_stacks;
   dst->can_stop = src->can_stop;
+  dst->overflowed = src->overflowed;
   dst->hash = src->hash;
   memcpy(dst->off, src->off, (size_t)(src->n_stacks + 1u) * sizeof *dst->off);
   if (nf)
@@ -162,6 +77,8 @@ static int frame_cmp(const GramFrame *a, const GramFrame *b)
     return a->elem < b->elem ? -1 : 1;
   if (a->sub != b->sub)
     return a->sub < b->sub ? -1 : 1;
+  if (a->count != b->count)
+    return a->count < b->count ? -1 : 1;
   return 0;
 }
 
@@ -179,7 +96,7 @@ static int stack_cmp_slice(const GramFrame *a, uint32_t na, const GramFrame *b, 
 }
 
 /* Insert stack into ss in canonical sorted order (deduplicated). Returns false on OOM. */
-static bool ss_add_unique(GramStackSet *ss, const GramFrame *frames, uint32_t depth, bool *overflowed)
+static bool ss_add_unique(GramStackSet *ss, const GramFrame *frames, uint32_t depth)
 {
   if (depth == 0)
   {
@@ -203,9 +120,8 @@ static bool ss_add_unique(GramStackSet *ss, const GramFrame *frames, uint32_t de
   }
   if (ss->n_stacks >= GRAM_MAX_STACKS)
   {
-    if (overflowed)
-      *overflowed = true;
-    return true; /* deterministic cap: keep lexicographically smallest GRAM_MAX_STACKS */
+    ss->overflowed = true;
+    return true;
   }
   const uint32_t total = ss->off[ss->n_stacks];
   if (!ss_reserve(ss, total + depth))
@@ -263,14 +179,29 @@ static bool advance_done_frames(const GrammarIr *ir, WorkStack *ws)
     {
       ws->f[ws->depth - 1u].elem++;
       ws->f[ws->depth - 1u].sub = 0;
+      ws->f[ws->depth - 1u].count = 0;
     }
   }
   return false;
 }
 
+/* a run (star or span) at `top` can take a character, or the rest of one */
+static bool takes_more(const GrammarIr *ir, GramElem e, GramFrame top)
+{
+  return e.kind != GRAM_SPAN || (top.sub >> 8) != 0 || ir->spans[e.a].max == GRAM_SPAN_UNBOUNDED ||
+         top.count < ir->spans[e.a].max;
+}
+
+/* it can end here: between characters, and a span with its min taken */
+static bool may_exit(const GrammarIr *ir, GramElem e, GramFrame top)
+{
+  if (e.kind == GRAM_UTF8_STAR)
+    return top.sub == 0;
+  return (top.sub >> 8) == 0 && (e.kind != GRAM_SPAN || top.count >= ir->spans[e.a].min);
+}
+
 /* Expand a worklist of stacks into canonical terminal-ready stacks in `out` */
-static bool expand_into(const GrammarIr *ir, const WorkStack *seeds, uint32_t n_seeds, GramStackSet *out,
-                        bool *overflowed)
+static bool expand_into(const GrammarIr *ir, const WorkStack *seeds, uint32_t n_seeds, GramStackSet *out)
 {
   enum
   {
@@ -289,7 +220,10 @@ static bool expand_into(const GrammarIr *ir, const WorkStack *seeds, uint32_t n_
     if (sp == cap)
     {
       if (cap >= WORK_MAX)
+      {
+        out->overflowed = true;
         break;
+      }
       const uint32_t nc = cap * 2u > WORK_MAX ? WORK_MAX : cap * 2u;
       WorkStack *nw = heap_work ? realloc(work, nc * sizeof *nw) : malloc(nc * sizeof *nw);
       if (!nw)
@@ -311,8 +245,7 @@ static bool expand_into(const GrammarIr *ir, const WorkStack *seeds, uint32_t n_
   {
     if (++steps > MAX_STEPS)
     {
-      if (overflowed)
-        *overflowed = true;
+      out->overflowed = true;
       break;
     }
     WorkStack cur;
@@ -331,20 +264,15 @@ static bool expand_into(const GrammarIr *ir, const WorkStack *seeds, uint32_t n_
       const GramRule *ru = &ir->rules[e.a];
       const bool tail = (top.elem + 1u == al->n_elems);
       const uint16_t next_depth = tail ? cur.depth : (uint16_t)(cur.depth + 1u);
-      if (next_depth > GRAM_MAX_DEPTH)
-      {
-        if (overflowed)
-          *overflowed = true;
+      if (next_depth > GRAM_MAX_DEPTH) /* nested as deep as it may: the ways to close remain */
         continue;
-      }
       for (uint32_t ai = 0; ai < ru->n_alts; ai++)
       {
         if (sp == cap)
         {
           if (cap >= WORK_MAX)
           {
-            if (overflowed)
-              *overflowed = true;
+            out->overflowed = true;
             break;
           }
           const uint32_t nc = cap * 2u > WORK_MAX ? WORK_MAX : cap * 2u;
@@ -363,22 +291,20 @@ static bool expand_into(const GrammarIr *ir, const WorkStack *seeds, uint32_t n_
         WorkStack *child = &work[sp++];
         ws_copy(child, &cur);
         child->depth = next_depth;
-        child->f[next_depth - 1u] = (GramFrame){(uint16_t)e.a, (uint16_t)(ru->alt_off + ai), 0, 0};
+        child->f[next_depth - 1u] = (GramFrame){(uint16_t)e.a, (uint16_t)(ru->alt_off + ai), 0, 0, 0};
       }
       continue;
     }
 
-    if (e.kind == GRAM_UTF8_STAR || e.kind == GRAM_FORBID_STAR)
+    if (e.kind == GRAM_UTF8_STAR || e.kind == GRAM_FORBID_STAR || e.kind == GRAM_SPAN)
     {
       /* Terminal-ready stay-in-loop branch */
-      if (!ss_add_unique(out, cur.f, cur.depth, overflowed))
+      if (takes_more(ir, e, top) && !ss_add_unique(out, cur.f, cur.depth))
       {
         ok = false;
         break;
       }
-      /* Nullable epsilon-exit branch whenever at a UTF-8 codepoint boundary */
-      const uint8_t utf8_sub = e.kind == GRAM_UTF8_STAR ? (uint8_t)top.sub : (uint8_t)(top.sub >> 8);
-      if (utf8_sub == 0)
+      if (may_exit(ir, e, top))
       {
         if (sp == cap)
         {
@@ -399,8 +325,7 @@ static bool expand_into(const GrammarIr *ir, const WorkStack *seeds, uint32_t n_
           }
           else
           {
-            if (overflowed)
-              *overflowed = true;
+            out->overflowed = true;
             continue;
           }
         }
@@ -408,12 +333,13 @@ static bool expand_into(const GrammarIr *ir, const WorkStack *seeds, uint32_t n_
         ws_copy(exit_s, &cur);
         exit_s->f[exit_s->depth - 1u].elem++;
         exit_s->f[exit_s->depth - 1u].sub = 0;
+        exit_s->f[exit_s->depth - 1u].count = 0;
       }
       continue;
     }
 
     /* All remaining kinds are terminal-ready: LIT, BYTE_CLASS, TOK, UTF8_CHAR, UNTIL_TOK */
-    if (!ss_add_unique(out, cur.f, cur.depth, overflowed))
+    if (!ss_add_unique(out, cur.f, cur.depth))
     {
       ok = false;
       break;
@@ -439,11 +365,31 @@ bool gram_ss_init_root(const GrammarIr *ir, GramStackSet *out)
   for (uint32_t i = 0; i < ru->n_alts; i++)
   {
     sp[i].depth = 1;
-    sp[i].f[0] = (GramFrame){(uint16_t)ir->root_rule, (uint16_t)(ru->alt_off + i), 0, 0};
+    sp[i].f[0] = (GramFrame){(uint16_t)ir->root_rule, (uint16_t)(ru->alt_off + i), 0, 0, 0};
   }
-  const bool ok = expand_into(ir, sp, ru->n_alts, out, NULL);
+  const bool ok = expand_into(ir, sp, ru->n_alts, out);
   free(sp);
   return ok;
+}
+
+static bool span_step(const GrammarIr *ir, const GramSpan *sp, GramFrame *f, uint8_t byte)
+{
+  const int ns = gram_text_next(&ir->classes[sp->cls], (uint8_t)(f->sub >> 8), byte);
+  if (ns < 0)
+    return false;
+  uint8_t k = 0;
+  if (sp->forbid >= 0)
+  {
+    const GramForbid *fb = &ir->forbids[sp->forbid];
+    k = gram_kmp_step(ir->bytes + fb->off, fb->len, fb->fail, (uint8_t)(f->sub & 0xFFu), byte);
+    if (k >= fb->len)
+      return false;
+  }
+  f->sub = (uint16_t)((uint16_t)ns << 8 | k);
+  /* past its min an unbounded span's count tells nothing more: held there, its states stay few */
+  if (ns == 0 && (sp->max != GRAM_SPAN_UNBOUNDED || f->count < sp->min))
+    f->count++;
+  return true;
 }
 
 bool gram_ss_step_byte(const GrammarIr *ir, const GramStackSet *in, uint8_t byte, GramStackSet *out)
@@ -457,7 +403,7 @@ bool gram_ss_step_byte(const GrammarIr *ir, const GramStackSet *in, uint8_t byte
   if (!seeds)
     return false;
   uint32_t n_seeds = 0;
-  const GramByteClass utf8_all = make_utf8_all_class();
+  const GramByteClass utf8_all = gram_text_any();
 
   for (uint32_t s = 0; s < in->n_stacks; s++)
   {
@@ -493,7 +439,7 @@ bool gram_ss_step_byte(const GrammarIr *ir, const GramStackSet *in, uint8_t byte
       break;
     case GRAM_UTF8_CHAR:
     {
-      const int nu = utf8_next_state(&ir->classes[e.a], (uint8_t)top.sub, byte);
+      const int nu = gram_text_next(&ir->classes[e.a], (uint8_t)top.sub, byte);
       if (nu >= 0)
       {
         matched = true;
@@ -506,7 +452,7 @@ bool gram_ss_step_byte(const GrammarIr *ir, const GramStackSet *in, uint8_t byte
     }
     case GRAM_UTF8_STAR:
     {
-      const int nu = utf8_next_state(&ir->classes[e.a], (uint8_t)top.sub, byte);
+      const int nu = gram_text_next(&ir->classes[e.a], (uint8_t)top.sub, byte);
       if (nu >= 0)
       {
         matched = true;
@@ -518,7 +464,7 @@ bool gram_ss_step_byte(const GrammarIr *ir, const GramStackSet *in, uint8_t byte
     {
       const uint8_t u0 = (uint8_t)(top.sub >> 8);
       const uint8_t k0 = (uint8_t)(top.sub & 0xFFu);
-      const int nu = utf8_next_state(&utf8_all, u0, byte);
+      const int nu = gram_text_next(&utf8_all, u0, byte);
       if (nu >= 0)
       {
         const GramForbid *fb = &ir->forbids[e.a];
@@ -531,6 +477,9 @@ bool gram_ss_step_byte(const GrammarIr *ir, const GramStackSet *in, uint8_t byte
       }
       break;
     }
+    case GRAM_SPAN:
+      matched = span_step(ir, &ir->spans[e.a], &next_top, byte);
+      break;
     case GRAM_TOK:
     case GRAM_UNTIL_TOK:
     default:
@@ -548,7 +497,7 @@ bool gram_ss_step_byte(const GrammarIr *ir, const GramStackSet *in, uint8_t byte
 
   bool ok = true;
   if (n_seeds > 0)
-    ok = expand_into(ir, seeds, n_seeds, out, NULL);
+    ok = expand_into(ir, seeds, n_seeds, out);
   else
     gram_ss_rehash(out);
   if (seeds != local_seeds)
@@ -598,7 +547,7 @@ bool gram_ss_step_tok(const GrammarIr *ir, const GramStackSet *in, int32_t tok_i
 
   bool ok = true;
   if (n_seeds > 0)
-    ok = expand_into(ir, seeds, n_seeds, out, NULL);
+    ok = expand_into(ir, seeds, n_seeds, out);
   else
     gram_ss_rehash(out);
   if (seeds != local_seeds)
@@ -610,11 +559,13 @@ bool gram_ss_merge(GramStackSet *dst, const GramStackSet *src)
 {
   if (src->can_stop)
     dst->can_stop = true;
+  if (src->overflowed)
+    dst->overflowed = true;
   for (uint32_t s = 0; s < src->n_stacks; s++)
   {
     const uint32_t off = src->off[s];
     const uint32_t depth = src->off[s + 1u] - off;
-    if (!ss_add_unique(dst, src->frames + off, depth, NULL))
+    if (!ss_add_unique(dst, src->frames + off, depth))
       return false;
   }
   gram_ss_rehash(dst);
@@ -648,7 +599,7 @@ void gram_ss_first_bytes(const GrammarIr *ir, const GramStackSet *ss, GramByteCl
   if (out_has_until_tok)
     *out_has_until_tok = false;
   uint8_t fast = 0; /* lower nonzero = stronger (1=all_utf8, 2=no_lt, 3=json_str) */
-  const GramByteClass utf8_all = make_utf8_all_class();
+  const GramByteClass utf8_all = gram_text_any();
 
   for (uint32_t s = 0; s < ss->n_stacks; s++)
   {
@@ -669,10 +620,10 @@ void gram_ss_first_bytes(const GrammarIr *ir, const GramStackSet *ss, GramByteCl
         out_bytes->bits[k] |= ir->classes[e.a].bits[k];
       break;
     case GRAM_UTF8_CHAR:
-      utf8_allowed_bytes(&ir->classes[e.a], (uint8_t)top.sub, out_bytes);
+      gram_text_bytes(&ir->classes[e.a], (uint8_t)top.sub, out_bytes);
       break;
     case GRAM_UTF8_STAR:
-      utf8_allowed_bytes(&ir->classes[e.a], (uint8_t)top.sub, out_bytes);
+      gram_text_bytes(&ir->classes[e.a], (uint8_t)top.sub, out_bytes);
       if (top.sub == 0)
       {
         const uint8_t fk = classify_utf8_star(&ir->classes[e.a]);
@@ -684,7 +635,7 @@ void gram_ss_first_bytes(const GrammarIr *ir, const GramStackSet *ss, GramByteCl
     {
       const uint8_t u0 = (uint8_t)(top.sub >> 8);
       const uint8_t k0 = (uint8_t)(top.sub & 0xFFu);
-      utf8_allowed_bytes(&utf8_all, u0, out_bytes);
+      gram_text_bytes(&utf8_all, u0, out_bytes);
       if (u0 == 0 && k0 == 0)
       {
         const GramForbid *fb = &ir->forbids[e.a];
@@ -693,6 +644,9 @@ void gram_ss_first_bytes(const GrammarIr *ir, const GramStackSet *ss, GramByteCl
       }
       break;
     }
+    case GRAM_SPAN:
+      gram_text_bytes(&ir->classes[ir->spans[e.a].cls], (uint8_t)(top.sub >> 8), out_bytes);
+      break;
     case GRAM_UNTIL_TOK:
       if (out_has_until_tok)
         *out_has_until_tok = true;
@@ -727,4 +681,71 @@ bool gram_ss_has_direct_toks(const GrammarIr *ir, const GramStackSet *ss, int32_
     }
   }
   return any;
+}
+
+/* a character no TF_* flags: a plain token is made of these */
+static bool plain_first(const GramByteClass *bytes)
+{
+  GramByteClass c = *bytes;
+  c.bits[0] &= ~UINT64_C(0) << 0x20u;
+  gram_class_clr(&c, '"'), gram_class_clr(&c, '\\'), gram_class_clr(&c, '<');
+  return c.bits[0] || c.bits[1] || c.bits[2] || c.bits[3];
+}
+
+static bool span_takes_plain(const GrammarIr *ir, const GramSpan *sp, GramFrame top)
+{
+  if (top.sub != 0)
+    return false;
+  if (sp->forbid >= 0)
+  {
+    GramByteClass first;
+    gram_class_clear(&first), gram_class_set(&first, ir->bytes[ir->forbids[sp->forbid].off]);
+    if (plain_first(&first))
+      return false;
+  }
+  GramByteClass plain, *c = &ir->classes[sp->cls];
+  gram_class_clear(&plain), gram_class_set_range(&plain, 0x20u, 0x7Fu), gram_class_set(&plain, GRAM_CLASS_NON_ASCII);
+  gram_class_clr(&plain, '"'), gram_class_clr(&plain, '\\'), gram_class_clr(&plain, '<');
+  for (int k = 0; k < 4; k++)
+    if (plain.bits[k] & ~c->bits[k])
+      return false;
+  return true;
+}
+
+bool gram_ss_plain_room(const GrammarIr *ir, const GramStackSet *ss, uint32_t *room)
+{
+  uint32_t most = 0;
+  GramStackSet one = {0}, after = {0};
+  bool ok = !ss->overflowed;
+  for (uint32_t s = 0; ok && s < ss->n_stacks; s++)
+  {
+    const GramFrame *f = ss->frames + ss->off[s];
+    const uint32_t depth = ss->off[s + 1u] - ss->off[s];
+    const GramFrame top = f[depth - 1u];
+    const GramElem e = ir->elems[ir->alts[top.alt].elem_off + top.elem];
+    GramByteClass first;
+    bool until = false;
+    if (e.kind == GRAM_SPAN && span_takes_plain(ir, &ir->spans[e.a], top))
+    {
+      const GramSpan *sp = &ir->spans[e.a];
+      const uint32_t left = sp->max == GRAM_SPAN_UNBOUNDED ? UINT32_MAX : sp->max - top.count;
+      most = left > most ? left : most;
+      WorkStack ws = {.depth = (uint16_t)depth};
+      memcpy(ws.f, f, depth * sizeof *f);
+      ws.f[depth - 1u].elem++, ws.f[depth - 1u].count = 0;
+      gram_ss_clear(&after);
+      ok = expand_into(ir, &ws, 1, &after) && !after.overflowed;
+      gram_ss_first_bytes(ir, &after, &first, &until, NULL);
+    }
+    else
+    {
+      gram_ss_clear(&one);
+      ok = ss_add_unique(&one, f, depth);
+      gram_ss_first_bytes(ir, &one, &first, &until, NULL);
+    }
+    ok = ok && !until && !plain_first(&first);
+  }
+  gram_ss_free(&one), gram_ss_free(&after);
+  *room = most;
+  return ok && most > 0;
 }

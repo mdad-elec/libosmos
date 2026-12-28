@@ -421,6 +421,39 @@ static void test_trigger_and_until_tok_and_ban_mode(const VocabTrie *vt)
   grammar_ir_destroy(ir);
 }
 
+/* root ::= lead run, lead ::= "" | "a" | "aa", run ::= a{2,3}: after "aa" one alternative of run stands at three counts,
+   each a parse of its own */
+static void test_span_counts(void)
+{
+  GrammarBuilder *b = gram_build_create();
+  const int32_t root = gram_build_rule(b), lead = gram_build_rule(b), run = gram_build_rule(b);
+  GramByteClass a;
+  gram_class_clear(&a), gram_class_set(&a, 'a');
+  const GramSpan sp = {.cls = (uint32_t)gram_build_add_class(b, &a), .forbid = -1, .min = 2, .max = 3};
+  const GramElem one = gram_build_lit(b, "a", 1), two = gram_build_lit(b, "aa", 2);
+  const GramElem span = gram_elem_span(gram_build_add_span(b, &sp)), both[2] = {gram_elem_rule(lead), gram_elem_rule(run)};
+  assert(gram_build_add_alt(b, root, both, 2) && gram_build_add_alt(b, lead, NULL, 0));
+  assert(gram_build_add_alt(b, lead, &one, 1) && gram_build_add_alt(b, lead, &two, 1));
+  assert(gram_build_add_alt(b, run, &span, 1) && gram_build_set_mode(b, GRAM_MODE_CFG, root));
+  char err[OSMOS_ERR] = "";
+  GrammarIr *ir = gram_build_finish(b, err);
+  gram_build_destroy(b);
+  assert(ir);
+  /* and over the wire */
+  size_t n = 0;
+  char *wire = grammar_ir_encode_b64(ir, &n, err);
+  GrammarIr *back = wire ? grammar_ir_decode_b64(wire, n, 0, err) : NULL;
+  assert(back && grammar_ir_hash(back) == grammar_ir_hash(ir));
+  for (size_t k = 0; k <= 6; k++)
+  {
+    GrammarState *st = grammar_state_create(back, err);
+    const bool ok = grammar_state_accept_bytes(st, "aaaaaa", k) && grammar_state_can_stop(st);
+    assert(ok == (k >= 2 && k <= 5));
+    grammar_state_destroy(st);
+  }
+  free(wire), grammar_ir_destroy(back), grammar_ir_destroy(ir);
+}
+
 static void test_tco_long_list_and_validation(const VocabTrie *vt)
 {
   /* 1. Right-recursive list of 500 items (exceeds GRAM_MAX_DEPTH=128 without TCO!) */
@@ -482,6 +515,7 @@ int main(void)
   test_json_string_and_utf8_splits(vt);
   test_forbid_star_xml_body(vt);
   test_trigger_and_until_tok_and_ban_mode(vt);
+  test_span_counts();
   test_tco_long_list_and_validation(vt);
   vocab_trie_destroy(vt);
   printf("test_grammar: OK\n");

@@ -309,7 +309,7 @@ ChatPrepErr chat_prepare(Api *a, int client_fd, Request *rq, bool count_only, Ru
         {
           gram_b64 = grammar_ir_encode_b64(ir, &gram_b64_len, err);
           if (!gram_b64)
-            free(ids), ids = NULL, gram_oom = true;
+            free(ids), ids = NULL, gram_oom = strstr(err, "out of memory") != NULL;
         }
         grammar_ir_destroy(ir);
       }

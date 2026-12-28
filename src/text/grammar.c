@@ -9,7 +9,6 @@ bool grammar_state_reset(GrammarState *st)
   if (!st || !st->ir)
     return false;
   st->trig_pos = 0;
-  st->overflowed = false;
   memset(st->ban_kmp, 0, sizeof st->ban_kmp);
   st->triggered = (st->ir->trig_kind == GRAM_TRIG_IMMEDIATE);
   gram_ss_clear(&st->cur);
@@ -43,7 +42,6 @@ bool grammar_state_copy(GrammarState *dst, const GrammarState *src)
   dst->ir = src->ir;
   dst->triggered = src->triggered;
   dst->trig_pos = src->trig_pos;
-  dst->overflowed = src->overflowed;
   memcpy(dst->ban_kmp, src->ban_kmp, sizeof dst->ban_kmp);
   return gram_ss_copy(&dst->cur, &src->cur);
 }
@@ -144,6 +142,8 @@ static bool cfg_step_bytes(const GrammarIr *ir, const GramStackSet *start, const
     GramStackSet sw = *out;
     *out = tmp;
     tmp = sw;
+    if (out->overflowed)
+      break;
     if (out->n_stacks == 0 && !out->can_stop)
       break;
     if (out->n_stacks == 0 && i + 1u < len)
@@ -214,6 +214,7 @@ bool grammar_state_accept(GrammarState *st, const VocabTrie *vt, int32_t token_i
     return gram_ss_free(&next_tok), false;
 
   bool accepted = (next_tok.n_stacks > 0 || next_tok.can_stop);
+  bool overflowed = next_tok.overflowed;
 
   if (!vt->is_special[token_id] && vt->piece_len[token_id] > 0)
   {
@@ -226,8 +227,11 @@ bool grammar_state_accept(GrammarState *st, const VocabTrie *vt, int32_t token_i
       if (!gram_ss_merge(&next_tok, &st->scratch))
         return gram_ss_free(&next_tok), false;
       accepted = true;
+      overflowed = next_tok.overflowed;
     }
   }
+  if (overflowed)
+    return gram_ss_free(&next_tok), false;
 
   if (!accepted)
   {
@@ -293,7 +297,7 @@ bool grammar_state_allows_token(const GrammarState *st, const VocabTrie *vt, int
   GramStackSet out = {0};
   const bool ok =
       cfg_step_bytes(ir, &st->cur, vt->piece_bytes + vt->piece_off[token_id], vt->piece_len[token_id], &out);
-  const bool alive = ok && (out.n_stacks > 0 || out.can_stop);
+  const bool alive = ok && !out.overflowed && (out.n_stacks > 0 || out.can_stop);
   gram_ss_free(&out);
   return alive;
 }
@@ -320,7 +324,7 @@ bool grammar_state_accept_bytes(GrammarState *st, const char *bytes, size_t len)
     return true;
   if (!cfg_step_bytes(ir, &st->cur, (const uint8_t *)bytes, len, &st->scratch))
     return false;
-  if (st->scratch.n_stacks == 0 && !st->scratch.can_stop)
+  if (st->scratch.overflowed || (st->scratch.n_stacks == 0 && !st->scratch.can_stop))
     return false;
   GramStackSet sw = st->cur;
   st->cur = st->scratch;

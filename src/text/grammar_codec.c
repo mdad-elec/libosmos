@@ -6,6 +6,12 @@
 
 /* ---- Deterministic Little-Endian Binary Codec ---- */
 
+enum
+{
+  IR_VERSION = 2,
+  IR_HEADER = 52, /* magic, version, flags: 8 bytes; the root rule and ten counts: 44 */
+};
+
 static void put_u32(uint8_t **p, uint32_t v)
 {
   (*p)[0] = (uint8_t)(v & 0xFFu);
@@ -47,12 +53,12 @@ uint8_t *grammar_ir_encode(const GrammarIr *ir, size_t *out_len, char err[OSMOS_
   if (!grammar_ir_validate(ir, 0, err))
     return NULL;
 
-  /* Header: 8 bytes (magic+ver+flags) + 10*4 bytes (root + 9 counts) = 48 bytes */
-  const size_t need = 48u + (size_t)ir->n_trig * 4u + (size_t)ir->n_stops * 4u + (size_t)ir->n_bans * 4u +
+  const size_t need = IR_HEADER + (size_t)ir->n_trig * 4u + (size_t)ir->n_stops * 4u + (size_t)ir->n_bans * 4u +
                       (size_t)ir->n_classes * 32u + (size_t)ir->n_forbids * 8u + (size_t)ir->n_rules * 8u +
-                      (size_t)ir->n_alts * 8u + (size_t)ir->n_elems * 12u + (size_t)ir->n_bytes;
+                      (size_t)ir->n_alts * 8u + (size_t)ir->n_elems * 12u + (size_t)ir->n_spans * 16u +
+                      (size_t)ir->n_bytes;
   if (need > GRAM_MAX_IR_BYTES)
-    return osmos_fail(err, "grammar: serialized IR exceeds %u bytes (%zu)", GRAM_MAX_IR_BYTES, need), NULL;
+    return osmos_fail(err, "the tools or schema are too large: a grammar of %zu bytes (at most %u)", need, GRAM_MAX_IR_BYTES), NULL;
 
   uint8_t *buf = malloc(need);
   if (!buf)
@@ -60,7 +66,7 @@ uint8_t *grammar_ir_encode(const GrammarIr *ir, size_t *out_len, char err[OSMOS_
 
   uint8_t *p = buf;
   p[0] = 'O', p[1] = 'S', p[2] = 'G', p[3] = 'R';
-  p[4] = 1; /* version */
+  p[4] = IR_VERSION;
   p[5] = ir->mode;
   p[6] = ir->trig_kind;
   p[7] = ir->trig_ban_stops ? 1 : 0;
@@ -76,6 +82,7 @@ uint8_t *grammar_ir_encode(const GrammarIr *ir, size_t *out_len, char err[OSMOS_
   put_u32(&p, ir->n_bytes);
   put_u32(&p, ir->n_classes);
   put_u32(&p, ir->n_forbids);
+  put_u32(&p, ir->n_spans);
 
   for (uint32_t i = 0; i < ir->n_trig; i++)
     put_u32(&p, (uint32_t)ir->trig_toks[i]);
@@ -99,6 +106,11 @@ uint8_t *grammar_ir_encode(const GrammarIr *ir, size_t *out_len, char err[OSMOS_
     put_u32(&p, ir->elems[i].a);
     put_u32(&p, ir->elems[i].b);
   }
+  for (uint32_t i = 0; i < ir->n_spans; i++)
+  {
+    put_u32(&p, ir->spans[i].cls), put_u32(&p, (uint32_t)ir->spans[i].forbid);
+    put_u32(&p, ir->spans[i].min), put_u32(&p, ir->spans[i].max);
+  }
   if (ir->n_bytes)
     memcpy(p, ir->bytes, ir->n_bytes), p += ir->n_bytes;
 
@@ -110,11 +122,11 @@ uint8_t *grammar_ir_encode(const GrammarIr *ir, size_t *out_len, char err[OSMOS_
 GrammarIr *grammar_ir_decode(const uint8_t *data, size_t len, int32_t vocab, char err[OSMOS_ERR])
 {
   osmos_clear(err);
-  if (!data || len < 48u || len > GRAM_MAX_IR_BYTES)
+  if (!data || len < IR_HEADER || len > GRAM_MAX_IR_BYTES)
     return osmos_fail(err, "grammar: invalid IR size %zu", len), NULL;
   if (data[0] != 'O' || data[1] != 'S' || data[2] != 'G' || data[3] != 'R')
     return osmos_fail(err, "grammar: bad IR magic"), NULL;
-  if (data[4] != 1)
+  if (data[4] != IR_VERSION)
     return osmos_fail(err, "grammar: unsupported IR version %u", data[4]), NULL;
   if (data[7] > 1)
     return osmos_fail(err, "grammar: invalid trigger flag"), NULL;
@@ -131,18 +143,20 @@ GrammarIr *grammar_ir_decode(const uint8_t *data, size_t len, int32_t vocab, cha
   bool ok = get_u32(&p, end, &ir->root_rule) && get_u32(&p, end, &ir->n_trig) && get_u32(&p, end, &ir->n_stops) &&
             get_u32(&p, end, &ir->n_bans) && get_u32(&p, end, &ir->n_rules) && get_u32(&p, end, &ir->n_alts) &&
             get_u32(&p, end, &ir->n_elems) && get_u32(&p, end, &ir->n_bytes) && get_u32(&p, end, &ir->n_classes) &&
-            get_u32(&p, end, &ir->n_forbids);
+            get_u32(&p, end, &ir->n_forbids) && get_u32(&p, end, &ir->n_spans);
   if (!ok || ir->n_trig > GRAM_MAX_TRIG_SEQS || ir->n_stops > GRAM_MAX_STOPS || ir->n_bans > GRAM_MAX_BANS ||
       ir->n_rules > GRAM_MAX_RULES || ir->n_alts > GRAM_MAX_ALTS || ir->n_elems > GRAM_MAX_ELEMS ||
-      ir->n_bytes > GRAM_MAX_BYTES || ir->n_classes > GRAM_MAX_CLASSES || ir->n_forbids > GRAM_MAX_FORBIDS)
+      ir->n_bytes > GRAM_MAX_BYTES || ir->n_classes > GRAM_MAX_CLASSES || ir->n_forbids > GRAM_MAX_FORBIDS ||
+      ir->n_spans > GRAM_MAX_SPANS)
   {
     grammar_ir_destroy(ir);
     return osmos_fail(err, "grammar: IR header exceeds safety limits"), NULL;
   }
 
-  const size_t expect = 48u + (size_t)ir->n_trig * 4u + (size_t)ir->n_stops * 4u + (size_t)ir->n_bans * 4u +
+  const size_t expect = IR_HEADER + (size_t)ir->n_trig * 4u + (size_t)ir->n_stops * 4u + (size_t)ir->n_bans * 4u +
                         (size_t)ir->n_classes * 32u + (size_t)ir->n_forbids * 8u + (size_t)ir->n_rules * 8u +
-                        (size_t)ir->n_alts * 8u + (size_t)ir->n_elems * 12u + (size_t)ir->n_bytes;
+                        (size_t)ir->n_alts * 8u + (size_t)ir->n_elems * 12u + (size_t)ir->n_spans * 16u +
+                      (size_t)ir->n_bytes;
   if (expect != len)
   {
     grammar_ir_destroy(ir);
@@ -160,6 +174,8 @@ GrammarIr *grammar_ir_decode(const uint8_t *data, size_t len, int32_t vocab, cha
   if (ok && ir->n_classes && !(ir->classes = calloc(ir->n_classes, sizeof *ir->classes)))
     ok = false;
   if (ok && ir->n_forbids && !(ir->forbids = calloc(ir->n_forbids, sizeof *ir->forbids)))
+    ok = false;
+  if (ok && ir->n_spans && !(ir->spans = calloc(ir->n_spans, sizeof *ir->spans)))
     ok = false;
   if (!ok)
   {
@@ -193,6 +209,12 @@ GrammarIr *grammar_ir_decode(const uint8_t *data, size_t len, int32_t vocab, cha
     ir->elems[i].kind = p[0];
     p += 4;
     ok = get_u32(&p, end, &ir->elems[i].a) && get_u32(&p, end, &ir->elems[i].b);
+  }
+  for (uint32_t i = 0; ok && i < ir->n_spans; i++)
+  {
+    ok = get_u32(&p, end, &ir->spans[i].cls) && get_u32(&p, end, &tmp) && get_u32(&p, end, &ir->spans[i].min) &&
+         get_u32(&p, end, &ir->spans[i].max);
+    ir->spans[i].forbid = (int32_t)tmp;
   }
   if (ok && ir->n_bytes)
     memcpy(ir->bytes, p, ir->n_bytes), p += ir->n_bytes;

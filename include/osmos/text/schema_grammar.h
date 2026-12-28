@@ -32,16 +32,36 @@ int32_t schema_compile_sub_into(GrammarBuilder *b, const Json *root, const Json 
 /* Compile an unconstrained RFC 8259 JSON object (for response_format: { "type": "json_object" }). */
 int32_t schema_compile_json_object_into(GrammarBuilder *b, char err[OSMOS_ERR]);
 
-/* Compile any valid RFC 8259 JSON value (for untyped tool arguments). */
-int32_t schema_compile_json_value_into(GrammarBuilder *b, char err[OSMOS_ERR]);
+/* how a dialect writes a string parameter as bare text */
+typedef struct SchemaTextFmt
+{
+  const char *forbid; /* text a value cannot hold: its close (NULL: a special token closes it) */
+  size_t forbid_len;
+  bool cdata; /* MiniCPM5's: a value may stand in <![CDATA[ ]]>, and outside one entities are read */
+  bool json_apart; /* DeepSeek's: JSON is written apart from text, so a value of any type is both */
+} SchemaTextFmt;
 
-/* Compile a JSON Schema whose type is "string" (or enum/const of strings) as an UNQUOTED raw UTF-8 body
- * for XML-argument tool dialects, optionally forbidding a closing tag sequence forbid_close (NULL = none).
- * Returns rule_id (>= 0) or -1 on error. */
-int32_t schema_compile_raw_string_into(GrammarBuilder *b, const Json *schema, const char *forbid_close,
-                                       size_t forbid_len, char err[OSMOS_ERR]);
-int32_t schema_compile_raw_string_sub_into(GrammarBuilder *b, const Json *root, const Json *schema,
-                                           const char *forbid_close, size_t forbid_len, char err[OSMOS_ERR]);
+/* a parameter's rules: the strings its schema takes, as text, and its other values, as JSON (-1: it takes none) */
+typedef struct SchemaParamRules
+{
+  int32_t text, json;
+} SchemaParamRules;
+
+/* schema NULL: any value. $ref read against root */
+bool schema_compile_param_into(GrammarBuilder *b, const Json *root, const Json *schema, const SchemaTextFmt *fmt,
+                               SchemaParamRules *out, char err[OSMOS_ERR]);
+
+/* schema with its $ref and allOf merged in, the caller's to free (NULL with err) */
+Json *schema_flatten(const Json *root, const Json *schema, char err[OSMOS_ERR]);
+
+typedef struct SchemaKey
+{
+  const char *s;
+  size_t len;
+} SchemaKey;
+/* a name of cls's characters, none of keys[0..n) (sorted here) */
+int32_t schema_compile_key_except_into(GrammarBuilder *b, SchemaKey *keys, size_t n, const GramByteClass *cls,
+                                       char err[OSMOS_ERR]);
 
 /* Standalone convenience wrapper: build a complete GrammarIr for schema (or json_object if json_object_only)
  * with optional surrounding JSON whitespace and stop_tokens. */

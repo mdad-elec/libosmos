@@ -15,6 +15,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define DG_TAG_MAX 32 /* tokens in a tag */
+
 static bool family_of(const Dialect *d, FamilyKind *out)
 {
   if (!d || !d->arch)
@@ -198,7 +200,7 @@ bool dialect_constraint_active(const DialectConstraint *c)
 
 /* ---- Shared Grammar Builder Helpers ---- */
 
-bool dg_tag_is_special_tok(const Tokenizer *tok, const char *s, int32_t *out_id)
+static bool dg_tag_is_special_tok(const Tokenizer *tok, const char *s, int32_t *out_id)
 {
   if (!tok || !s || !*s)
     return false;
@@ -212,7 +214,91 @@ bool dg_tag_is_special_tok(const Tokenizer *tok, const char *s, int32_t *out_id)
   return false;
 }
 
-GramElem dg_emit_tag(BuildCtx *bc, const char *s)
+void dg_elem(DgSeq *s, GramElem e)
+{
+  if (s->n == DG_SEQ_MAX)
+    s->bad = true;
+  else
+    s->e[s->n++] = e;
+}
+
+void dg_rule(DgSeq *s, int32_t rule)
+{
+  s->bad |= rule < 0;
+  dg_elem(s, gram_elem_rule(rule));
+}
+
+void dg_text(BuildCtx *bc, DgSeq *s, const char *text)
+{
+  if (*text)
+    dg_elem(s, gram_build_lit(bc->b, text, strlen(text)));
+}
+
+/* tag's tokens: 0 where no special token is in it, -1 past DG_TAG_MAX */
+static int64_t tag_ids(const BuildCtx *bc, const char *tag, int32_t ids[DG_TAG_MAX])
+{
+  if (!dg_tag_has_special(bc, tag))
+    return 0;
+  const int64_t n = tokenizer_encode(bc->tok, tag, strlen(tag), true, ids, DG_TAG_MAX);
+  return n > DG_TAG_MAX ? -1 : n;
+}
+
+void dg_tag(BuildCtx *bc, DgSeq *s, const char *tag)
+{
+  int32_t ids[DG_TAG_MAX];
+  const int64_t n = tag_ids(bc, tag, ids);
+  if (n <= 0)
+  {
+    s->bad |= n < 0;
+    dg_text(bc, s, tag);
+    return;
+  }
+  const char *run = tag, *at = tag; /* [run, at): text since the last special token */
+  for (int64_t i = 0; i < n; i++)
+  {
+    char piece[TOKENIZER_PIECE_MAX];
+    const int len = tokenizer_piece(bc->tok, ids[i], true, piece);
+    if (len > 0 && tokenizer_special(bc->tok, ids[i]))
+    {
+      if (at > run)
+        dg_elem(s, gram_build_lit(bc->b, run, (size_t)(at - run)));
+      dg_elem(s, gram_elem_tok(ids[i]));
+      run = at + len;
+    }
+    at += len > 0 ? len : 0;
+  }
+  s->bad |= at != tag + strlen(tag);
+  dg_text(bc, s, run);
+}
+
+bool dg_add(BuildCtx *bc, int32_t rule, const DgSeq *s)
+{
+  return !s->bad && rule >= 0 && gram_build_add_alt(bc->b, rule, s->e, s->n);
+}
+
+int32_t dg_rule_of(BuildCtx *bc, const DgSeq *s)
+{
+  const int32_t r = gram_build_rule(bc->b);
+  return dg_add(bc, r, s) ? r : -1;
+}
+
+bool dg_tag_has_special(const BuildCtx *bc, const char *tag)
+{
+  return bc->tok && tokenizer_has_special(bc->tok, tag, strlen(tag));
+}
+
+/* tag cannot be written: its special token banned, else its text forbidden */
+static bool ban_tag(BuildCtx *bc, const char *tag)
+{
+  int32_t ids[DG_TAG_MAX];
+  const int64_t n = tag_ids(bc, tag, ids);
+  for (int64_t i = 0; i < n; i++)
+    if (tokenizer_special(bc->tok, ids[i]))
+      return gram_build_add_ban(bc->b, ids[i]);
+  return n == 0 && gram_build_add_forbid(bc->b, tag, strlen(tag)) >= 0;
+}
+
+static GramElem dg_emit_tag(BuildCtx *bc, const char *s)
 {
   int32_t id = -1;
   if (dg_tag_is_special_tok(bc->tok, s, &id))
@@ -220,27 +306,9 @@ GramElem dg_emit_tag(BuildCtx *bc, const char *s)
   return gram_build_lit(bc->b, s, strlen(s));
 }
 
-int32_t dg_ws(BuildCtx *bc)
-{
-  if (bc->r_ws >= 0)
-    return bc->r_ws;
-  GramByteClass c;
-  gram_class_clear(&c);
-  gram_class_set(&c, ' ');
-  gram_class_set(&c, '\t');
-  gram_class_set(&c, '\n');
-  gram_class_set(&c, '\r');
-  const int32_t ci = gram_build_add_class(bc->b, &c);
-  const int32_t r = gram_build_rule(bc->b);
-  if (ci < 0 || r < 0)
-    return -1;
-  const GramElem more[2] = {gram_elem_class(ci), gram_elem_rule(r)};
-  if (!gram_build_add_alt(bc->b, r, NULL, 0) || !gram_build_add_alt(bc->b, r, more, 2))
-    return -1;
-  return bc->r_ws = r;
-}
+int32_t dg_ws(BuildCtx *bc) { return bc->r_ws >= 0 ? bc->r_ws : (bc->r_ws = gram_build_ws(bc->b)); }
 
-int32_t dg_c_utf8_all(BuildCtx *bc)
+static int32_t dg_c_utf8_all(BuildCtx *bc)
 {
   if (bc->c_utf8_all >= 0)
     return bc->c_utf8_all;
@@ -252,37 +320,12 @@ int32_t dg_c_utf8_all(BuildCtx *bc)
   return bc->c_utf8_all = gram_build_add_class(bc->b, &c);
 }
 
-/* Safe non-empty XML/DSML/ATEM parameter name: printable ASCII excluding <, >, ", =, and control chars */
-int32_t dg_param_name(BuildCtx *bc)
-{
-  if (bc->r_param_name >= 0)
-    return bc->r_param_name;
-  GramByteClass c;
-  gram_class_clear(&c);
-  gram_class_set_range(&c, 0x21u, 0x7Eu);
-  gram_class_clr(&c, '<');
-  gram_class_clr(&c, '>');
-  gram_class_clr(&c, '"');
-  gram_class_clr(&c, '=');
-  const int32_t ci = gram_build_add_class(bc->b, &c);
-  const int32_t r = gram_build_rule(bc->b);
-  const int32_t rt = gram_build_rule(bc->b);
-  if (ci < 0 || r < 0 || rt < 0)
-    return -1;
-  const GramElem e1[2] = {gram_elem_class(ci), gram_elem_rule(rt)};
-  if (!gram_build_add_alt(bc->b, rt, NULL, 0) || !gram_build_add_alt(bc->b, rt, e1, 2) ||
-      !gram_build_add_alt(bc->b, r, e1, 2))
-    return -1;
-  return bc->r_param_name = r;
-}
-
-/* Match free body up to closing tag (if close_tag is special tok, all valid UTF-8; else FORBID_STAR(close_tag)) */
 int32_t dg_free_until_tag(BuildCtx *bc, const char *close_tag)
 {
   const int32_t r = gram_build_rule(bc->b);
   if (r < 0)
     return -1;
-  if (!close_tag || dg_tag_is_special_tok(bc->tok, close_tag, NULL))
+  if (dg_tag_has_special(bc, close_tag))
   {
     const int32_t ca = dg_c_utf8_all(bc);
     if (ca < 0)
@@ -316,17 +359,6 @@ static int32_t bc_think_until_close(BuildCtx *bc, const char *close_tag)
   return gram_build_add_alt(bc->b, r, e, 2) ? r : -1;
 }
 
-/* Emit DeepSeek tag split around CHAT_DSML so special token "｜DSML｜" matches when special! */
-bool dg_emit_dsml_tag(BuildCtx *bc, GramElem *out, uint32_t *n, const char *prefix, const char *suffix)
-{
-  if (prefix && *prefix)
-    out[(*n)++] = gram_build_lit(bc->b, prefix, strlen(prefix));
-  out[(*n)++] = dg_emit_tag(bc, CHAT_DSML);
-  if (suffix && *suffix)
-    out[(*n)++] = gram_build_lit(bc->b, suffix, strlen(suffix));
-  return gram_build_ok(bc->b);
-}
-
 /* ---- Stop Tokens & Prompt-Opened Thinking Trigger ---- */
 
 static bool add_dialect_stops(BuildCtx *bc)
@@ -348,14 +380,9 @@ static bool add_dialect_stops(BuildCtx *bc)
   return true;
 }
 
-static bool is_prompt_opened_family(FamilyKind fam)
-{
-  return fam == FAM_HY4 || fam == FAM_QWEN || fam == FAM_DS4 || fam == FAM_MC5;
-}
-
 static bool configure_prompt_trigger(BuildCtx *bc, const DialectConstraint *c, bool ban_stops)
 {
-  if (!is_prompt_opened_family(bc->fam) || !c->prompt_opened_think || !bc->d->think_end)
+  if (!bc->d->think_start || !c->prompt_opened_think || !bc->d->think_end)
     return true;
   if (!bc->tok)
     return true; /* byte-level test mode wraps thinking directly in CFG root */
@@ -366,6 +393,22 @@ static bool configure_prompt_trigger(BuildCtx *bc, const DialectConstraint *c, b
 }
 
 /* ---- Build tool_choice: "none" (no response_format) ---- */
+
+/* a model kept from a call may write another token its parse refuses (a second end of thinking): those too. a
+   block-shaped dialect's are its own blocks' headers */
+static bool ban_refused(BuildCtx *bc)
+{
+  const Dialect *d = bc->d;
+  for (size_t i = 0; bc->tok && !d->header && d->refused && d->refused[i]; i++)
+  {
+    const char *t = d->refused[i];
+    const int32_t id = tokenizer_find(bc->tok, t);
+    if (id >= 0 && tokenizer_special(bc->tok, id) && strcmp(t, d->eos) && (!d->eos2 || strcmp(t, d->eos2)) &&
+        !gram_build_add_ban(bc->b, id))
+      return false;
+  }
+  return true;
+}
 
 static GrammarIr *build_tool_none_only(BuildCtx *bc, const DialectConstraint *c)
 {
@@ -396,55 +439,12 @@ static GrammarIr *build_tool_none_only(BuildCtx *bc, const DialectConstraint *c)
     return gram_build_finish(bc->b, bc->err);
   }
 
-  /* All other 8 families: ultra-fast GRAM_MODE_BAN forbidding tool-call opener token(s) & byte string(s) */
+  /* the others write freely, but for what the dialect says opens a call or its parse refuses */
   if (!gram_build_set_mode(bc->b, GRAM_MODE_BAN, 0) || !configure_prompt_trigger(bc, c, false))
     return NULL;
 
-  int32_t id = -1;
-  switch (bc->fam)
-  {
-  case FAM_HY4:
-    if (!bc->d->hy4)
-      return osmos_fail(bc->err, "grammar: hy4 dialect missing template tokens"), NULL;
-    if (dg_tag_is_special_tok(bc->tok, bc->d->hy4->calls, &id))
-      gram_build_add_ban(bc->b, id);
-    else
-      gram_build_add_forbid(bc->b, bc->d->hy4->calls, strlen(bc->d->hy4->calls));
-    if (dg_tag_is_special_tok(bc->tok, bc->d->hy4->call, &id))
-      gram_build_add_ban(bc->b, id);
-    else
-      gram_build_add_forbid(bc->b, bc->d->hy4->call, strlen(bc->d->hy4->call));
-    break;
-  case FAM_QWEN:
-    if (dg_tag_is_special_tok(bc->tok, QCHAT_CALL_OPEN, &id))
-      gram_build_add_ban(bc->b, id);
-    else
-      gram_build_add_forbid(bc->b, QCHAT_CALL_OPEN, strlen(QCHAT_CALL_OPEN));
-    break;
-  case FAM_DS4:
-    if (dg_tag_is_special_tok(bc->tok, CHAT_DSML, &id))
-      gram_build_add_ban(bc->b, id);
-    else
-      gram_build_add_forbid(bc->b, CHAT_CALLS_OPEN, strlen(CHAT_CALLS_OPEN));
-    break;
-  case FAM_MC5:
-    gram_build_add_forbid(bc->b, MCHAT_CALL_OPEN, strlen(MCHAT_CALL_OPEN));
-    break;
-  case FAM_M5:
-    if (dg_tag_is_special_tok(bc->tok, M5CHAT_CALLS, &id))
-      gram_build_add_ban(bc->b, id);
-    else
-      gram_build_add_forbid(bc->b, M5CHAT_CALLS, strlen(M5CHAT_CALLS));
-    break;
-  case FAM_INK2:
-    if (dg_tag_is_special_tok(bc->tok, ICHAT_CALL, &id))
-      gram_build_add_ban(bc->b, id);
-    else
-      gram_build_add_forbid(bc->b, ICHAT_CALL, strlen(ICHAT_CALL));
-    break;
-  case FAM_MUSE:
-    break;
-  }
+  if (!ban_tag(bc, bc->d->calls_open) || !ban_refused(bc))
+    return osmos_fail(bc->err, "grammar: build failed"), NULL;
   return gram_build_finish(bc->b, bc->err);
 }
 
@@ -514,7 +514,7 @@ GrammarIr *dialect_grammar_build(const Dialect *d, const Tokenizer *tok, const D
     return free(sel), tool_list_free(&tl), osmos_fail(err, "grammar: out of memory"), NULL;
 
   BuildCtx bc = {
-      .d = d, .tok = tok, .b = b, .fam = fam, .err = err, .r_ws = -1, .c_utf8_all = -1, .r_param_name = -1};
+      .d = d, .tok = tok, .b = b, .fam = fam, .err = err, .r_ws = -1, .c_utf8_all = -1, .r_any_params = -1};
 
   /* Fast path: tool_choice == "none" with no response_format */
   if (c->tool_choice == TC_NONE && c->rf_kind == RF_NONE)
@@ -565,7 +565,7 @@ GrammarIr *dialect_grammar_build(const Dialect *d, const Tokenizer *tok, const D
   /* Assemble dialect-level root rule */
   int32_t r_root = -1;
 
-  if (is_prompt_opened_family(fam))
+  if (d->think_start)
   {
     const int32_t r_body = gram_build_rule(b);
     if (r_body < 0)
@@ -708,9 +708,13 @@ GrammarIr *dialect_grammar_build(const Dialect *d, const Tokenizer *tok, const D
       const int32_t r_content = (r_json >= 0) ? r_json : dg_free_until_tag(&bc, ICHAT_END);
       if (r_content < 0)
         goto fail;
-      const GramElem txt_blk[4] = {dg_emit_tag(&bc, ICHAT_MODEL), dg_emit_tag(&bc, ICHAT_TEXT),
-                                   gram_elem_rule(r_content), dg_emit_tag(&bc, ICHAT_END)};
+      const GramElem txt_blk[6] = {dg_emit_tag(&bc, ICHAT_MODEL), dg_emit_tag(&bc, ICHAT_TEXT),
+                                   gram_elem_rule(r_content), dg_emit_tag(&bc, ICHAT_END), gram_elem_rule(ws),
+                                   gram_elem_rule(r_calls)};
       if (!gram_build_add_alt(b, r_body, txt_blk, 4))
+        goto fail;
+      /* text, then the calls it announces */
+      if (allow_calls && r_json < 0 && !gram_build_add_alt(b, r_body, txt_blk, 6))
         goto fail;
     }
     if (allow_calls)
@@ -732,6 +736,7 @@ GrammarIr *dialect_grammar_build(const Dialect *d, const Tokenizer *tok, const D
      *   next  ::= <|start|> "assistant to=" dispatch
      *   dispatch ::= "self" <|message|> UNTIL(<|eom|>) next
      *              | "user" <|message|> (r_json | free)       [if allow_answer]
+     *              | "commentary" <|message|> UNTIL(<|eom|>) next   [if text may come before the calls]
      *              | r_calls                                   [if allow_calls]
      */
     const int32_t r_first = gram_build_rule(b);
@@ -762,6 +767,10 @@ GrammarIr *dialect_grammar_build(const Dialect *d, const Tokenizer *tok, const D
     }
     if (allow_calls)
     {
+      const GramElem d_said[4] = {gram_build_lit(b, "commentary", 10), dg_emit_tag(&bc, MUSECHAT_MSG),
+                                  gram_elem_rule(r_th), gram_elem_rule(r_next)};
+      if (allow_answer && r_json < 0 && !gram_build_add_alt(b, r_disp, d_said, 4))
+        goto fail;
       const GramElem d_call = gram_elem_rule(r_calls);
       if (!gram_build_add_alt(b, r_disp, &d_call, 1))
         goto fail;
@@ -778,7 +787,9 @@ GrammarIr *dialect_grammar_build(const Dialect *d, const Tokenizer *tok, const D
   return ir;
 
 fail:
-  if (!err[0])
+  if (!gram_build_ok(b))
+    osmos_fail(err, "the tools or schema are too large: %s", gram_build_why(b));
+  else if (!err[0])
     osmos_fail(err, "grammar: failed to build dialect grammar");
   gram_build_destroy(b);
   free(sel), tool_list_free(&tl);

@@ -233,6 +233,32 @@ static uint8_t build_node(TrieBuild *tb, uint32_t node_idx, uint32_t lo, uint32_
   return sub_flags;
 }
 
+static uint16_t count_chars(const uint8_t *p, uint16_t len)
+{
+  uint16_t n = 0;
+  for (uint16_t i = 0; i < len; i++)
+    n += (p[i] & 0xC0u) != 0x80u;
+  return n;
+}
+
+/* a counting sort: a piece has at most TOKENIZER_PIECE_MAX characters */
+static void sort_plain_by_chars(VocabTrie *vt)
+{
+  uint32_t at[TOKENIZER_PIECE_MAX + 1] = {0}; /* at[n]: how many have more than n, then the next place for n */
+  for (int32_t i = 0; i < vt->vocab; i++)
+    if (!vt->is_special[i] && !vt->tok_flags[i])
+      at[count_chars(vt->piece_bytes + vt->piece_off[i], vt->piece_len[i]) - 1u]++, vt->n_by_chars++;
+  for (uint32_t n = TOKENIZER_PIECE_MAX; n > 0; n--)
+    at[n - 1u] += at[n];
+  for (int32_t i = 0; i < vt->vocab; i++)
+    if (!vt->is_special[i] && !vt->tok_flags[i])
+    {
+      const uint16_t n = count_chars(vt->piece_bytes + vt->piece_off[i], vt->piece_len[i]);
+      const uint32_t k = at[n]++;
+      vt->by_chars[k] = i, vt->n_chars[k] = n;
+    }
+}
+
 static void bit_set(uint32_t *bs, int32_t id) { bs[(uint32_t)id >> 5] |= UINT32_C(1) << ((uint32_t)id & 31u); }
 
 VocabTrie *vocab_trie_create_raw(int32_t vocab, const char *const *pieces, const uint16_t *lens,
@@ -268,10 +294,14 @@ VocabTrie *vocab_trie_create_raw(int32_t vocab, const char *const *pieces, const
   vt->bs_all_utf8 = calloc(vt->mask_words, sizeof *vt->bs_all_utf8);
   vt->bs_no_lt = calloc(vt->mask_words, sizeof *vt->bs_no_lt);
   vt->bs_json_str = calloc(vt->mask_words, sizeof *vt->bs_json_str);
+  vt->bs_plain = calloc(vt->mask_words, sizeof *vt->bs_plain);
+  vt->by_chars = malloc((n_normal ? n_normal : 1u) * sizeof *vt->by_chars);
+  vt->n_chars = malloc((n_normal ? n_normal : 1u) * sizeof *vt->n_chars);
   SortItem *items = n_normal ? malloc(n_normal * sizeof *items) : NULL;
 
   if (!vt->is_special || !vt->piece_off || !vt->piece_len || !vt->tok_flags || !vt->piece_bytes ||
-      !vt->bs_all_nonspec || !vt->bs_all_utf8 || !vt->bs_no_lt || !vt->bs_json_str || (n_normal && !items))
+      !vt->bs_all_nonspec || !vt->bs_all_utf8 || !vt->bs_no_lt || !vt->bs_json_str || !vt->bs_plain || !vt->by_chars ||
+      !vt->n_chars || (n_normal && !items))
   {
     free(items);
     vocab_trie_destroy(vt);
@@ -301,11 +331,14 @@ VocabTrie *vocab_trie_create_raw(int32_t vocab, const char *const *pieces, const
         bit_set(vt->bs_no_lt, i);
       if (!(fl & (TF_CTRL | TF_QUOTE | TF_BSLASH)))
         bit_set(vt->bs_json_str, i);
+      if (!fl)
+        bit_set(vt->bs_plain, i);
     }
     items[ni++] = (SortItem){(uint32_t)off, lens[i], i};
     off += lens[i];
   }
   vt->piece_bytes_len = off;
+  sort_plain_by_chars(vt);
 
   if (n_normal > 1u)
   {
@@ -432,6 +465,9 @@ void vocab_trie_destroy(VocabTrie *vt)
   free(vt->bs_all_utf8);
   free(vt->bs_no_lt);
   free(vt->bs_json_str);
+  free(vt->bs_plain);
+  free(vt->by_chars);
+  free(vt->n_chars);
   free(vt);
 }
 

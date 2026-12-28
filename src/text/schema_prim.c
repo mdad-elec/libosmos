@@ -16,61 +16,56 @@ int32_t schema_byte_range_class(SchemaCtx *ctx, unsigned lo, unsigned hi)
 
 /* ---- Lazy RFC 8259 JSON Primitive Rules ---- */
 
-int32_t schema_c_jstr_unesc(SchemaCtx *ctx)
+GramByteClass schema_jstr_class(void)
 {
-  if (ctx->c_jstr_unesc >= 0)
-    return ctx->c_jstr_unesc;
   GramByteClass c;
   gram_class_clear(&c);
   gram_class_set_range(&c, 0x20u, 0x7Fu);
   gram_class_clr(&c, '"');
   gram_class_clr(&c, '\\');
-  gram_class_set(&c, 128u);
-  ctx->c_jstr_unesc = gram_build_add_class(ctx->b, &c);
-  if (ctx->c_jstr_unesc < 0)
+  gram_class_set(&c, GRAM_CLASS_NON_ASCII);
+  gram_class_set(&c, GRAM_CLASS_JSON_ESC);
+  return c;
+}
+
+int32_t schema_c_jstr_unesc(SchemaCtx *ctx)
+{
+  if (ctx->p->c_jstr_unesc >= 0)
+    return ctx->p->c_jstr_unesc;
+  GramByteClass c = schema_jstr_class();
+  gram_class_clr(&c, GRAM_CLASS_JSON_ESC);
+  ctx->p->c_jstr_unesc = gram_build_add_class(ctx->b, &c);
+  if (ctx->p->c_jstr_unesc < 0)
     schema_fail(ctx, "schema: grammar class limit exceeded");
-  return ctx->c_jstr_unesc;
+  return ctx->p->c_jstr_unesc;
 }
 
 int32_t schema_c_utf8_all(SchemaCtx *ctx)
 {
-  if (ctx->c_utf8_all >= 0)
-    return ctx->c_utf8_all;
+  if (ctx->p->c_utf8_all >= 0)
+    return ctx->p->c_utf8_all;
   GramByteClass c;
   c.bits[0] = ~UINT64_C(0);
   c.bits[1] = ~UINT64_C(0);
   c.bits[2] = UINT64_C(1);
   c.bits[3] = 0;
-  ctx->c_utf8_all = gram_build_add_class(ctx->b, &c);
-  if (ctx->c_utf8_all < 0)
+  ctx->p->c_utf8_all = gram_build_add_class(ctx->b, &c);
+  if (ctx->p->c_utf8_all < 0)
     schema_fail(ctx, "schema: grammar class limit exceeded");
-  return ctx->c_utf8_all;
+  return ctx->p->c_utf8_all;
 }
 
 int32_t schema_r_ws(SchemaCtx *ctx)
 {
-  if (ctx->r_ws >= 0)
-    return ctx->r_ws;
-  GramByteClass c;
-  gram_class_clear(&c);
-  gram_class_set(&c, ' ');
-  gram_class_set(&c, '\t');
-  gram_class_set(&c, '\n');
-  gram_class_set(&c, '\r');
-  const int32_t cidx = gram_build_add_class(ctx->b, &c);
-  const int32_t r = gram_build_rule(ctx->b);
-  if (cidx < 0 || r < 0)
-    return schema_fail(ctx, "schema: grammar rule limit exceeded"), -1;
-  const GramElem more[2] = {gram_elem_class(cidx), gram_elem_rule(r)};
-  if (!gram_build_add_alt(ctx->b, r, NULL, 0) || !gram_build_add_alt(ctx->b, r, more, 2))
-    return schema_fail(ctx, "schema: grammar build failed"), -1;
-  return ctx->r_ws = r;
+  if (ctx->p->r_ws < 0 && (ctx->p->r_ws = gram_build_ws(ctx->b)) < 0)
+    schema_fail(ctx, "schema: grammar rule limit exceeded");
+  return ctx->p->r_ws;
 }
 
 int32_t schema_r_digit(SchemaCtx *ctx)
 {
-  if (ctx->r_digit >= 0)
-    return ctx->r_digit;
+  if (ctx->p->r_digit >= 0)
+    return ctx->p->r_digit;
   const int32_t cidx = schema_byte_range_class(ctx, '0', '9');
   const int32_t r = gram_build_rule(ctx->b);
   if (cidx < 0 || r < 0)
@@ -78,13 +73,13 @@ int32_t schema_r_digit(SchemaCtx *ctx)
   const GramElem e = gram_elem_class(cidx);
   if (!gram_build_add_alt(ctx->b, r, &e, 1))
     return schema_fail(ctx, "schema: grammar build failed"), -1;
-  return ctx->r_digit = r;
+  return ctx->p->r_digit = r;
 }
 
 int32_t schema_r_digit19(SchemaCtx *ctx)
 {
-  if (ctx->r_digit19 >= 0)
-    return ctx->r_digit19;
+  if (ctx->p->r_digit19 >= 0)
+    return ctx->p->r_digit19;
   const int32_t cidx = schema_byte_range_class(ctx, '1', '9');
   const int32_t r = gram_build_rule(ctx->b);
   if (cidx < 0 || r < 0)
@@ -92,13 +87,13 @@ int32_t schema_r_digit19(SchemaCtx *ctx)
   const GramElem e = gram_elem_class(cidx);
   if (!gram_build_add_alt(ctx->b, r, &e, 1))
     return schema_fail(ctx, "schema: grammar build failed"), -1;
-  return ctx->r_digit19 = r;
+  return ctx->p->r_digit19 = r;
 }
 
 int32_t schema_r_digits(SchemaCtx *ctx)
 {
-  if (ctx->r_digits >= 0)
-    return ctx->r_digits;
+  if (ctx->p->r_digits >= 0)
+    return ctx->p->r_digits;
   const int32_t d = schema_r_digit(ctx);
   const int32_t r = gram_build_rule(ctx->b);
   if (d < 0 || r < 0)
@@ -106,13 +101,13 @@ int32_t schema_r_digits(SchemaCtx *ctx)
   const GramElem more[2] = {gram_elem_rule(d), gram_elem_rule(r)};
   if (!gram_build_add_alt(ctx->b, r, NULL, 0) || !gram_build_add_alt(ctx->b, r, more, 2))
     return schema_fail(ctx, "schema: grammar build failed"), -1;
-  return ctx->r_digits = r;
+  return ctx->p->r_digits = r;
 }
 
 int32_t schema_r_digits1(SchemaCtx *ctx)
 {
-  if (ctx->r_digits1 >= 0)
-    return ctx->r_digits1;
+  if (ctx->p->r_digits1 >= 0)
+    return ctx->p->r_digits1;
   const int32_t d = schema_r_digit(ctx), ds = schema_r_digits(ctx);
   const int32_t r = gram_build_rule(ctx->b);
   if (d < 0 || ds < 0 || r < 0)
@@ -120,26 +115,26 @@ int32_t schema_r_digits1(SchemaCtx *ctx)
   const GramElem e[2] = {gram_elem_rule(d), gram_elem_rule(ds)};
   if (!gram_build_add_alt(ctx->b, r, e, 2))
     return schema_fail(ctx, "schema: grammar build failed"), -1;
-  return ctx->r_digits1 = r;
+  return ctx->p->r_digits1 = r;
 }
 
 int32_t schema_r_zero_star(SchemaCtx *ctx)
 {
-  if (ctx->r_zero_star >= 0)
-    return ctx->r_zero_star;
+  if (ctx->p->r_zero_star >= 0)
+    return ctx->p->r_zero_star;
   const int32_t r = gram_build_rule(ctx->b);
   if (r < 0)
     return -1;
   const GramElem more[2] = {gram_build_lit(ctx->b, "0", 1), gram_elem_rule(r)};
   if (!gram_build_add_alt(ctx->b, r, NULL, 0) || !gram_build_add_alt(ctx->b, r, more, 2))
     return schema_fail(ctx, "schema: grammar build failed"), -1;
-  return ctx->r_zero_star = r;
+  return ctx->p->r_zero_star = r;
 }
 
 int32_t schema_r_zero_plus(SchemaCtx *ctx)
 {
-  if (ctx->r_zero_plus >= 0)
-    return ctx->r_zero_plus;
+  if (ctx->p->r_zero_plus >= 0)
+    return ctx->p->r_zero_plus;
   const int32_t zs = schema_r_zero_star(ctx);
   const int32_t r = gram_build_rule(ctx->b);
   if (zs < 0 || r < 0)
@@ -147,13 +142,13 @@ int32_t schema_r_zero_plus(SchemaCtx *ctx)
   const GramElem e[2] = {gram_build_lit(ctx->b, "0", 1), gram_elem_rule(zs)};
   if (!gram_build_add_alt(ctx->b, r, e, 2))
     return schema_fail(ctx, "schema: grammar build failed"), -1;
-  return ctx->r_zero_plus = r;
+  return ctx->p->r_zero_plus = r;
 }
 
 int32_t schema_r_frac_pos(SchemaCtx *ctx)
 {
-  if (ctx->r_frac_pos >= 0)
-    return ctx->r_frac_pos;
+  if (ctx->p->r_frac_pos >= 0)
+    return ctx->p->r_frac_pos;
   const int32_t zs = schema_r_zero_star(ctx), d19 = schema_r_digit19(ctx), ds = schema_r_digits(ctx);
   const int32_t r = gram_build_rule(ctx->b);
   if (zs < 0 || d19 < 0 || ds < 0 || r < 0)
@@ -161,13 +156,13 @@ int32_t schema_r_frac_pos(SchemaCtx *ctx)
   const GramElem e[3] = {gram_elem_rule(zs), gram_elem_rule(d19), gram_elem_rule(ds)};
   if (!gram_build_add_alt(ctx->b, r, e, 3))
     return schema_fail(ctx, "schema: grammar build failed"), -1;
-  return ctx->r_frac_pos = r;
+  return ctx->p->r_frac_pos = r;
 }
 
 int32_t schema_r_esc(SchemaCtx *ctx)
 {
-  if (ctx->r_esc >= 0)
-    return ctx->r_esc;
+  if (ctx->p->r_esc >= 0)
+    return ctx->p->r_esc;
   GramByteClass simple, hex;
   gram_class_clear(&simple);
   const char *sc = "\"\\/bfnrt";
@@ -189,20 +184,20 @@ int32_t schema_r_esc(SchemaCtx *ctx)
                           gram_elem_class(ch), gram_elem_class(ch)};
   if (!gram_build_add_alt(ctx->b, r, &e1, 1) || !gram_build_add_alt(ctx->b, r, e2, 5))
     return schema_fail(ctx, "schema: grammar build failed"), -1;
-  return ctx->r_esc = r;
+  return ctx->p->r_esc = r;
 }
 
 int32_t schema_r_str_body(SchemaCtx *ctx)
 {
-  if (ctx->r_str_body >= 0)
-    return ctx->r_str_body;
+  if (ctx->p->r_str_body >= 0)
+    return ctx->p->r_str_body;
   const int32_t cj = schema_c_jstr_unesc(ctx);
   const int32_t re = schema_r_esc(ctx);
   const int32_t rb = gram_build_rule(ctx->b);
   const int32_t rt = gram_build_rule(ctx->b);
   if (cj < 0 || re < 0 || rb < 0 || rt < 0)
     return -1;
-  ctx->r_str_body = rb;
+  ctx->p->r_str_body = rb;
   const GramElem eb[2] = {gram_elem_utf8_star(cj), gram_elem_rule(rt)};
   const GramElem et_end = gram_build_lit(ctx->b, "\"", 1);
   const GramElem et_esc[3] = {gram_build_lit(ctx->b, "\\", 1), gram_elem_rule(re), gram_elem_rule(rb)};
@@ -214,8 +209,8 @@ int32_t schema_r_str_body(SchemaCtx *ctx)
 
 int32_t schema_r_string(SchemaCtx *ctx)
 {
-  if (ctx->r_string >= 0)
-    return ctx->r_string;
+  if (ctx->p->r_string >= 0)
+    return ctx->p->r_string;
   const int32_t rb = schema_r_str_body(ctx);
   const int32_t r = gram_build_rule(ctx->b);
   if (rb < 0 || r < 0)
@@ -223,20 +218,20 @@ int32_t schema_r_string(SchemaCtx *ctx)
   const GramElem e[2] = {gram_build_lit(ctx->b, "\"", 1), gram_elem_rule(rb)};
   if (!gram_build_add_alt(ctx->b, r, e, 2))
     return schema_fail(ctx, "schema: grammar build failed"), -1;
-  return ctx->r_string = r;
+  return ctx->p->r_string = r;
 }
 
 int32_t schema_r_str_any(SchemaCtx *ctx)
 {
-  if (ctx->r_str_any >= 0)
-    return ctx->r_str_any;
+  if (ctx->p->r_str_any >= 0)
+    return ctx->p->r_str_any;
   const int32_t cj = schema_c_jstr_unesc(ctx);
   const int32_t re = schema_r_esc(ctx);
   const int32_t ra = gram_build_rule(ctx->b);
   const int32_t rt = gram_build_rule(ctx->b);
   if (cj < 0 || re < 0 || ra < 0 || rt < 0)
     return -1;
-  ctx->r_str_any = ra;
+  ctx->p->r_str_any = ra;
   const GramElem ea[2] = {gram_elem_utf8_star(cj), gram_elem_rule(rt)};
   const GramElem et_esc[3] = {gram_build_lit(ctx->b, "\\", 1), gram_elem_rule(re), gram_elem_rule(ra)};
   if (!gram_build_add_alt(ctx->b, ra, ea, 2) || !gram_build_add_alt(ctx->b, rt, NULL, 0) ||
@@ -247,8 +242,8 @@ int32_t schema_r_str_any(SchemaCtx *ctx)
 
 int32_t schema_r_str_char(SchemaCtx *ctx)
 {
-  if (ctx->r_str_char >= 0)
-    return ctx->r_str_char;
+  if (ctx->p->r_str_char >= 0)
+    return ctx->p->r_str_char;
   const int32_t cj = schema_c_jstr_unesc(ctx);
   const int32_t re = schema_r_esc(ctx);
   const int32_t r = gram_build_rule(ctx->b);
@@ -258,13 +253,13 @@ int32_t schema_r_str_char(SchemaCtx *ctx)
   const GramElem e2[2] = {gram_build_lit(ctx->b, "\\", 1), gram_elem_rule(re)};
   if (!gram_build_add_alt(ctx->b, r, &e1, 1) || !gram_build_add_alt(ctx->b, r, e2, 2))
     return schema_fail(ctx, "schema: grammar build failed"), -1;
-  return ctx->r_str_char = r;
+  return ctx->p->r_str_char = r;
 }
 
 int32_t schema_r_integer(SchemaCtx *ctx)
 {
-  if (ctx->r_integer >= 0)
-    return ctx->r_integer;
+  if (ctx->p->r_integer >= 0)
+    return ctx->p->r_integer;
   const int32_t d19 = schema_r_digit19(ctx), ds = schema_r_digits(ctx);
   const int32_t r = gram_build_rule(ctx->b);
   if (d19 < 0 || ds < 0 || r < 0)
@@ -275,13 +270,13 @@ int32_t schema_r_integer(SchemaCtx *ctx)
   if (!gram_build_add_alt(ctx->b, r, &e0, 1) || !gram_build_add_alt(ctx->b, r, epos, 2) ||
       !gram_build_add_alt(ctx->b, r, eneg, 3))
     return schema_fail(ctx, "schema: grammar build failed"), -1;
-  return ctx->r_integer = r;
+  return ctx->p->r_integer = r;
 }
 
 int32_t schema_r_number(SchemaCtx *ctx)
 {
-  if (ctx->r_number >= 0)
-    return ctx->r_number;
+  if (ctx->p->r_number >= 0)
+    return ctx->p->r_number;
   const int32_t d19 = schema_r_digit19(ctx), ds = schema_r_digits(ctx), d1 = schema_r_digits1(ctx);
   const int32_t r_int = gram_build_rule(ctx->b);
   const int32_t r_frac = gram_build_rule(ctx->b);
@@ -311,13 +306,13 @@ int32_t schema_r_number(SchemaCtx *ctx)
       !gram_build_add_alt(ctx->b, r_exp, NULL, 0) || !gram_build_add_alt(ctx->b, r_exp, e_some, 3) ||
       !gram_build_add_alt(ctx->b, r, n_pos, 3) || !gram_build_add_alt(ctx->b, r, n_neg, 4))
     return schema_fail(ctx, "schema: grammar build failed"), -1;
-  return ctx->r_number = r;
+  return ctx->p->r_number = r;
 }
 
 int32_t schema_r_boolean(SchemaCtx *ctx)
 {
-  if (ctx->r_boolean >= 0)
-    return ctx->r_boolean;
+  if (ctx->p->r_boolean >= 0)
+    return ctx->p->r_boolean;
   const int32_t r = gram_build_rule(ctx->b);
   if (r < 0)
     return -1;
@@ -325,30 +320,30 @@ int32_t schema_r_boolean(SchemaCtx *ctx)
   const GramElem ef = gram_build_lit(ctx->b, "false", 5);
   if (!gram_build_add_alt(ctx->b, r, &et, 1) || !gram_build_add_alt(ctx->b, r, &ef, 1))
     return schema_fail(ctx, "schema: grammar build failed"), -1;
-  return ctx->r_boolean = r;
+  return ctx->p->r_boolean = r;
 }
 
 int32_t schema_r_null(SchemaCtx *ctx)
 {
-  if (ctx->r_null >= 0)
-    return ctx->r_null;
+  if (ctx->p->r_null >= 0)
+    return ctx->p->r_null;
   const int32_t r = gram_build_rule(ctx->b);
   if (r < 0)
     return -1;
   const GramElem en = gram_build_lit(ctx->b, "null", 4);
   if (!gram_build_add_alt(ctx->b, r, &en, 1))
     return schema_fail(ctx, "schema: grammar build failed"), -1;
-  return ctx->r_null = r;
+  return ctx->p->r_null = r;
 }
 
 int32_t schema_r_object(SchemaCtx *ctx)
 {
-  if (ctx->r_object >= 0)
-    return ctx->r_object;
+  if (ctx->p->r_object >= 0)
+    return ctx->p->r_object;
   const int32_t r = gram_build_rule(ctx->b);
   if (r < 0)
     return -1;
-  ctx->r_object = r;
+  ctx->p->r_object = r;
 
   const int32_t ws = schema_r_ws(ctx);
   const int32_t str = schema_r_string(ctx);
@@ -376,12 +371,12 @@ int32_t schema_r_object(SchemaCtx *ctx)
 
 int32_t schema_r_array(SchemaCtx *ctx)
 {
-  if (ctx->r_array >= 0)
-    return ctx->r_array;
+  if (ctx->p->r_array >= 0)
+    return ctx->p->r_array;
   const int32_t r = gram_build_rule(ctx->b);
   if (r < 0)
     return -1;
-  ctx->r_array = r;
+  ctx->p->r_array = r;
 
   const int32_t ws = schema_r_ws(ctx);
   const int32_t val = schema_r_value(ctx);
@@ -403,12 +398,12 @@ int32_t schema_r_array(SchemaCtx *ctx)
 
 int32_t schema_r_value(SchemaCtx *ctx)
 {
-  if (ctx->r_value >= 0)
-    return ctx->r_value;
+  if (ctx->p->r_value >= 0)
+    return ctx->p->r_value;
   const int32_t r = gram_build_rule(ctx->b);
   if (r < 0)
     return -1;
-  ctx->r_value = r; /* reserve BEFORE calling r_object / r_array to break mutual recursion */
+  ctx->p->r_value = r; /* reserve BEFORE calling r_object / r_array to break mutual recursion */
 
   const int32_t subs[6] = {schema_r_object(ctx), schema_r_array(ctx),   schema_r_string(ctx),
                            schema_r_number(ctx), schema_r_boolean(ctx), schema_r_null(ctx)};

@@ -9,6 +9,7 @@
 
 #define SCHEMA_MAX_DEPTH     64u
 #define SCHEMA_MAX_REPEAT    256u
+#define SCHEMA_MAX_LENGTH    (GRAM_SPAN_UNBOUNDED - 1u) /* minLength, maxLength */
 #define SCHEMA_MAX_MEMO      512u
 #define SCHEMA_MAX_REGEX_LEN 2048u
 
@@ -30,15 +31,9 @@ typedef struct SchemaMemo
   int32_t rule;
 } SchemaMemo;
 
-typedef struct SchemaCtx
+/* the JSON primitive rules, made once a builder (gram_build_slots; -1: not yet) */
+typedef struct SchemaPrims
 {
-  GrammarBuilder *b;
-  const Json *root;
-  char *err;
-  bool failed;
-  uint32_t depth;
-
-  /* Lazily allocated shared JSON primitive rules (-1 = not yet created) */
   int32_t r_ws;
   int32_t r_value;
   int32_t r_object;
@@ -61,14 +56,40 @@ typedef struct SchemaCtx
   int32_t r_frac_pos;   /* 0* [1-9] [0-9]* (strictly > 0 fractional digits) */
   int32_t c_jstr_unesc; /* class index for unescaped JSON string chars */
   int32_t c_utf8_all;   /* class index for all valid UTF-8 chars */
+} SchemaPrims;
+_Static_assert(sizeof(SchemaPrims) <= GRAM_BUILD_SLOTS * sizeof(int32_t), "SchemaPrims fits the builder's slots");
+
+typedef struct SchemaCtx
+{
+  GrammarBuilder *b;
+  const Json *root;
+  char *err;
+  bool failed;
+  uint32_t depth;
+
+  SchemaPrims *p;
 
   SchemaMemo memo[SCHEMA_MAX_MEMO];
   uint32_t n_memo;
+
+  /* schemas merged on the way: memo holds their nodes' addresses, so they live as long as it */
+  Json **kept;
+  size_t n_kept;
 } SchemaCtx;
 
 /* Error & recursive node driver (schema_grammar.c) */
 void schema_fail(SchemaCtx *ctx, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 int32_t schema_compile_node(SchemaCtx *ctx, const Json *schema, int32_t target_rule);
+void schema_ctx_init(SchemaCtx *ctx, GrammarBuilder *b, const Json *root, char err[OSMOS_ERR]);
+void schema_ctx_free(SchemaCtx *ctx);
+/* an entry point's end: ctx freed, and err says why where rule < 0 */
+int32_t schema_ctx_end(SchemaCtx *ctx, int32_t rule);
+/* j, freed with ctx (NULL: out of memory, or the failure that made it NULL) */
+Json *schema_keep(SchemaCtx *ctx, Json *j);
+/* a copy of obj without kw, $defs and what only describes */
+Json *schema_without(SchemaCtx *ctx, const Json *obj, const char *kw);
+/* the types schema's own keywords allow */
+bool schema_type_mask(SchemaCtx *ctx, const Json *schema, uint32_t *mask);
 
 /* Lazy RFC 8259 JSON primitive rules & const compiler (schema_prim.c) */
 int32_t schema_byte_range_class(SchemaCtx *ctx, unsigned lo, unsigned hi);
@@ -93,6 +114,7 @@ int32_t schema_r_zero_star(SchemaCtx *ctx);
 int32_t schema_r_zero_plus(SchemaCtx *ctx);
 int32_t schema_r_frac_pos(SchemaCtx *ctx);
 int32_t schema_c_jstr_unesc(SchemaCtx *ctx);
+GramByteClass schema_jstr_class(void); /* a JSON string's characters, escapes among them */
 int32_t schema_c_utf8_all(SchemaCtx *ctx);
 int32_t schema_compile_json_const(SchemaCtx *ctx, const Json *v);
 
@@ -105,9 +127,21 @@ bool schema_json_matches_type_mask(const Json *v, uint32_t mask);
 bool schema_json_equal(const Json *a, const Json *b);
 bool schema_parse_nonneg_int(SchemaCtx *ctx, const Json *j, const char *kw, uint32_t max_val, uint32_t *out);
 Json *schema_json_clone(const Json *j);
+Json *schema_json_type_of_mask(uint32_t mask);
 bool schema_json_obj_set(Json *obj, const char *key, Json *val);
 Json *schema_resolve_and_flatten(SchemaCtx *ctx, const Json *s, uint32_t depth);
 Json *schema_merge_two(SchemaCtx *ctx, const Json *a_raw, const Json *b_raw, uint32_t depth);
+
+/* a string schema's limits (max GRAM_SPAN_UNBOUNDED: none); pattern and format NULL, or its only limit */
+typedef struct SchemaStringLimits
+{
+  uint32_t min, max;
+  const Json *pattern, *format;
+} SchemaStringLimits;
+bool schema_string_limits(SchemaCtx *ctx, const Json *schema, SchemaStringLimits *out);
+
+/* a key none of keys[0..n) (sorted here), of cls's characters (schema_key.c) */
+int32_t schema_key_except(SchemaCtx *ctx, SchemaKey *keys, size_t n, const GramByteClass *cls);
 
 /* String, object, and array structure compilers (schema_struct.c) */
 int32_t schema_compile_string(SchemaCtx *ctx, const Json *schema);

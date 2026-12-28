@@ -105,6 +105,9 @@ void gram_ir_finalize_runtime(GrammarIr *ir)
     const uint32_t f[2] = {ir->forbids[i].off, ir->forbids[i].len};
     h = gram_fnv1a_update(h, f, sizeof f);
   }
+  h = gram_fnv1a_update(h, &ir->n_spans, sizeof ir->n_spans);
+  if (ir->n_spans)
+    h = gram_fnv1a_update(h, ir->spans, ir->n_spans * sizeof *ir->spans);
   ir->hash = h;
 }
 
@@ -120,12 +123,37 @@ void grammar_ir_destroy(GrammarIr *ir)
   free(ir->bytes);
   free(ir->classes);
   free(ir->forbids);
+  free(ir->spans);
   free(ir);
 }
 
 /* ---- Validator (bounds + left-corner cycle check) ---- */
 
 static bool valid_tok_id(int32_t id, int32_t vocab) { return id >= 0 && (vocab <= 0 || id < vocab); }
+
+static bool elem_nullable(const GrammarIr *ir, GramElem e, const uint8_t *nullable)
+{
+  return e.kind == GRAM_UTF8_STAR || e.kind == GRAM_FORBID_STAR || (e.kind == GRAM_SPAN && ir->spans[e.a].min == 0) ||
+         (e.kind == GRAM_RULE && nullable[e.a]);
+}
+
+/* saturating just past the cap: a cap's worth of alternatives nested would overflow */
+static uint32_t add_open(uint32_t a, uint32_t b) { return a + b > GRAM_MAX_STACKS ? GRAM_MAX_STACKS + 1u : a + b; }
+
+/* the parser stacks alt opens from its element `from` on */
+static uint32_t alt_open(const GrammarIr *ir, const GramAlt *al, uint32_t from, const uint8_t *nullable,
+                         const uint32_t *open)
+{
+  uint32_t n = 0;
+  for (uint32_t i = from; i < al->n_elems; i++)
+  {
+    const GramElem e = ir->elems[al->elem_off + i];
+    n = add_open(n, e.kind == GRAM_RULE ? open[e.a] : 1u);
+    if (!elem_nullable(ir, e, nullable))
+      break;
+  }
+  return n;
+}
 
 bool grammar_ir_validate(const GrammarIr *ir, int32_t vocab, char err[OSMOS_ERR])
 {
@@ -138,7 +166,8 @@ bool grammar_ir_validate(const GrammarIr *ir, int32_t vocab, char err[OSMOS_ERR]
     return osmos_fail(err, "grammar: unknown trigger kind %u", ir->trig_kind), false;
   if (ir->n_trig > GRAM_MAX_TRIG_SEQS || ir->n_stops > GRAM_MAX_STOPS || ir->n_bans > GRAM_MAX_BANS ||
       ir->n_rules > GRAM_MAX_RULES || ir->n_alts > GRAM_MAX_ALTS || ir->n_elems > GRAM_MAX_ELEMS ||
-      ir->n_bytes > GRAM_MAX_BYTES || ir->n_classes > GRAM_MAX_CLASSES || ir->n_forbids > GRAM_MAX_FORBIDS)
+      ir->n_bytes > GRAM_MAX_BYTES || ir->n_classes > GRAM_MAX_CLASSES || ir->n_forbids > GRAM_MAX_FORBIDS ||
+      ir->n_spans > GRAM_MAX_SPANS)
     return osmos_fail(err, "grammar: IR exceeds safety limits"), false;
 
   if (ir->trig_kind == GRAM_TRIG_AFTER_SEQ && ir->n_trig == 0)
@@ -158,6 +187,14 @@ bool grammar_ir_validate(const GrammarIr *ir, int32_t vocab, char err[OSMOS_ERR]
     const uint32_t off = ir->forbids[i].off, len = ir->forbids[i].len;
     if (len == 0 || len > GRAM_MAX_FORBID_LEN || off > ir->n_bytes || len > ir->n_bytes - off)
       return osmos_fail(err, "grammar: invalid forbid string %u", i), false;
+  }
+
+  for (uint32_t i = 0; i < ir->n_spans; i++)
+  {
+    const GramSpan *s = &ir->spans[i];
+    if (s->cls >= ir->n_classes || s->forbid < -1 || (s->forbid >= 0 && (uint32_t)s->forbid >= ir->n_forbids) ||
+        s->max == 0 || s->max > GRAM_SPAN_UNBOUNDED || s->min > s->max || s->min >= GRAM_SPAN_UNBOUNDED)
+      return osmos_fail(err, "grammar: invalid span %u", i), false;
   }
 
   if (ir->mode == GRAM_MODE_BAN)
@@ -206,6 +243,10 @@ bool grammar_ir_validate(const GrammarIr *ir, int32_t vocab, char err[OSMOS_ERR]
       if (e.a >= ir->n_forbids)
         return osmos_fail(err, "grammar: forbid index %u out of range", e.a), false;
       break;
+    case GRAM_SPAN:
+      if (e.a >= ir->n_spans)
+        return osmos_fail(err, "grammar: span index %u out of range", e.a), false;
+      break;
     default:
       return osmos_fail(err, "grammar: unknown element kind %u", e.kind), false;
     }
@@ -221,9 +262,10 @@ bool grammar_ir_validate(const GrammarIr *ir, int32_t vocab, char err[OSMOS_ERR]
     uint32_t elem_i;
   } DfsItem;
   DfsItem *stk = malloc(ir->n_rules * sizeof *stk);
-  if (!nullable || !color || !stk)
+  uint32_t *open = calloc(ir->n_rules, sizeof *open); /* the parser stacks a rule's start opens */
+  if (!nullable || !color || !stk || !open)
   {
-    free(nullable), free(color), free(stk);
+    free(nullable), free(color), free(stk), free(open);
     return osmos_fail(err, "grammar: out of memory"), false;
   }
 
@@ -243,8 +285,7 @@ bool grammar_ir_validate(const GrammarIr *ir, int32_t vocab, char err[OSMOS_ERR]
         for (uint32_t ei = 0; ei < al->n_elems; ei++)
         {
           const GramElem e = ir->elems[al->elem_off + ei];
-          const bool en = (e.kind == GRAM_UTF8_STAR || e.kind == GRAM_FORBID_STAR) ||
-                          (e.kind == GRAM_RULE && nullable[e.a]);
+          const bool en = elem_nullable(ir, e, nullable);
           if (!en)
           {
             alt_null = false;
@@ -309,7 +350,7 @@ bool grammar_ir_validate(const GrammarIr *ir, int32_t vocab, char err[OSMOS_ERR]
             break;
           }
         }
-        else if (e.kind != GRAM_UTF8_STAR && e.kind != GRAM_FORBID_STAR)
+        else if (!elem_nullable(ir, e, nullable))
         {
           /* non-nullable terminal ends left-corner reachability in this alt */
           top->alt_i++;
@@ -319,14 +360,25 @@ bool grammar_ir_validate(const GrammarIr *ir, int32_t vocab, char err[OSMOS_ERR]
       if (!pushed && !cycle)
       {
         color[top->rule] = 2;
+        for (uint32_t ai = 0; ai < ru->n_alts; ai++)
+          open[top->rule] = add_open(open[top->rule], alt_open(ir, &ir->alts[ru->alt_off + ai], 0, nullable, open));
         sp--;
       }
     }
   }
 
-  free(nullable), free(color), free(stk);
+  bool wide = false;
+  for (uint32_t a = 0; a < ir->n_alts && !cycle && !wide; a++)
+    for (uint32_t i = 0; i < ir->alts[a].n_elems && !wide; i++)
+      wide = alt_open(ir, &ir->alts[a], i, nullable, open) > GRAM_MAX_STACKS;
+
+  free(nullable), free(color), free(stk), free(open);
   if (cycle)
     return osmos_fail(err, "grammar: left-recursive or epsilon cycle in rules"), false;
+  if (wide)
+    return osmos_fail(err, "grammar: more than %u choices open at one point (optional properties, alternatives or tools)",
+                      GRAM_MAX_STACKS),
+           false;
   return true;
 }
 
@@ -344,10 +396,13 @@ typedef struct BuildRule
   uint32_t n_alts, cap_alts;
 } BuildRule;
 
-typedef struct BuildForbid
+typedef struct BuildText
 {
   uint32_t off, len;
-} BuildForbid;
+} BuildText;
+
+/* texts written before, by hash: a grammar repeats its tags and keys at every use */
+#define BUILD_SEEN 1024u /* a power of two; a clash only stores a text again */
 
 struct GrammarBuilder
 {
@@ -371,12 +426,18 @@ struct GrammarBuilder
 
   uint8_t *bytes;
   uint32_t n_bytes, cap_bytes;
+  BuildText seen[BUILD_SEEN];
 
   GramByteClass *classes;
   uint32_t n_classes, cap_classes;
 
-  BuildForbid *forbids;
+  BuildText *forbids;
   uint32_t n_forbids, cap_forbids;
+
+  GramSpan *spans;
+  uint32_t n_spans, cap_spans;
+
+  int32_t slots[GRAM_BUILD_SLOTS];
 
   bool failed;
   char err[OSMOS_ERR];
@@ -399,6 +460,8 @@ GrammarBuilder *gram_build_create(void)
     b->mode = GRAM_MODE_CFG;
     b->trig_kind = GRAM_TRIG_IMMEDIATE;
     b->root_rule = -1;
+    for (int i = 0; i < GRAM_BUILD_SLOTS; i++)
+      b->slots[i] = -1;
   }
   return b;
 }
@@ -417,10 +480,28 @@ void gram_build_destroy(GrammarBuilder *b)
   free(b->bytes);
   free(b->classes);
   free(b->forbids);
+  free(b->spans);
   free(b);
 }
 
 bool gram_build_ok(const GrammarBuilder *b) { return b && !b->failed; }
+const char *gram_build_why(const GrammarBuilder *b) { return b ? b->err : "grammar: null builder"; }
+int32_t *gram_build_slots(GrammarBuilder *b) { return b->slots; }
+
+bool gram_build_writes(const GrammarBuilder *b, int32_t first_rule, uint8_t byte)
+{
+  for (uint32_t r = (uint32_t)first_rule; r < b->n_rules; r++)
+    for (uint32_t a = 0; a < b->rules[r].n_alts; a++)
+      for (uint32_t i = 0; i < b->rules[r].alts[a].n_elems; i++)
+      {
+        const GramElem e = b->rules[r].alts[a].elems[i];
+        if (e.kind == GRAM_LIT ? memchr(b->bytes + e.a, byte, e.b) != NULL
+                               : (e.kind == GRAM_BYTE_CLASS || e.kind == GRAM_UTF8_STAR || e.kind == GRAM_UTF8_CHAR) &&
+                                     gram_class_has(&b->classes[e.a], byte))
+          return true;
+      }
+  return false;
+}
 
 int32_t gram_build_rule(GrammarBuilder *b)
 {
@@ -528,6 +609,9 @@ int32_t gram_build_add_class(GrammarBuilder *b, const GramByteClass *cls)
 
 static bool append_bytes(GrammarBuilder *b, const char *s, size_t len, uint32_t *out_off)
 {
+  BuildText *seen = &b->seen[s ? gram_fnv1a_update(gram_fnv1a_init(), s, len) & (BUILD_SEEN - 1u) : 0];
+  if (s && len && seen->len == len && !memcmp(b->bytes + seen->off, s, len))
+    return *out_off = seen->off, true;
   if (len == 0 || !s || len > GRAM_MAX_BYTES || b->n_bytes > GRAM_MAX_BYTES - (uint32_t)len)
     return bfail(b, "byte pool limit exceeded"), false;
   const uint32_t need = b->n_bytes + (uint32_t)len;
@@ -545,6 +629,7 @@ static bool append_bytes(GrammarBuilder *b, const char *s, size_t len, uint32_t 
   *out_off = b->n_bytes;
   memcpy(b->bytes + b->n_bytes, s, len);
   b->n_bytes = need;
+  *seen = (BuildText){*out_off, (uint32_t)len};
   return true;
 }
 
@@ -565,15 +650,37 @@ int32_t gram_build_add_forbid(GrammarBuilder *b, const char *s, size_t len)
   if (b->n_forbids == b->cap_forbids)
   {
     const uint32_t nc = b->cap_forbids ? b->cap_forbids * 2u : 8u;
-    BuildForbid *p = realloc(b->forbids, nc * sizeof *p);
+    BuildText *p = realloc(b->forbids, nc * sizeof *p);
     if (!p)
       return bfail(b, "out of memory"), -1;
     b->forbids = p;
     b->cap_forbids = nc;
   }
   const int32_t idx = (int32_t)b->n_forbids++;
-  b->forbids[idx] = (BuildForbid){off, (uint32_t)len};
+  b->forbids[idx] = (BuildText){off, (uint32_t)len};
   return idx;
+}
+
+int32_t gram_build_add_span(GrammarBuilder *b, const GramSpan *span)
+{
+  if (!b || b->failed || !span)
+    return -1;
+  for (uint32_t i = 0; i < b->n_spans; i++)
+    if (memcmp(&b->spans[i], span, sizeof *span) == 0)
+      return (int32_t)i;
+  if (b->n_spans >= GRAM_MAX_SPANS)
+    return bfail(b, "span limit exceeded"), -1;
+  if (b->n_spans == b->cap_spans)
+  {
+    const uint32_t nc = b->cap_spans ? b->cap_spans * 2u : 8u;
+    GramSpan *p = realloc(b->spans, nc * sizeof *p);
+    if (!p)
+      return bfail(b, "out of memory"), -1;
+    b->spans = p;
+    b->cap_spans = nc;
+  }
+  b->spans[b->n_spans] = *span;
+  return (int32_t)b->n_spans++;
 }
 
 GramElem gram_build_lit(GrammarBuilder *b, const char *s, size_t len)
@@ -651,6 +758,7 @@ GrammarIr *gram_build_finish(GrammarBuilder *b, char err[OSMOS_ERR])
   ir->n_bytes = b->n_bytes;
   ir->n_classes = b->n_classes;
   ir->n_forbids = b->n_forbids;
+  ir->n_spans = b->n_spans;
 
   bool ok = true;
   if (ir->n_rules && !(ir->rules = calloc(ir->n_rules, sizeof *ir->rules)))
@@ -664,6 +772,8 @@ GrammarIr *gram_build_finish(GrammarBuilder *b, char err[OSMOS_ERR])
   if (ok && ir->n_classes && !(ir->classes = malloc(ir->n_classes * sizeof *ir->classes)))
     ok = false;
   if (ok && ir->n_forbids && !(ir->forbids = calloc(ir->n_forbids, sizeof *ir->forbids)))
+    ok = false;
+  if (ok && ir->n_spans && !(ir->spans = malloc(ir->n_spans * sizeof *ir->spans)))
     ok = false;
   if (!ok)
   {
@@ -692,6 +802,9 @@ GrammarIr *gram_build_finish(GrammarBuilder *b, char err[OSMOS_ERR])
     memcpy(ir->classes, b->classes, ir->n_classes * sizeof *ir->classes);
   for (uint32_t i = 0; i < ir->n_forbids; i++)
     ir->forbids[i].off = b->forbids[i].off, ir->forbids[i].len = b->forbids[i].len;
+
+  if (ir->n_spans)
+    memcpy(ir->spans, b->spans, ir->n_spans * sizeof *ir->spans);
 
   gram_ir_finalize_runtime(ir);
   if (!grammar_ir_validate(ir, 0, err))
