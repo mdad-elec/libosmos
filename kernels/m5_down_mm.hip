@@ -7,7 +7,6 @@ extern "C" {
 #include "osmos/gpu/mm.h"
 }
 
-#if !defined(__CUDACC__)
 namespace m5down {
 
 constexpr uint32_t kRows = 768, kCols = 4096;  // Nano's latent and expert dimensions
@@ -15,8 +14,12 @@ constexpr uint32_t kRows = 768, kCols = 4096;  // Nano's latent and expert dimen
 // A selector nibble per lane in a half-wave. Read lane l ^ B.
 template <int B>
 __device__ inline uint32_t peer_word(uint32_t v) {
+#if defined(__CUDACC__)
+  return __shfl_xor_sync(0xFFFFFFFFu, v, B);
+#else
   constexpr uint32_t flip = B * 0x11111111u;
   return __builtin_amdgcn_permlane16(v, v, 0x76543210u ^ flip, 0xfedcba98u ^ flip, false, false);
+#endif
 }
 
 // Swap the address bits selected by mask B between lane and byte. For the four output
@@ -43,10 +46,17 @@ struct PlaneRun {
   __device__ void load(const uint8_t* w, uint32_t row, uint32_t k) {
     const uint32_t b = k / kValues, lane = threadIdx.x % 32;
     const uint32_t v = (lane & 3u) + (lane & 4u) * 4, off = row / 2u & ~3u;
+#if defined(__CUDACC__)
+    e = __ldg(w + scale_at(kRows, kCols, b) + row);
+#pragma unroll
+    for (int i = 0; i < 4; i++)
+      word[i] = __ldg((const uint32_t*) (w + plane_at(kRows, b, v + 4 * i) + off));
+#else
     e = w[scale_at(kRows, kCols, b) + row];
 #pragma unroll
     for (int i = 0; i < 4; i++)
       word[i] = *(const uint32_t*) (w + plane_at(kRows, b, v + 4 * i) + off);
+#endif
   }
 
   __device__ void decode(quant::h8* out) const {
@@ -87,21 +97,22 @@ bool launch(uint32_t r, Run a, uint32_t n, hipStream_t s) {
     case 0: down_mm_kernel<1, 1, 8, 1, true><<<dim3(kRows / 128, n), 256, 0, s>>>(a); break;
     case 1: down_mm_kernel<1, 1, 4, 2><<<grid, 256, 0, s>>>(a); break;
     case 2: down_mm_kernel<2, 1, 2, 4><<<grid, 256, 0, s>>>(a); break;
+#if defined(__CUDACC__)
+    // On sm_120, <2,1,2,4> (<=128 regs, 2 CTAs/SM) with gz=2 beats <2,2,2,4> (1 CTA/SM) at exact 0-ULP.
+    case 3: down_mm_kernel<2, 1, 2, 4><<<dim3(kRows / 64, n, 2), 256, 0, s>>>(a); break;
+#else
     case 3: down_mm_kernel<2, 2, 2, 4><<<grid, 256, 0, s>>>(a); break;
+#endif
     default: return false;
   }
   return hipGetLastError() == hipSuccess;
 }
 
 }  // namespace m5down
-#endif
 
 extern "C" bool m5_down_mm(const void* const* ptr, const int32_t* cnt, const uint32_t* first, const uint32_t* count,
                            uint32_t n_runs, uint32_t limit, uint32_t rows, uint32_t cols,
                            const void* x16, const uint32_t* xo, float* y, const uint32_t* yo, void* stream) {
-#if defined(__CUDACC__)
-  return false;
-#else
   using namespace m5down;
   if (rows != kRows || cols != kCols || n_runs > 4) return false;
   for (uint32_t r = 0; r < n_runs; r++) {
@@ -111,5 +122,4 @@ extern "C" bool m5_down_mm(const void* const* ptr, const int32_t* cnt, const uin
     if (!launch(r, a, count[r], (hipStream_t) stream)) return false;
   }
   return true;
-#endif
 }

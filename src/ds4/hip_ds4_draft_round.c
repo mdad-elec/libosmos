@@ -4,6 +4,253 @@
 
 /* a pass's three blocks on its lanes' DRAFTER_BLOCK rows each (DeepSeek's DSparkBlock: the trunk's layer in small) */
 
+#ifndef __HIP_PLATFORM_AMD__
+static bool drafter_mat_on(Drafter *d, uint32_t type, const void *w0, uint32_t r0, float *y0, const void *w1,
+                           uint32_t r1, float *y1, uint32_t cols, const float *x, uint32_t n, bool *held, void *st)
+{
+  const bool mm = mm_known(type) && mm_fits(type, r0, cols) && (!w1 || mm_fits(type, r1, cols));
+  if (!mm)
+    return mv_strided(type, w0, r0, cols, x, cols, n, y0, r0, st) &&
+           (!w1 || mv_strided(type, w1, r1, cols, x, cols, n, y1, r1, st));
+  *held = mm_tokens(type, w0, r0, y0, r0, w1, r1, y1, r1, cols, x, cols, n, d->x16, d->overflow, *held, st);
+  return *held;
+}
+
+bool drafter_mat(Drafter *d, uint32_t type, const void *w0, uint32_t r0, float *y0, const void *w1, uint32_t r1,
+                 float *y1, uint32_t cols, const float *x, uint32_t n, bool *held)
+{
+  return drafter_mat_on(d, type, w0, r0, y0, w1, r1, y1, cols, x, n, held, NULL);
+}
+
+static bool attention(Drafter *d, const DBlock *k, Seq *const *s, uint32_t lanes, int b, bool held_in, void *st)
+{
+  const Geometry *g = d->f->g;
+  const uint32_t T = DRAFTER_BLOCK, D = g->n_embd, H = g->n_heads, HD = g->head_dim, RD = g->rope_dim;
+  const uint32_t QL = g->q_lora, G = g->o_groups, OL = g->o_lora, oin = H * HD / G, n = lanes * T;
+  const uint32_t W = (uint32_t)g->window;
+  const uint64_t rb = kv_row_bytes(KV_FP8, HD);
+  const float *fr = d->f->freqs_win;
+  const bool qb_x16 = n <= MM_MAX_TOKENS && mm_known(QTYPE_Q8_0) && mm_fits(QTYPE_Q8_0, H * HD, QL);
+  bool held_qb = qb_x16, held_ob = false;
+  bool ok = drafter_mat_on(d, QTYPE_Q8_0, k->wq_a, QL, d->qa, k->wkv, HD, d->kv, D, d->x, n, &held_in, st) &&
+            (qb_x16 ? ops_rms_x16(d->qa, QL, QL, k->q_norm, g->rms_eps, n, NULL, QL, d->x16, d->overflow, st)
+                    : ops_rms(d->qa, QL, QL, k->q_norm, g->rms_eps, n, d->qa, QL, st)) &&
+            drafter_mat_on(d, QTYPE_Q8_0, k->wq_b, H * HD, d->q, NULL, 0, NULL, QL, d->qa, n, &held_qb, st) &&
+            ops_kv_finish(d->kv, HD, k->kv_norm, g->rms_eps, RD, fr, d->pos_q, NULL, 0, d->q, H, n, st);
+  /* each lane's: the ring's rows before its p0 (every row's window: positions p0 - window .. p0 - 1), then its
+     block's own T rows - every row's, no causal mask - as the selected rows */
+  AttnStep ast[DRAFTER_LANES];
+  for (uint32_t i = 0; i < lanes; i++)
+  {
+    const uint64_t r0 = (uint64_t)i * T;
+    const uint8_t *ring = s[i]->dring + (uint64_t)b * W * rb;
+    ast[i] = (AttnStep){.q = d->q + r0 * H * HD,
+                        .n_tok = T,
+                        .pos = d->pos_a + r0,
+                        .sink = k->sink,
+                        .out = d->o + r0 * H * HD,
+                        .keys = {.k = ring,
+                                 .v = ring,
+                                 .rows = d->kv + r0 * HD,
+                                 .sel = d->sel,
+                                 .npick = d->n_sel,
+                                 .stride = DRAFTER_BLOCK}};
+  }
+  ok = ok && attn_core_run_many(d->latent, ast, lanes, st);
+  if (ok && mm_fits(QTYPE_Q8_0, OL, oin))
+    ok = mm_x16_attn(d->o, H * HD, n, H * HD, HD, RD, fr, d->pos_q, d->x16, d->overflow, st) &&
+         mm_group(QTYPE_Q8_0, k->oa_tab, d->oa_cnt, G, n, OL, oin, d->x16, d->f->oa_xoff, H * HD, d->oa,
+                  d->f->oa_yoff, G * OL, st);
+  else
+    ok = ok && ops_rope(d->o, H, HD, RD, H * HD, fr, d->pos_q, true, n, st) &&
+         ops_fp8_round(d->o, (uint64_t)n * H * HD, NULL, 0, st) &&
+         mv_group(QTYPE_Q8_0, k->oa_tab, n * G, OL, oin, d->o, oin, 1, d->oa, st);
+  return ok && drafter_mat_on(d, QTYPE_Q8_0, k->wo_b, D, d->y, NULL, 0, NULL, G * OL, d->oa, n, &held_ob, st);
+}
+
+/* the routed experts (DRAFTER_TOPK a row: grouped via route_tok_scored + q8_experts where q8 takes them, reading each
+   active expert once per chunk across all lanes' blocks instead of P independent matvecs; else mv_group) and the shared
+   one */
+static bool moe(Drafter *d, const DBlock *k, uint32_t lanes, bool held_sh, bool use_q8, void *st)
+{
+  const Geometry *g = d->f->g;
+  const uint32_t T = lanes * DRAFTER_BLOCK, D = g->n_embd, FF = g->expert_ff, P = lanes * DRAFTER_PAIRS,
+                 K = DRAFTER_TOPK, LP = DRAFTER_LANE_PAIRS;
+  const uint32_t ptr = sizeof(void *) / sizeof(float);
+  /* shared expert first (consumes FFN pre-norm's x16 when held_sh, fuses swiglu + x16 for sh2, and its output d->sye
+     is folded into the routed experts' gather-sum via ops_gather_sum_add) */
+  const bool dn_x16 = T <= MM_MAX_TOKENS && mm_known(QTYPE_Q8_0) && mm_fits(QTYPE_Q8_0, D, FF);
+  bool held_dn = dn_x16;
+  bool ok = drafter_mat_on(d, QTYPE_Q8_0, k->sh1, FF, d->sga, k->sh3, FF, d->sup, D, d->xf, T, &held_sh, st) &&
+            (dn_x16 ? ops_swiglu_x16(d->sga, d->sup, FF, DRAFTER_SWIGLU_LIMIT, NULL, T, NULL, d->x16, d->overflow, st)
+                    : ops_swiglu(d->sga, d->sup, FF, DRAFTER_SWIGLU_LIMIT, NULL, T, d->shh, st)) &&
+            drafter_mat_on(d, QTYPE_Q8_0, k->sh2, D, d->sye, NULL, 0, NULL, FF, d->shh, T, &held_dn, st) &&
+            mv_strided(QTYPE_BF16, k->gate, DRAFTER_EXPERTS, D, d->xf, D, T, d->logits, DRAFTER_EXPERTS, st);
+  if (ok && use_q8)
+  {
+    const uint32_t chunk = q8_decode_chunk(T);
+    const bool fuse_h = q8_experts_round_fused(d->ex_type, d->ex_type, D, FF, Q8_ACT_LANE);
+    const Q8Experts q8 = {.act = Q8_ACT_LANE,
+                          .gate_type = d->ex_type,
+                          .up_type = d->ex_type,
+                          .down_type = d->ex_type,
+                          .wg = d->tab,
+                          .wu = d->tab + P,
+                          .wd = d->tab + 2 * (uint64_t)P,
+                          .cnt = d->q_cnt,
+                          .xrow = d->q_xrow,
+                          .xin = d->q_gidx,
+                          .n = P,
+                          .max_cnt = chunk,
+                          .max_entries = route_tok_max_entries(P, DRAFTER_EXPERTS, chunk),
+                          .by_count = true,
+                          .d = D,
+                          .ff = FF,
+                          .x = NULL, /* d->q_x / d->q_xd fused into ops_hc_mix_pre_rms */
+                          .x_rows = T,
+                          .xq = d->q_x,
+                          .xqd = d->q_xd,
+                          .scale = d->q_wsel,
+                          .lim = DRAFTER_SWIGLU_LIMIT,
+                          .h = fuse_h ? NULL : d->hh,
+                          .h_rows = P,
+                          .hq = d->q_h,
+                          .hqd = d->q_hd,
+                          .y = d->ye};
+    return route_tok_scored(d->logits, k->gate_bias, T, K, DRAFTER_EXPERTS, g->expert_scale, OPS_SCORE_SQRT_SOFTPLUS,
+                            chunk, k->ex_tab, d->ridx, d->rw, d->q_gidx, d->q_sidx, d->q_wsel, d->q_cnt, d->q_xrow,
+                            d->tab, d->overflow, st) &&
+           q8_experts(&q8, st) && ops_gather_sum_add(d->moe, d->ye, d->q_sidx, K, T, D, d->sye, st);
+  }
+  ok = ok && ops_router(d->logits, k->gate_bias, DRAFTER_EXPERTS, K, g->expert_scale, T, d->ridx, d->rw, st);
+  for (int r = 0; ok && r < 3; r++)
+    ok = ops_gather_rows((float *)(d->tab + (uint64_t)r * LP), (const float *)k->ex[r], d->ridx, P, ptr, st);
+  return ok && mv_group(d->ex_type, d->tab, P, FF, D, d->xf, D, K, d->ga, st) &&
+         mv_group(d->ex_type, d->tab + LP, P, FF, D, d->xf, D, K, d->up, st) &&
+         ops_swiglu(d->ga, d->up, FF, DRAFTER_SWIGLU_LIMIT, d->rw, P, d->hh, st) &&
+         mv_group(d->ex_type, d->tab + 2 * LP, P, D, FF, d->hh, FF, 1, d->ye, st) &&
+         ops_gather_sum_add(d->moe, d->ye, d->pair, K, T, D, d->sye, st);
+}
+
+static bool drafter_blocks_on(Drafter *d, Seq *const *s, uint32_t lanes, bool use_q8, void *st)
+{
+  Forward *f = d->f;
+  const Geometry *g = f->g;
+  const uint32_t T = lanes * DRAFTER_BLOCK, D = g->n_embd, hc = g->hc; /* (the positions d->pos_q / pos_a's) */
+  const bool attn_x16 = T <= MM_MAX_TOKENS && mm_known(QTYPE_Q8_0) && mm_fits(QTYPE_Q8_0, g->q_lora, D) &&
+                        mm_fits(QTYPE_Q8_0, g->head_dim, D);
+  const bool sh_x16 = T <= MM_MAX_TOKENS && mm_known(QTYPE_Q8_0) && mm_fits(QTYPE_Q8_0, g->expert_ff, D);
+  bool ok = ops_embed(f->w->embed->type, fwd_dev(f, f->w->embed), D, d->ids, T, hc, d->h, st) &&
+            ops_hc_dot(d->b[0].hca_fn, d->h, hc, D, T, d->hcp, st);
+  const float *pre = d->pre0; /* the first block's: stream 0 */
+  for (int b = 0; ok && b < DRAFTER_BLOCKS; b++)
+  {
+    const DBlock *k = &d->b[b];
+    ok = ops_hc_mix_pre_rms(d->hcp, k->hca_scale, k->hca_base, hc, D, g->rms_eps, g->hc_eps, g->sinkhorn_iters, T,
+                            d->a_pre, d->a_post, d->a_comb, d->h, pre, k->attn_norm, d->x, attn_x16 ? d->x16 : NULL,
+                            attn_x16 ? d->overflow : NULL, NULL, NULL, st) &&
+         attention(d, k, s, lanes, b, attn_x16, st) &&
+         ops_hc_post_dot(d->y, d->h, d->a_post, d->a_comb, hc, D, T, d->mid, k->hcf_fn, d->hcp, st) &&
+         ops_hc_mix_pre_rms(d->hcp, k->hcf_scale, k->hcf_base, hc, D, g->rms_eps, g->hc_eps, g->sinkhorn_iters, T,
+                            d->f_pre, d->f_post, d->f_comb, d->mid, d->a_pre, k->ffn_norm, d->xf,
+                            sh_x16 ? d->x16 : NULL, sh_x16 ? d->overflow : NULL, use_q8 ? d->q_x : NULL,
+                            use_q8 ? d->q_xd : NULL, st) &&
+         moe(d, k, lanes, sh_x16, use_q8, st) &&
+         (b + 1 < DRAFTER_BLOCKS
+              ? ops_hc_post_dot(d->moe, d->mid, d->f_post, d->f_comb, hc, D, T, d->h, d->b[b + 1].hca_fn, d->hcp, st)
+              : ops_hc_post(d->moe, d->mid, d->f_post, d->f_comb, hc, D, T, d->h, st));
+    pre = d->f_pre; /* the next block's attention pre: this one's FFN mix (the trunk's lag) */
+  }
+  return ok && ops_hc_pre(d->h, d->f_pre, hc, D, T, d->xc, st);
+}
+
+bool drafter_blocks(Drafter *d, Seq *const *s, uint32_t lanes, char *err)
+{
+  Forward *f = d->f;
+  const Geometry *g = f->g;
+  const uint32_t D = g->n_embd;
+  const bool use_q8 = !f->no_int8 && d->q_x && q8_takes(d->ex_type) && D % LANE_Q8_VALUES == 0 &&
+                      g->expert_ff % LANE_Q8_VALUES == 0 && (q8_enabled() || !d->hh);
+  /* CUDA Graph capture of all 3 DSpark blocks (~65 kernels -> 1 hipGraphLaunch, 0-ULP identical).
+     Keyed by (lanes, use_q8, s[0..lanes-1]->dring); all per-step positions/tokens live in fixed device buffers. */
+  if (!d->g_disabled && d->g_st && !f->probe)
+  {
+    DrafterGraphEntry *hit = NULL, *victim = &d->g_cache[0];
+    for (uint32_t i = 0; i < DRAFTER_GRAPH_SLOTS; i++)
+    {
+      DrafterGraphEntry *e = &d->g_cache[i];
+      if (e->exec && e->lanes == lanes && e->use_q8 == use_q8)
+      {
+        bool same = true;
+        for (uint32_t j = 0; j < lanes; j++)
+          if (e->dring[j] != s[j]->dring)
+          {
+            same = false;
+            break;
+          }
+        if (same)
+        {
+          hit = e;
+          break;
+        }
+      }
+      if (!e->exec && victim->exec)
+        victim = e;
+      else if (victim->exec && e->exec && e->lru < victim->lru)
+        victim = e;
+    }
+    if (!hit)
+    {
+      if (victim->exec)
+      {
+        (void)hipStreamSynchronize(d->g_st);
+        (void)hipGraphExecDestroy(victim->exec);
+        victim->exec = NULL;
+      }
+      hipGraph_t gr = NULL;
+      bool cap_ok = hipStreamBeginCapture(d->g_st, hipStreamCaptureModeThreadLocal) == hipSuccess;
+      if (cap_ok)
+      {
+        const bool body_ok = drafter_blocks_on(d, s, lanes, use_q8, d->g_st);
+        const hipError_t end_e = hipStreamEndCapture(d->g_st, &gr);
+        cap_ok = body_ok && end_e == hipSuccess && gr != NULL;
+      }
+      if (cap_ok)
+      {
+        if (hipGraphInstantiate(&victim->exec, gr) != hipSuccess)
+          victim->exec = NULL;
+        (void)hipGraphDestroy(gr);
+      }
+      else if (gr)
+        (void)hipGraphDestroy(gr);
+      if (victim->exec)
+      {
+        victim->lanes = lanes;
+        victim->use_q8 = use_q8;
+        for (uint32_t j = 0; j < lanes; j++)
+          victim->dring[j] = s[j]->dring;
+        hit = victim;
+      }
+      else
+      {
+        (void)hipGetLastError();
+        d->g_disabled = true;
+      }
+    }
+    if (hit)
+    {
+      hit->lru = ++d->g_clock;
+      const bool gok = hipEventRecord(d->g_in_ev, NULL) == hipSuccess &&
+                       hipStreamWaitEvent(d->g_st, d->g_in_ev, 0) == hipSuccess &&
+                       hipGraphLaunch(hit->exec, d->g_st) == hipSuccess &&
+                       hipEventRecord(d->g_out_ev, d->g_st) == hipSuccess &&
+                       hipStreamWaitEvent(NULL, d->g_out_ev, 0) == hipSuccess;
+      return gok || osmos_fail(err, "a GPU call failed (the drafter's blocks)");
+    }
+  }
+  return drafter_blocks_on(d, s, lanes, use_q8, NULL) || osmos_fail(err, "a GPU call failed (the drafter's blocks)");
+}
+#else
 bool drafter_mat(Drafter *d, uint32_t type, const void *w0, uint32_t r0, float *y0, const void *w1, uint32_t r1,
                  float *y1, uint32_t cols, const float *x, uint32_t n, bool *held)
 {
@@ -159,3 +406,4 @@ bool drafter_blocks(Drafter *d, Seq *const *s, uint32_t lanes, char *err)
   ok = ok && ops_hc_pre(d->h, d->f_pre, hc, D, T, d->xc, NULL);
   return ok || osmos_fail(err, "a GPU call failed (the drafter's blocks)");
 }
+#endif

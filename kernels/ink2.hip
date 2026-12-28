@@ -245,8 +245,19 @@ __device__ inline void conv_elem_2d(uint32_t t, uint32_t c, const float* x, uint
   if (keep) keep[i] = xt;
   const uint32_t h = taps - 1;
   float sum = 0.0f;
+#if defined(__CUDACC__)
+#pragma unroll
+  for (uint32_t j = 0; j + 1u < INK2_MAX_TAPS; j++)
+    if (j < h) sum += wc[j] * tap(x, hist, t + j, h, ch, c);
+  float wh = 0.0f;
+#pragma unroll
+  for (uint32_t j = 0; j < INK2_MAX_TAPS; j++)
+    if (j == h) wh = wc[j];
+  sum += wh * xt;
+#else
   for (uint32_t j = 0; j < h; j++) sum += wc[j] * tap(x, hist, t + j, h, ch, c);
   sum += wc[h] * xt;
+#endif
   const float out = (sum + res * xt) * scale;
   y[i] = add ? add[i] + out : out;
 }
@@ -258,7 +269,12 @@ __global__ __launch_bounds__(kThreads) void conv_kernel(const float* x, uint32_t
   const uint32_t c = blockIdx.x * kThreads + threadIdx.x;
   if (c >= ch) return;
   float wc[INK2_MAX_TAPS];
+#if defined(__CUDACC__)
+#pragma unroll
+  for (uint32_t j = 0; j < INK2_MAX_TAPS; j++) wc[j] = j < taps ? w[(uint64_t) c * taps + j] : 0.0f;
+#else
   for (uint32_t j = 0; j < taps; j++) wc[j] = w[(uint64_t) c * taps + j];
+#endif
   for (uint32_t t = blockIdx.y; t < n_tok; t += gridDim.y)
     conv_elem_2d(t, c, x, ch, taps, wc, hist, res, scale, add, y, keep);
 }
@@ -276,7 +292,12 @@ __global__ __launch_bounds__(kThreads) void conv_runs_kernel(ConvRuns<N> b, uint
   const Ink2ConvRun& run = b.r[blockIdx.y];
   if (blockIdx.z >= run.n_tok) return;
   float wc[INK2_MAX_TAPS];
+#if defined(__CUDACC__)
+#pragma unroll
+  for (uint32_t j = 0; j < INK2_MAX_TAPS; j++) wc[j] = j < taps ? w[(uint64_t) c * taps + j] : 0.0f;
+#else
   for (uint32_t j = 0; j < taps; j++) wc[j] = w[(uint64_t) c * taps + j];
+#endif
   for (uint32_t t = blockIdx.z; t < run.n_tok; t += gridDim.z)
     conv_elem_2d(t, c, run.x, ch, taps, wc, run.hist, res, scale, run.add, run.y, run.keep);
 }
@@ -291,6 +312,36 @@ __device__ inline void moe_conv_chunk(uint32_t c, uint32_t t0, uint32_t n_tok, c
   const uint32_t h = taps - 1;
   const uint32_t t1 = t0 + kMoeConvChunk < n_tok ? t0 + kMoeConvChunk : n_tok;
   float win[INK2_MAX_TAPS];
+#if defined(__CUDACC__)
+#pragma unroll
+  for (uint32_t j = 0; j < INK2_MAX_TAPS; j++) {
+    if (j < h) {
+      const uint32_t at = t0 + j;
+      win[j] = at < h ? (hist ? hist[(uint64_t) at * ch + c] : 0.0f) : moe_at(x, a, row, k, at - h, c, ch);
+    } else {
+      win[j] = 0.0f;
+    }
+  }
+  for (uint32_t t = t0; t < t1; t++) {
+    const float xt = moe_at(x, a, row, k, t, c, ch);
+#pragma unroll
+    for (uint32_t j = 0; j < INK2_MAX_TAPS; j++)
+      if (j == h) win[j] = xt;
+    float sum = 0.0f;
+#pragma unroll
+    for (uint32_t j = 0; j < INK2_MAX_TAPS; j++)
+      if (j < taps) sum += wc[j] * win[j];
+    const uint64_t i = (uint64_t) t * ch + c;
+    if (keep) keep[i] = xt;
+    const float out = (sum + res * xt) * scale;
+    y[i] = add ? add[i] + out : out;
+    if (t + 1 < t1) {
+#pragma unroll
+      for (uint32_t j = 0; j + 1u < INK2_MAX_TAPS; j++)
+        if (j < h) win[j] = win[j + 1];
+    }
+  }
+#else
   for (uint32_t j = 0; j < h; j++) {
     const uint32_t at = t0 + j;
     win[j] = at < h ? (hist ? hist[(uint64_t) at * ch + c] : 0.0f) : moe_at(x, a, row, k, at - h, c, ch);
@@ -307,6 +358,7 @@ __device__ inline void moe_conv_chunk(uint32_t c, uint32_t t0, uint32_t n_tok, c
     if (t + 1 < t1)
       for (uint32_t j = 0; j < h; j++) win[j] = win[j + 1];
   }
+#endif
 }
 
 // conv_kernel on the experts' sums, each tap's value moe_at's where it reads one (the step's tokens): ink2_moe_sum
@@ -318,7 +370,12 @@ __global__ __launch_bounds__(kThreads) void moe_conv_kernel(const float* x, cons
   const uint32_t c = blockIdx.x * kThreads + threadIdx.x;
   if (c >= ch) return;
   float wc[INK2_MAX_TAPS];
+#if defined(__CUDACC__)
+#pragma unroll
+  for (uint32_t j = 0; j < INK2_MAX_TAPS; j++) wc[j] = j < taps ? w[(uint64_t) c * taps + j] : 0.0f;
+#else
   for (uint32_t j = 0; j < taps; j++) wc[j] = w[(uint64_t) c * taps + j];
+#endif
   for (uint32_t t0 = blockIdx.y * kMoeConvChunk; t0 < n_tok; t0 += gridDim.y * kMoeConvChunk)
     moe_conv_chunk(c, t0, n_tok, x, a, row, k, ch, taps, wc, hist, res, scale, add, y, keep);
 }
@@ -337,7 +394,12 @@ __global__ __launch_bounds__(kThreads) void moe_conv_runs_kernel(const float* x,
   const Ink2MoeConvRun& run = b.r[blockIdx.y];
   if (blockIdx.z * kMoeConvChunk >= run.n_tok) return;
   float wc[INK2_MAX_TAPS];
+#if defined(__CUDACC__)
+#pragma unroll
+  for (uint32_t j = 0; j < INK2_MAX_TAPS; j++) wc[j] = j < taps ? w[(uint64_t) c * taps + j] : 0.0f;
+#else
   for (uint32_t j = 0; j < taps; j++) wc[j] = w[(uint64_t) c * taps + j];
+#endif
   for (uint32_t t0 = blockIdx.z * kMoeConvChunk; t0 < run.n_tok; t0 += gridDim.z * kMoeConvChunk)
     moe_conv_chunk(c, t0, run.n_tok, x, run.a, run.row, k, ch, taps, wc, run.hist, res, scale, run.add, run.y,
                    run.keep);
@@ -381,10 +443,20 @@ __global__ __launch_bounds__(kThreads) void attn_res_kernel(const float* query, 
     sq = block_sum<kThreads>(sq, lds);
     const float inv_s = rsqrtf(sq / (float) dim + eps);
     if (!threadIdx.x) inv[s] = inv_s;
+#if defined(__CUDACC__)
+#pragma unroll
+    for (uint32_t q = 0; q < INK2_MAX_QUERIES; q++) {
+      if (q < queries) {
+        const float dq = block_sum<kThreads>(d[q], lds);
+        if (!threadIdx.x) p[q][s] = dq * inv_s * scale;
+      }
+    }
+#else
     for (uint32_t q = 0; q < queries; q++) {
       const float dq = block_sum<kThreads>(d[q], lds);
       if (!threadIdx.x) p[q][s] = dq * inv_s * scale;
     }
+#endif
   }
   __syncthreads();
   if (threadIdx.x < queries) {
@@ -403,7 +475,13 @@ __global__ __launch_bounds__(kThreads) void attn_res_kernel(const float* query, 
       for (uint32_t q = 0; q < INK2_MAX_QUERIES; q++)
         if (q < queries) o[q] += p[q][s] * vc;
     }
+#if defined(__CUDACC__)
+#pragma unroll
+    for (uint32_t q = 0; q < INK2_MAX_QUERIES; q++)
+      if (q < queries) out[((uint64_t) q * n_tok + t) * dim + c] = o[q];
+#else
     for (uint32_t q = 0; q < queries; q++) out[((uint64_t) q * n_tok + t) * dim + c] = o[q];
+#endif
   }
 }
 
@@ -448,10 +526,20 @@ __global__ __launch_bounds__(kThreads) void attn_res_dots_fused_kernel(const flo
   }
   d0 = block_sum<kThreads>(d0, lds);
   if (!threadIdx.x) scratch[(uint64_t) t * (1 + queries) * ns + s] = d0;
+#if defined(__CUDACC__)
+#pragma unroll
+  for (uint32_t q = 0; q < INK2_MAX_QUERIES; q++) {
+    if (q < queries) {
+      const float r = block_sum<kThreads>(dq[q], lds);
+      if (!threadIdx.x) scratch[((uint64_t) t * (1 + queries) + 1 + q) * ns + s] = r;
+    }
+  }
+#else
   for (uint32_t q = 0; q < queries; q++) {
     const float r = block_sum<kThreads>(dq[q], lds);
     if (!threadIdx.x) scratch[((uint64_t) t * (1 + queries) + 1 + q) * ns + s] = r;
   }
+#endif
 }
 
 __global__ __launch_bounds__(kThreads) void attn_res_mix_kernel(uint32_t queries, const float* blocks, uint32_t nb,
@@ -486,7 +574,13 @@ __global__ __launch_bounds__(kThreads) void attn_res_mix_kernel(uint32_t queries
     for (uint32_t q = 0; q < INK2_MAX_QUERIES; q++)
       if (q < queries) o[q] += p[q][s] * vc;
   }
+#if defined(__CUDACC__)
+#pragma unroll
+  for (uint32_t q = 0; q < INK2_MAX_QUERIES; q++)
+    if (q < queries) out[((uint64_t) q * n_tok + t) * dim + c] = o[q];
+#else
   for (uint32_t q = 0; q < queries; q++) out[((uint64_t) q * n_tok + t) * dim + c] = o[q];
+#endif
 }
 
 constexpr float kNormClipEps = 1e-6f;  // L2 norm clipping denominator epsilon (upstream Inkling-2)

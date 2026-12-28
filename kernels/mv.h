@@ -972,6 +972,28 @@ __global__ __launch_bounds__(kWave* WPB) void split_nt_kernel(const uint8_t* __r
 #pragma unroll
         for (int j = 0; j < quant::kChunk; j++) v[q][j] = quant::mul((float) qs[j], d);
       }
+    } else if constexpr (T == quant::kQ4_0) {
+      const uint32_t q_off = 2u + (uint32_t) (c & 1u) * quant::kChunk;
+      const uint32_t sh = 4u * ((c >> 1) & 1u);
+      uint16_t qd[R];
+      uint64_t qq[R];
+#pragma unroll
+      for (int q = 0; q < R; q++) {
+        int k;
+        const uint8_t* b = quant::chunk_at<T>(base[q], rid[q], c, &k);
+        qd[q] = __ldg((const uint16_t*) b);
+        qq[q] = quant::ldg64_u(b + q_off);
+      }
+#pragma unroll
+      for (int q = 0; q < R; q++) {
+        const float d = quant::f16(qd[q]);
+        const uint32_t w0 = ((uint32_t) qq[q] >> sh) & 0x0F0F0F0Fu;
+        const uint32_t w1 = ((uint32_t) (qq[q] >> 32) >> sh) & 0x0F0F0F0Fu;
+#pragma unroll
+        for (int j = 0; j < 4; j++) v[q][j] = quant::mul(d, (float) ((int) ((w0 >> (8 * j)) & 0x0Fu) - 8));
+#pragma unroll
+        for (int j = 0; j < 4; j++) v[q][4 + j] = quant::mul(d, (float) ((int) ((w1 >> (8 * j)) & 0x0Fu) - 8));
+      }
     }
 #pragma unroll
     for (int t = 0; t < SUB_NT; t++) {
@@ -1324,13 +1346,13 @@ __global__ __launch_bounds__(kWave* kWavesPerBlock) void wide_crelu2_kernel(cons
 }
 
 #if defined(__CUDACC__)
-// Double-buffered + 2D L2-swizzled + coalesced-epilogue exact-F32 wide BF16 matmul on CUDA (1 __syncthreads() per
-// 256 cols, half-chunk decode keeps REG:128 STACK:0 at 2 CTAs/SM -> +69% on Engram eg_kv 15360x1536, 0-ULP == solo).
+// Double-buffered + 2D L2-swizzled + coalesced-epilogue exact-F32 wide matmul on CUDA (BF16 / Q4_0;
+// 1 __syncthreads() per 256 cols, half-chunk decode keeps REG<=128 STACK:0 at 2 CTAs/SM, 0-ULP == solo).
 template <quant::Type T, int R, int NW, int WPB, typename Out>
 __global__ __launch_bounds__(kWave* WPB, 2) void wide_dbl_kernel(const uint8_t* __restrict__ w, uint32_t rows,
                                                                   uint32_t cols, const float* __restrict__ x,
                                                                   uint32_t xs, uint32_t n_tok, Out out) {
-  static_assert(T == quant::kBF16, "wide_dbl_kernel is specialized for BF16");
+  static_assert(T == quant::kBF16 || T == quant::kQ4_0, "wide_dbl_kernel is specialized for BF16/Q4_0");
   static_assert(NW * WPB * R <= 2 * NW * 2 * kWave * 4, "epilogue fits in double-buffered xl");
   __shared__ float4 xl[2][NW][2][kWave];
   uint32_t bx = blockIdx.x, by = blockIdx.y;
@@ -1386,45 +1408,107 @@ __global__ __launch_bounds__(kWave* WPB, 2) void wide_dbl_kernel(const uint8_t* 
     const bool has_next = c0 + (uint32_t) kWave < chunks;
     if (has_next) load_x_to(cur ^ 1, c0 + (uint32_t) kWave);
     if (c < chunks) {
-      uint4 bf[R];
+      if constexpr (T == quant::kBF16) {
+        uint4 bf[R];
 #pragma unroll
-      for (int q = 0; q < R; q++) bf[q] = *(const uint4*) (base[q] + (uint64_t) c * 16u);
-      {
-        float4 wv[R];
+        for (int q = 0; q < R; q++) bf[q] = *(const uint4*) (base[q] + (uint64_t) c * 16u);
+        {
+          float4 wv[R];
 #pragma unroll
-        for (int q = 0; q < R; q++)
-          wv[q] = make_float4(__uint_as_float(bf[q].x << 16), __uint_as_float(bf[q].x & 0xFFFF0000u),
-                              __uint_as_float(bf[q].y << 16), __uint_as_float(bf[q].y & 0xFFFF0000u));
+          for (int q = 0; q < R; q++)
+            wv[q] = make_float4(__uint_as_float(bf[q].x << 16), __uint_as_float(bf[q].x & 0xFFFF0000u),
+                                __uint_as_float(bf[q].y << 16), __uint_as_float(bf[q].y & 0xFFFF0000u));
 #pragma unroll
-        for (int t = 0; t < NW; t++) {
-          const float4 xv = xl[cur][t][0][lane];
+          for (int t = 0; t < NW; t++) {
+            const float4 xv = xl[cur][t][0][lane];
 #pragma unroll
-          for (int q = 0; q < R; q++) acc[q][t] = fmaf(wv[q].x, xv.x, acc[q][t]);
+            for (int q = 0; q < R; q++) acc[q][t] = fmaf(wv[q].x, xv.x, acc[q][t]);
 #pragma unroll
-          for (int q = 0; q < R; q++) acc[q][t] = fmaf(wv[q].y, xv.y, acc[q][t]);
+            for (int q = 0; q < R; q++) acc[q][t] = fmaf(wv[q].y, xv.y, acc[q][t]);
 #pragma unroll
-          for (int q = 0; q < R; q++) acc[q][t] = fmaf(wv[q].z, xv.z, acc[q][t]);
+            for (int q = 0; q < R; q++) acc[q][t] = fmaf(wv[q].z, xv.z, acc[q][t]);
 #pragma unroll
-          for (int q = 0; q < R; q++) acc[q][t] = fmaf(wv[q].w, xv.w, acc[q][t]);
+            for (int q = 0; q < R; q++) acc[q][t] = fmaf(wv[q].w, xv.w, acc[q][t]);
+          }
         }
-      }
-      {
-        float4 wv[R];
+        {
+          float4 wv[R];
 #pragma unroll
-        for (int q = 0; q < R; q++)
-          wv[q] = make_float4(__uint_as_float(bf[q].z << 16), __uint_as_float(bf[q].z & 0xFFFF0000u),
-                              __uint_as_float(bf[q].w << 16), __uint_as_float(bf[q].w & 0xFFFF0000u));
+          for (int q = 0; q < R; q++)
+            wv[q] = make_float4(__uint_as_float(bf[q].z << 16), __uint_as_float(bf[q].z & 0xFFFF0000u),
+                                __uint_as_float(bf[q].w << 16), __uint_as_float(bf[q].w & 0xFFFF0000u));
 #pragma unroll
-        for (int t = 0; t < NW; t++) {
-          const float4 xv = xl[cur][t][1][lane];
+          for (int t = 0; t < NW; t++) {
+            const float4 xv = xl[cur][t][1][lane];
 #pragma unroll
-          for (int q = 0; q < R; q++) acc[q][t] = fmaf(wv[q].x, xv.x, acc[q][t]);
+            for (int q = 0; q < R; q++) acc[q][t] = fmaf(wv[q].x, xv.x, acc[q][t]);
 #pragma unroll
-          for (int q = 0; q < R; q++) acc[q][t] = fmaf(wv[q].y, xv.y, acc[q][t]);
+            for (int q = 0; q < R; q++) acc[q][t] = fmaf(wv[q].y, xv.y, acc[q][t]);
 #pragma unroll
-          for (int q = 0; q < R; q++) acc[q][t] = fmaf(wv[q].z, xv.z, acc[q][t]);
+            for (int q = 0; q < R; q++) acc[q][t] = fmaf(wv[q].z, xv.z, acc[q][t]);
 #pragma unroll
-          for (int q = 0; q < R; q++) acc[q][t] = fmaf(wv[q].w, xv.w, acc[q][t]);
+            for (int q = 0; q < R; q++) acc[q][t] = fmaf(wv[q].w, xv.w, acc[q][t]);
+          }
+        }
+      } else if constexpr (T == quant::kQ4_0) {
+        const uint64_t blk_off = (uint64_t) (c >> 2) * 18u;
+        const uint32_t q_off = 2u + (uint32_t) (c & 1u) * 8u;
+        const uint32_t sh = 4u * ((c >> 1) & 1u);
+        uint16_t qd[R];
+        uint64_t qq[R];
+#pragma unroll
+        for (int q = 0; q < R; q++) {
+          const uint8_t* b = base[q] + blk_off;
+          qd[q] = __ldg((const uint16_t*) b);
+          qq[q] = quant::ldg64_u(b + q_off);
+        }
+        {
+          float4 wv[R];
+#pragma unroll
+          for (int q = 0; q < R; q++) {
+            const float d = quant::f16(qd[q]);
+            const uint32_t w0 = ((uint32_t) qq[q] >> sh) & 0x0F0F0F0Fu;
+            wv[q] = make_float4(quant::mul(d, (float) ((int) (w0 & 0x0Fu) - 8)),
+                                quant::mul(d, (float) ((int) ((w0 >> 8) & 0x0Fu) - 8)),
+                                quant::mul(d, (float) ((int) ((w0 >> 16) & 0x0Fu) - 8)),
+                                quant::mul(d, (float) ((int) ((w0 >> 24) & 0x0Fu) - 8)));
+          }
+#pragma unroll
+          for (int t = 0; t < NW; t++) {
+            const float4 xv = xl[cur][t][0][lane];
+#pragma unroll
+            for (int q = 0; q < R; q++) acc[q][t] = fmaf(wv[q].x, xv.x, acc[q][t]);
+#pragma unroll
+            for (int q = 0; q < R; q++) acc[q][t] = fmaf(wv[q].y, xv.y, acc[q][t]);
+#pragma unroll
+            for (int q = 0; q < R; q++) acc[q][t] = fmaf(wv[q].z, xv.z, acc[q][t]);
+#pragma unroll
+            for (int q = 0; q < R; q++) acc[q][t] = fmaf(wv[q].w, xv.w, acc[q][t]);
+          }
+        }
+        {
+          float4 wv[R];
+#pragma unroll
+          for (int q = 0; q < R; q++) {
+            const float d = quant::f16(qd[q]);
+            const uint32_t w1 = ((uint32_t) (qq[q] >> 32) >> sh) & 0x0F0F0F0Fu;
+            wv[q] = make_float4(quant::mul(d, (float) ((int) (w1 & 0x0Fu) - 8)),
+                                quant::mul(d, (float) ((int) ((w1 >> 8) & 0x0Fu) - 8)),
+                                quant::mul(d, (float) ((int) ((w1 >> 16) & 0x0Fu) - 8)),
+                                quant::mul(d, (float) ((int) ((w1 >> 24) & 0x0Fu) - 8)));
+          }
+#pragma unroll
+          for (int t = 0; t < NW; t++) {
+            const float4 xv = xl[cur][t][1][lane];
+#pragma unroll
+            for (int q = 0; q < R; q++) acc[q][t] = fmaf(wv[q].x, xv.x, acc[q][t]);
+#pragma unroll
+            for (int q = 0; q < R; q++) acc[q][t] = fmaf(wv[q].y, xv.y, acc[q][t]);
+#pragma unroll
+            for (int q = 0; q < R; q++) acc[q][t] = fmaf(wv[q].z, xv.z, acc[q][t]);
+#pragma unroll
+            for (int q = 0; q < R; q++) acc[q][t] = fmaf(wv[q].w, xv.w, acc[q][t]);
+          }
         }
       }
     }
@@ -1703,6 +1787,26 @@ __global__ __launch_bounds__(kWave* kWavesPerBlock) void gate_up_swiglu_kernel(
   const uint32_t whole = chunks / (kWave * U) * (kWave * U);
   for (uint32_t c0 = lane; c0 < whole; c0 += kWave * U) step<T, NT, 2, U>(base, rid, c0, xs, x, acc);
   for (uint32_t c0 = whole + lane; c0 < chunks; c0 += kWave) step<T, NT, 2, 1>(base, rid, c0, xs, x, acc);
+#if defined(__CUDACC__)
+  static_assert(NT <= kWave, "gate_up_swiglu_kernel: NT <= warp size");
+  float mg = 0.0f, mu = 0.0f;
+#pragma unroll
+  for (int t = 0; t < NT; t++) {
+    float g = acc[0][t], u = acc[1][t];
+    for (int o = kWave / 2; o > 0; o >>= 1) {
+      g += __shfl_xor(g, o, kWave);
+      u += __shfl_xor(u, o, kWave);
+    }
+    if (lane == t) mg = g, mu = u;
+  }
+  if (lane < NT) {
+    if constexpr (AddBias) {
+      mg += zg[(uint64_t) lane * zs + r];
+      mu += zu[(uint64_t) lane * zs + r];
+    }
+    y[(uint64_t) lane * ys + r] = (mg / (1.0f + expf(-mg))) * mu;
+  }
+#else
 #pragma unroll
   for (int t = 0; t < NT; t++) {
     float g = acc[0][t], u = acc[1][t];
@@ -1718,6 +1822,7 @@ __global__ __launch_bounds__(kWave* kWavesPerBlock) void gate_up_swiglu_kernel(
       y[(uint64_t) t * ys + r] = (g / (1.0f + expf(-g))) * u;
     }
   }
+#endif
 }
 
 template <quant::Type T, int P, int NW, bool AddBias = false>
@@ -1837,6 +1942,55 @@ __global__ __launch_bounds__(kWave* kWavesPerBlock) void wide_gate_up_swiglu_ker
     }
     __syncthreads();
   }
+#if defined(__CUDACC__)
+  if constexpr (P * NW <= kWave) {
+    float mg = 0.0f, mu = 0.0f;
+#pragma unroll
+    for (int p = 0; p < P; p++) {
+#pragma unroll
+      for (int t = 0; t < NW; t++) {
+        float g = acc[2 * p][t], u = acc[2 * p + 1][t];
+        for (int o = kWave / 2; o > 0; o >>= 1) {
+          g += __shfl_xor(g, o, kWave);
+          u += __shfl_xor(u, o, kWave);
+        }
+        if (lane == p * NW + t) mg = g, mu = u;
+      }
+    }
+    if (lane < P * NW) {
+      const uint32_t r = r0 + (uint32_t) (lane / NW), tok = t0 + (uint32_t) (lane % NW);
+      if (r < rows && tok < n_tok) {
+        if constexpr (AddBias) {
+          mg += zg[(uint64_t) tok * zs + r];
+          mu += zu[(uint64_t) tok * zs + r];
+        }
+        y[(uint64_t) tok * ys + r] = (mg / (1.0f + expf(-mg))) * mu;
+      }
+    }
+  } else {
+#pragma unroll
+    for (int p = 0; p < P; p++) {
+      const uint32_t r = r0 + p;
+      float mg = 0.0f, mu = 0.0f;
+#pragma unroll
+      for (int t = 0; t < NW; t++) {
+        float g = acc[2 * p][t], u = acc[2 * p + 1][t];
+        for (int o = kWave / 2; o > 0; o >>= 1) {
+          g += __shfl_xor(g, o, kWave);
+          u += __shfl_xor(u, o, kWave);
+        }
+        if (lane == t) mg = g, mu = u;
+      }
+      if (lane < NW && r < rows && t0 + (uint32_t) lane < n_tok) {
+        if constexpr (AddBias) {
+          mg += zg[(uint64_t) (t0 + (uint32_t) lane) * zs + r];
+          mu += zu[(uint64_t) (t0 + (uint32_t) lane) * zs + r];
+        }
+        y[(uint64_t) (t0 + (uint32_t) lane) * ys + r] = (mg / (1.0f + expf(-mg))) * mu;
+      }
+    }
+  }
+#else
 #pragma unroll
   for (int p = 0; p < P; p++) {
     const uint32_t r = r0 + p;
@@ -1856,6 +2010,7 @@ __global__ __launch_bounds__(kWave* kWavesPerBlock) void wide_gate_up_swiglu_ker
       }
     }
   }
+#endif
 }
 
 template <quant::Type T, int NT, int U, bool AddBias = false>

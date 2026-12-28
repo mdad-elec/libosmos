@@ -138,7 +138,11 @@ template <> __device__ inline void codes<quant::kIQ1_M>(const uint8_t* b, int j,
   #pragma unroll
   for (int k = 0; k < 4; k++) {
     const uint32_t h = (qh >> (4 * k)) & 0x0Fu;
+#if defined(__CUDACC__)
+    const uint64_t g = __ldg(&kIq1sGrid[((qs >> (8 * k)) & 0xFFu) | (h & 0x07u) << 8]);
+#else
     const uint64_t g = kIq1sGrid[((qs >> (8 * k)) & 0xFFu) | (h & 0x07u) << 8];
+#endif
     c.w[2 * k] = (int) (uint32_t) g, c.w[2 * k + 1] = (int) (uint32_t) (g >> 32);
     c.delta[k] = h & 0x08u ? -1 : 1;
   }

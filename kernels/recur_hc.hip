@@ -127,6 +127,28 @@ __global__ __launch_bounds__(kT) void attn_kernel(HistArgs a) {
   if (threadIdx.x < nt) {
     const uint32_t t = threadIdx.x;
     float l[kK], mx = -INFINITY;
+#if defined(__CUDACC__)
+#pragma unroll
+    for (uint32_t j = 0; j < kK; j++) {
+      if (j < K) {
+        float dot = 0.0f;
+        for (uint32_t q = 0; q < kQ; q++) dot = fmaf(qs[t][q], kv[t][j][q], dot);
+#ifdef RECUR_BREAK_FOR_TEST
+        l[j] = dot * RECUR_INV_SQRT_QUERY + a.h.bias[c];
+#else
+        l[j] = dot * RECUR_INV_SQRT_QUERY + a.h.bias[j * a.h.hc + c];
+#endif
+        mx = fmaxf(mx, l[j]);
+      }
+    }
+    float z = 0.0f;
+#pragma unroll
+    for (uint32_t j = 0; j < kK; j++)
+      if (j < K) l[j] = recur_softmax_exp(l[j] - mx), z += l[j];
+#pragma unroll
+    for (uint32_t j = 0; j < kK; j++)
+      if (j < K) alpha[t][j] = l[j] / z;
+#else
     for (uint32_t j = 0; j < K; j++) {
       float dot = 0.0f;
       for (uint32_t q = 0; q < kQ; q++) dot = fmaf(qs[t][q], kv[t][j][q], dot);
@@ -140,6 +162,7 @@ __global__ __launch_bounds__(kT) void attn_kernel(HistArgs a) {
     float z = 0.0f;
     for (uint32_t j = 0; j < K; j++) l[j] = recur_softmax_exp(l[j] - mx), z += l[j];
     for (uint32_t j = 0; j < K; j++) alpha[t][j] = l[j] / z;
+#endif
   }
   __syncthreads();
   // s = an fmaf run over j of alpha_j C_j; ns = (s / rms(s)) norm1, na = (base / rms(base)) norm2 (entries)
@@ -230,7 +253,11 @@ __global__ __launch_bounds__(kT) void stats_kernel(HistArgs a, float* stats) {
 #pragma unroll
   for (uint32_t j = 0; j < kK; j++) ss[j] = 0.0f;
   const uint32_t steps = (d + kT - 1u) / kT;
+#if defined(__CUDACC__)
+  const bool cached = false;
+#else
   const bool cached = steps * K <= kStatRegs;
+#endif
   float reg[kStatRegs];
   if (cached) {
     for (uint32_t s = 0; s < steps; s++) {
@@ -393,10 +420,23 @@ __global__ __launch_bounds__(kT) void mix_kernel(HistArgs a, const float* stats,
   __syncthreads();
   if (threadIdx.x == 0) {
     float e[kK], mx = -INFINITY;
+#if defined(__CUDACC__)
+#pragma unroll
+    for (uint32_t j = 0; j < kK; j++)
+      if (j < K) mx = fmaxf(mx, l[j]);
+    float z = 0.0f;
+#pragma unroll
+    for (uint32_t j = 0; j < kK; j++)
+      if (j < K) e[j] = recur_softmax_exp(l[j] - mx), z += e[j];
+#pragma unroll
+    for (uint32_t j = 0; j < kK; j++)
+      if (j < K) alpha[j] = e[j] / z;
+#else
     for (uint32_t j = 0; j < K; j++) mx = fmaxf(mx, l[j]);
     float z = 0.0f;
     for (uint32_t j = 0; j < K; j++) e[j] = recur_softmax_exp(l[j] - mx), z += e[j];
     for (uint32_t j = 0; j < K; j++) alpha[j] = e[j] / z;
+#endif
   }
   __syncthreads();
   const float* raw[kK];

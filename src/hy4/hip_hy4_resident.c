@@ -16,6 +16,9 @@
 #include "osmos/model/expert_units.h"
 #include "osmos/model/qtype.h"
 #include "osmos/run/gpu.h"
+#ifndef __HIP_PLATFORM_AMD__
+#include "lane.h"
+#endif
 
 bool hy4_alloc(GpuBufs *b, void *p, uint64_t bytes) { return gpu_bufs_one(b, b->ledger, p, bytes); }
 bool hy4_pinned(GpuBufs *b, void *p, uint64_t bytes) { return gpu_bufs_host(b, b->ledger, p, bytes); }
@@ -320,6 +323,117 @@ static void build_ram_batches(Hy4Forward *f, uint32_t ML, uint32_t E)
   f->stage_entries = ent;
 }
 
+#ifndef __HIP_PLATFORM_AMD__
+/* Initialize CUDA-only hybrid CPU Q4_128 AVX-512 VNNI decode path for Tier-1 pinned-RAM experts (0-ULP vs GPU). */
+static void setup_cpu_q4(Hy4Forward *f, uint32_t ML, uint32_t E)
+{
+  const char *en = getenv("OSMOS_HY4_CPU");
+  if (en && en[0] == '0' && en[1] == '\0')
+    return;
+  if (!hy4_cpu_q4_has_vnni()) /* the pool's scalar path is some 20 times slower a layer: the GPU's instead */
+    return;
+  const char *env = getenv("OSMOS_HY4_CPU_THREADS");
+  if (env && env[0] == '0' && env[1] == '\0')
+    return;
+  if (!ledger_is_discrete(f->ledger) || !f->whole || f->w4a4_experts || !f->q8 || !f->ex.slots || !f->h_tab || !ML ||
+      !E)
+    return;
+  const Hy4Weights *w = f->w;
+  const Hy4Geometry *g = &w->geo;
+  const uint32_t lat = (uint32_t)g->latent, ffe = (uint32_t)g->ff_exp, D0 = (uint32_t)g->n_dense;
+  if (!lat || !ffe || (lat % 128u) || (ffe % 128u) || LANE_Q8_LANES(lat) != 16 || LANE_Q8_LANES(ffe) != 16)
+    return;
+  const uint64_t rlo = (uint64_t)(uintptr_t)host_slots_base(f->ex.slots);
+  const uint64_t rlen = host_slots_bytes(f->ex.slots);
+  if (!rlo || !rlen || rlo > UINT64_MAX - rlen)
+    return;
+  const uint64_t rhi = rlo + rlen;
+  f->ram_lo = rlo;
+  f->ram_hi = rhi;
+
+  bool any_cpu = false;
+  for (uint32_t ml = 0; ml < ML; ml++)
+  {
+    const Hy4Layer *L = &w->layer[D0 + f->moe_slot0 + ml];
+    if (!L->exp_gate || !L->exp_up || !L->exp_down || L->exp_gate->type != QTYPE_Q4_128 ||
+        L->exp_up->type != QTYPE_Q4_128 || L->exp_down->type != QTYPE_Q4_128)
+      continue;
+    const size_t base = (size_t)ml * 3u * E;
+    bool has_ram = false, ok_layer = true;
+    for (uint32_t e = 0; e < E; e++)
+    {
+      const uint64_t p0 = (uint64_t)(uintptr_t)f->h_tab[base + e];
+      const uint64_t p1 = (uint64_t)(uintptr_t)f->h_tab[base + E + e];
+      const uint64_t p2 = (uint64_t)(uintptr_t)f->h_tab[base + 2u * E + e];
+      const bool in0 = p0 >= rlo && p0 < rhi;
+      const bool in1 = p1 >= rlo && p1 < rhi;
+      const bool in2 = p2 >= rlo && p2 < rhi;
+      if (in0 != in1 || in0 != in2)
+      {
+        ok_layer = false;
+        break;
+      }
+      if (in0)
+        has_ram = true;
+    }
+    if (ok_layer && has_ram)
+    {
+      f->cpu_q4_slot[ml] = true;
+      any_cpu = true;
+    }
+  }
+  if (!any_cpu)
+    return;
+
+  Hy4Forward *root = f->root ? f->root : f;
+  if (!root->cpu_q4)
+  {
+    root->cpu_q4 = hy4_cpu_q4_create(0, HY4_CPU_Q4_MAX_TOK, HY4_CPU_Q4_MAX_ROWS, lat, ffe);
+    if (!root->cpu_q4)
+    {
+      memset(f->cpu_q4_slot, 0, sizeof f->cpu_q4_slot);
+      return;
+    }
+    root->owns_cpu_q4 = true;
+  }
+
+  f->cpu_d2h_ev = gpu_event_create();
+  f->cpu_experts = calloc(HY4_CPU_Q4_MAX_ROWS, sizeof *f->cpu_experts);
+  f->cpu_row_tok = calloc(HY4_CPU_Q4_MAX_ROWS, sizeof *f->cpu_row_tok);
+  f->cpu_row_scale = calloc(HY4_CPU_Q4_MAX_ROWS, sizeof *f->cpu_row_scale);
+  f->cpu_eslot = malloc((size_t)E * sizeof *f->cpu_eslot);
+  if (f->cpu_eslot)
+    for (uint32_t e = 0; e < E; e++)
+      f->cpu_eslot[e] = -1;
+
+  const bool mem_ok =
+      f->cpu_d2h_ev && f->cpu_experts && f->cpu_row_tok && f->cpu_row_scale && f->cpu_eslot &&
+      gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->cpu_idx_h, &f->cpu_idx_d, HY4_CPU_Q4_MAX_ROWS * sizeof(int32_t)) &&
+      gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->cpu_wtok_h, &f->cpu_wtok_d, HY4_CPU_Q4_MAX_ROWS * F) &&
+      hy4_pinned(&f->bufs, &f->cpu_xq_h, (uint64_t)HY4_CPU_Q4_MAX_TOK * lat) &&
+      hy4_pinned(&f->bufs, &f->cpu_xqd_h, (uint64_t)HY4_CPU_Q4_MAX_TOK * (lat / 32u) * F) &&
+      gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->cpu_y_h, &f->cpu_y_d, (uint64_t)HY4_CPU_Q4_MAX_ROWS * lat * F) &&
+      gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->cpu_seq_h, &f->cpu_seq_d, 64u) &&
+      hy4_pinned(&f->bufs, &f->cpu_tab_h, sizeof *f->cpu_tab_h) &&
+      hy4_alloc(&f->bufs, &f->cpu_tab_d, sizeof *f->cpu_tab_d);
+  if (!mem_ok)
+  {
+    gpu_event_destroy(f->cpu_d2h_ev), f->cpu_d2h_ev = NULL;
+    free(f->cpu_experts), f->cpu_experts = NULL;
+    free(f->cpu_row_tok), f->cpu_row_tok = NULL;
+    free(f->cpu_row_scale), f->cpu_row_scale = NULL;
+    free(f->cpu_eslot), f->cpu_eslot = NULL;
+    memset(f->cpu_q4_slot, 0, sizeof f->cpu_q4_slot);
+    ledger_clear_why(f->ledger);
+    (void)hipGetLastError();
+    return;
+  }
+  *f->cpu_seq_h = 0u;
+  f->cpu_seq_val = 0u;
+  f->cpu_q4 = root->cpu_q4;
+}
+#endif
+
 /* Routed experts behind the membrane; budget == 0 requests the minimum (one layer's experts) per forward.h */
 bool hy4_experts(Hy4Forward *f, uint64_t budget, char *err)
 {
@@ -380,6 +494,9 @@ bool hy4_experts(Hy4Forward *f, uint64_t budget, char *err)
   if (f->whole && (!hy4_alloc(&f->bufs, &f->picks_d, np_dev * 4u) || hipMemset(f->picks_d, 0, np_dev * 4u) != hipSuccess))
     return gpu_fail_alloc(f->ledger, err, "hy4: GPU memory refused (expert pick counters)");
   build_ram_batches(f, ML, E);
+#ifndef __HIP_PLATFORM_AMD__
+  setup_cpu_q4(f, ML, E);
+#endif
   return true;
 }
 

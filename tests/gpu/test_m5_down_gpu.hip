@@ -40,7 +40,11 @@ static void run(uint32_t n, const uint8_t* w, const uint8_t* planes) {
     // the whole table; no bound given; the first two entries alone; entry 0 past max_cnt, which q8_group_by_count skips
     // (no launch of the engine has one, and the old merged launch would run it)
     for (int cut = 0; cut < (n > 1 ? 4 : 3); cut++)
+#if defined(__CUDACC__)
+      for (int wide = 0; wide <= 0; wide++) {
+#else
       for (int wide = 0; wide <= (cut < 3 && n <= MV_MAX_TOKENS); wide++) {
+#endif
         const uint32_t most = cut == 3 ? n - 1 : n, entries = cut == 1 ? 0 : cut == 2 ? 2 : nk;
         M5Experts e = {QTYPE_MXFP4, dense.p, c.p, x.p, nullptr, nk, most, entries, R, F, h.p, hd.p};
         ya.guard(), yb.guard();
@@ -56,9 +60,6 @@ static void run(uint32_t n, const uint8_t* w, const uint8_t* planes) {
 }  // namespace
 
 int main() {
-#if defined(__CUDACC__)
-  return 77;
-#endif
   int nd;
   if (hipGetDeviceCount(&nd) != hipSuccess || nd < 1) return 77;
   auto bytes = weights(QTYPE_MXFP4, kExperts * R, F);

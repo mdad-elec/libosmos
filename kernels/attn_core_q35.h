@@ -84,7 +84,12 @@ __device__ inline uint32_t token_len(uint32_t pos, uint32_t window, uint32_t lis
 }
 
 template <int HD, int G>
-__device__ inline void decode_part(const float* q_tok, const uint8_t* kc, const uint8_t* vc, uint32_t kv_heads,
+#if defined(__CUDACC__)
+__device__ __attribute__((always_inline)) inline void decode_part(
+#else
+__device__ inline void decode_part(
+#endif
+    const float* q_tok, const uint8_t* kc, const uint8_t* vc, uint32_t kv_heads,
                                    uint32_t kvh, const Keys& keys, uint32_t k0, uint32_t k1, uint32_t slots,
                                    const int32_t* pages, uint32_t page_shift, float scale, const uint32_t* list,
                                    float (&o)[G][HD / 32], float (&m)[G], float (&l)[G]) {
@@ -170,7 +175,12 @@ __device__ inline void decode_part(const float* q_tok, const uint8_t* kc, const 
 }
 
 template <int HD, int G>
-__device__ inline void decode_body(const float* q_tok, const uint8_t* kc, const uint8_t* vc, uint32_t heads,
+#if defined(__CUDACC__)
+__device__ __attribute__((always_inline)) inline void decode_body(
+#else
+__device__ inline void decode_body(
+#endif
+    const float* q_tok, const uint8_t* kc, const uint8_t* vc, uint32_t heads,
                                    uint32_t kv_heads, uint32_t pos, uint32_t window, uint32_t slots,
                                    const int32_t* pages, uint32_t page_shift, float scale, uint32_t list_max,
                                    uint32_t parts, const uint32_t* list, const uint32_t* list_len, uint32_t ti,
@@ -199,7 +209,12 @@ __device__ inline void decode_body(const float* q_tok, const uint8_t* kc, const 
 // Single-block LDS fused decode+merge for small parts <= NW (NW in {4, 8, 16}, HD == 128, G <= 4):
 // Eliminates ml/po scratch DRAM round-trip and second kernel launch while preserving exact 0-ULP arithmetic.
 template <int HD, int G, uint32_t NW>
-__device__ inline void decode_merge_body(const float* q_tok, const uint8_t* kc, const uint8_t* vc, uint32_t kv_heads,
+#if defined(__CUDACC__)
+__device__ __attribute__((always_inline)) inline void decode_merge_body(
+#else
+__device__ inline void decode_merge_body(
+#endif
+    const float* q_tok, const uint8_t* kc, const uint8_t* vc, uint32_t kv_heads,
                                          uint32_t pos, uint32_t window, uint32_t slots, const int32_t* pages,
                                          uint32_t page_shift, uint32_t gate_span, float scale, uint32_t list_max,
                                          const uint32_t* list, const uint32_t* list_len, const float* gate_tok,
@@ -278,7 +293,12 @@ __global__ __launch_bounds__(32 * kWarps) void decode_kernel(const float* q, con
 // a block a (token, query head), a thread a dim: cooperative parallel max + expf + active-part compaction in LDS
 // (eliminates HD-fold redundant expf and ml loads), then exact sequential sum/acc order -> 0-ULP identical
 template <int HD>
-__device__ inline void merge_body(const float* ml, const float* po, const float* gate_tok, uint32_t th, uint32_t h_idx,
+#if defined(__CUDACC__)
+__device__ __attribute__((always_inline)) inline void merge_body(
+#else
+__device__ inline void merge_body(
+#endif
+    const float* ml, const float* po, const float* gate_tok, uint32_t th, uint32_t h_idx,
                                   uint32_t parts, uint32_t gate_span, uint32_t pos, uint32_t window, uint32_t list_max,
                                   float* out_tok) {
   __shared__ float s_w[Q35_ATTN_PARTS];

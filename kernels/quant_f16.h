@@ -970,7 +970,11 @@ template <> __device__ inline h8 decode_h<kIQ1_M>(const uint8_t* b, int k) {
   const float dl = mul(d, (float) (2 * s + 1));
   const uint32_t h = (b[32 + k / 2] >> (4 * (k % 2))) & 0x0Fu;
   const Iq1Halves v = iq1_halves(dl, h & 0x08u ? -kIq1Delta : kIq1Delta);
+#if defined(__CUDACC__)
+  return iq1_pick(__ldg(&kIq1sGrid[b[k] | (h & 0x07u) << 8]), v);
+#else
   return iq1_pick(kIq1sGrid[b[k] | (h & 0x07u) << 8], v);
+#endif
 }
 
 // N chunks k .. k + N - 1 of one block as f16 (decode_h's each): one at a time, but Q4_K's group's scales once
@@ -1501,7 +1505,11 @@ __device__ __attribute__((always_inline)) inline void decode_hn(const uint8_t* b
     for (int i = 0; i < N; i++) {
       const uint32_t h = (qh >> (4 * i)) & 0x0Fu;
       const Iq1Halves v = iq1_halves(i < 2 ? dl0 : dl1, h & 0x08u ? -kIq1Delta : kIq1Delta);
+#if defined(__CUDACC__)
+      out[i] = iq1_pick(__ldg(&kIq1sGrid[((qs >> (8 * i)) & 0xFFu) | (h & 0x07u) << 8]), v);
+#else
       out[i] = iq1_pick(kIq1sGrid[((qs >> (8 * i)) & 0xFFu) | (h & 0x07u) << 8], v);
+#endif
     }
   } else if constexpr (T == kIQ1_S && N > 1) {  // a 32-value group's d, qh, and 3-entry f16 LUT once (0-ULP)
     static_assert(N == 2 || N == 4, "a run within one 32-value group");
@@ -1512,7 +1520,11 @@ __device__ __attribute__((always_inline)) inline void decode_hn(const uint8_t* b
     const int c0 = k % 4;
 #pragma unroll
     for (int i = 0; i < N; i++)
+#if defined(__CUDACC__)
+      out[i] = iq1_pick(__ldg(&kIq1sGrid[((qs >> (8 * i)) & 0xFFu) | ((h >> (3 * (c0 + i))) & 0x07u) << 8]), v);
+#else
       out[i] = iq1_pick(kIq1sGrid[((qs >> (8 * i)) & 0xFFu) | ((h >> (3 * (c0 + i))) & 0x07u) << 8], v);
+#endif
   } else {
     #pragma unroll
     for (int i = 0; i < N; i++) out[i] = decode_h<T>(b, k + i);
@@ -1594,8 +1606,12 @@ struct RawRun<kMXFP4, 4> {
   uint32_t e;
   uint64_t qw[2];
   __device__ __forceinline__ void load(const uint8_t* b, int) {
+#if defined(__CUDACC__)
+    ldg_mxfp4_block(b, e, qw[0], qw[1]);
+#else
     e = b[0];
     __builtin_memcpy(qw, b + 1, sizeof qw);
+#endif
   }
   __device__ __forceinline__ void decode(h8* out) const {
     if (__builtin_expect(e > 133u, 0)) {

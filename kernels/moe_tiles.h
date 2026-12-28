@@ -22,8 +22,13 @@ constexpr int kPart = MM_TILE << (Q4X_TILE_RUNS - 1);  // an entry's most tokens
 constexpr uint32_t kPlaceInline = 256;
 __device__ inline int run_of(int c) { return c <= 16 ? 0 : c <= 32 ? 1 : c <= 64 ? 2 : 3; }
 
-__device__ inline bool tiles_block(const int32_t* ids, uint32_t n, uint32_t k, uint32_t n_exp, uint32_t dim,
-                                   uint32_t ff, const Q4xExpertTiles& t, const Q4xExpertBounds& bd) {
+#if defined(__CUDACC__)
+__device__ __attribute__((always_inline)) inline bool tiles_block(
+#else
+__device__ inline bool tiles_block(
+#endif
+    const int32_t* ids, uint32_t n, uint32_t k, uint32_t n_exp, uint32_t dim,
+    uint32_t ff, const Q4xExpertTiles& t, const Q4xExpertBounds& bd) {
   constexpr int T = MM_TILE, A = 2 + Q4X_TILE_RUNS;  // scanned: places, slots, each run's entries
   __shared__ int count[kMaxExperts], sc[A][kMaxExperts], live[A], bad;
   __shared__ int32_t s_ids[kPlaceInline];
@@ -34,6 +39,7 @@ __device__ inline bool tiles_block(const int32_t* ids, uint32_t n, uint32_t k, u
     const int32_t e = ids[i];
     if (n <= kPlaceInline) s_ids[i] = e;
     bool ok_tab = e >= 0 && (uint32_t) e < n_exp;
+    OSMOS_CUDA_UNROLL
     for (int j = 0; ok_tab && j < Q4X_GROUP_TENSORS; j++)
       if (t.tab[j] && !t.tab[j][e]) ok_tab = false;
     if (ok_tab)
@@ -44,9 +50,14 @@ __device__ inline bool tiles_block(const int32_t* ids, uint32_t n, uint32_t k, u
     }
   }
   __syncthreads();
-  auto fail_zero = [&]() {
+  auto fail_zero = [&]()
+#if defined(__CUDACC__)
+      __attribute__((always_inline))
+#endif
+  {
     for (uint32_t e = threadIdx.x; e < n_exp; e += kGroupThreads)
       t.off[e] = 0, t.off[n_exp + e] = 0, t.off[2 * n_exp + e] = 0;
+    OSMOS_CUDA_UNROLL
     for (int r = 0; r < Q4X_TILE_RUNS; r++)
       for (uint32_t i = threadIdx.x; i < bd.count[r]; i += kGroupThreads) t.cnt[bd.first[r] + i] = 0;
     for (uint32_t s = threadIdx.x; s < bd.slots; s += kGroupThreads) t.gidx[s] = -1, t.hidx[s] = -1;
@@ -77,16 +88,21 @@ __device__ inline bool tiles_block(const int32_t* ids, uint32_t n, uint32_t k, u
     for (uint32_t base = 0; base < n_exp; base += kGroupThreads) {
       const uint32_t e = base + threadIdx.x;
       int o_val[A], v[A];
+      OSMOS_CUDA_UNROLL
       for (int a = 0; a < A; a++) o_val[a] = v[a] = e < n_exp ? own(e, a) : 0;
+      OSMOS_CUDA_UNROLL
       for (uint32_t o = 1; o < 32; o <<= 1)
+        OSMOS_CUDA_UNROLL
         for (int a = 0; a < A; a++) {
           const int u = __shfl_up(v[a], o, 32);
           if (lane >= o) v[a] += u;
         }
       if (lane == 31)
+        OSMOS_CUDA_UNROLL
         for (int a = 0; a < A; a++) wsum[a][w] = v[a];
       __syncthreads();
       if (w == 0) {
+        OSMOS_CUDA_UNROLL
         for (int a = 0; a < A; a++) {
           int ws = lane < (uint32_t) W ? wsum[a][lane] : 0;
           const int w_own = ws;
@@ -100,17 +116,26 @@ __device__ inline bool tiles_block(const int32_t* ids, uint32_t n, uint32_t k, u
         }
       }
       __syncthreads();
+      OSMOS_CUDA_UNROLL
       for (int a = 0; a < A; a++) {
         if (e < n_exp) sc[a][e] = v[a] + carry[a] + wsum[a][w] - o_val[a];
         carry[a] += wsum[a][W];
       }
       if (base + kGroupThreads < n_exp) __syncthreads();  // (wsum the next chunk's)
     }
+#if defined(__CUDACC__)
+    if (threadIdx.x == 0) {
+#pragma unroll
+      for (int a = 0; a < A; a++) live[a] = carry[a];
+    }
+#else
     if (threadIdx.x < A) live[threadIdx.x] = carry[threadIdx.x];
+#endif
   }
   __syncthreads();
   if (threadIdx.x == 0) {
     bool over = (uint32_t) live[1] > bd.slots;
+    OSMOS_CUDA_UNROLL
     for (int r = 0; r < Q4X_TILE_RUNS; r++) over |= (uint32_t) live[2 + r] > bd.count[r];
     if (over) bad = 1;
   }
@@ -136,17 +161,30 @@ __device__ inline bool tiles_block(const int32_t* ids, uint32_t n, uint32_t k, u
     }
     for (int s = s0 + c; s < s0 + own(e, 1); s++) t.gidx[s] = -1, t.hidx[s] = -1;
     int at[Q4X_TILE_RUNS];
+    OSMOS_CUDA_UNROLL
     for (int r = 0; r < Q4X_TILE_RUNS; r++) at[r] = (int) bd.first[r] + sc[2 + r][e];
     for (int part = 0; part * kPart < c; part++) {
-      const int m = c - part * kPart < kPart ? c - part * kPart : kPart, en = at[run_of(m)]++;
+      const int m = c - part * kPart < kPart ? c - part * kPart : kPart;
+#if defined(__CUDACC__)
+      const int rr = run_of(m);
+      int en;
+      if (rr == 0) en = at[0]++;
+      else if (rr == 1) en = at[1]++;
+      else if (rr == 2) en = at[2]++;
+      else en = at[3]++;
+#else
+      const int en = at[run_of(m)]++;
+#endif
       const int slot = s0 + part * kPart, place = p0 + part * kPart;
       t.cnt[en] = m;
       t.xg[en] = (uint32_t) slot * dim, t.xd[en] = (uint32_t) slot * ff;
       t.yg[en] = (uint32_t) place * ff, t.yd[en] = (uint32_t) place * dim;
+      OSMOS_CUDA_UNROLL
       for (int j = 0; j < Q4X_GROUP_TENSORS; j++)  // the table's address of the expert, or its place in the tensor
         t.ptr[j][en] = t.tab[j] ? t.tab[j][e] : (const uint8_t*) t.base[j] + (uint64_t) e * t.bytes[j];
     }
   }
+  OSMOS_CUDA_UNROLL
   for (int r = 0; r < Q4X_TILE_RUNS; r++)
     for (uint32_t i = (uint32_t) live[2 + r] + threadIdx.x; i < bd.count[r]; i += kGroupThreads) t.cnt[bd.first[r] + i] = 0;
   for (uint32_t s = (uint32_t) live[1] + threadIdx.x; s < bd.slots; s += kGroupThreads) t.gidx[s] = -1, t.hidx[s] = -1;

@@ -148,13 +148,13 @@ __device__ __attribute__((always_inline)) inline void fa_body(AttnArgs a, const 
   constexpr int kNth = W * 32, kItems = (kStage * kFaHead + kNth - 1) / kNth;
   // a one-wave decode over a full layer's Q8 records: its keys straight from each lane's own record into the scores'
   // B fragments (a lane its key's, as LDS would hand them) - no K tile in LDS, so more blocks resident
-  constexpr bool kKD = sizeof(KV) == 1 && SPLIT && W == 1;
+  constexpr bool kKD = !osmos_cuda && sizeof(KV) == 1 && SPLIT && W == 1;
   // a split decode at few waves holds large prefetch arrays in registers; keeping Q's f16 in LDS frees 64 VGPRs/lane
   // and eliminates scratch spills while staying well under 32 KB LDS
-  constexpr bool kQLds = SPLIT && W <= 4;
+  constexpr bool kQLds = osmos_cuda ? (W <= 4) : (SPLIT && W <= 4);
   // prompt waves duplicate Q across Wave32 halves (lanes col and 16 + col pass identical A fragments to WMMA);
   // splitting Q halves across half=0 (g=0..3) and half=1 (g=4..7) via ds_bpermute frees 32 VGPRs/lane at zero LDS cost
-  constexpr bool kQHalf = !SPLIT && !kQLds;
+  constexpr bool kQHalf = osmos_cuda ? !kQLds : (!SPLIT && !kQLds);
   // cache each wave's 16x16 relative-position query vectors in LDS when W <= 24 (fits in 64 KB with ST=2)
   constexpr bool kRelLds = !osmos_cuda && !SPLIT && W <= 24;
   __shared__ __attribute__((aligned(32))) _Float16 ks[kKD ? 8 : kStage * kFaRow], vt[kFaHead * kVKey];
@@ -177,8 +177,10 @@ __device__ __attribute__((always_inline)) inline void fa_body(AttnArgs a, const 
     const float* qr = q + ((uint64_t) t * H + rhead(col)) * kFaHead;
     if constexpr (kQLds) {
       if (active) {
+        OSMOS_CUDA_UNROLL
         for (int g = half; g < kFaHead / kFaTile; g += 2) {
           fa_h16 qg;
+          OSMOS_CUDA_UNROLL
           for (int e = 0; e < kFaTile; e++) qg[e] = (_Float16) (t < n_tok ? qr[g * kFaTile + e] : 0.0f);
           *(fa_h16*) (qs[wave] + col * kFaRow + g * kFaTile) = qg;
         }
@@ -186,12 +188,16 @@ __device__ __attribute__((always_inline)) inline void fa_body(AttnArgs a, const 
     } else if constexpr (kQHalf) {
       constexpr int kHalfG = kFaHead / kFaTile / 2;
       const int g0 = (int) half * kHalfG;
+      OSMOS_CUDA_UNROLL
       for (int gi = 0; gi < kHalfG; gi++) {
         const int g = g0 + gi;
+        OSMOS_CUDA_UNROLL
         for (int e = 0; e < kFaTile; e++) qa[gi][e] = (_Float16) (t < n_tok ? qr[g * kFaTile + e] : 0.0f);
       }
     } else {
+      OSMOS_CUDA_UNROLL
       for (int g = 0; g < kFaHead / kFaTile; g++)
+        OSMOS_CUDA_UNROLL
         for (int e = 0; e < kFaTile; e++) qa[g][e] = (_Float16) (t < n_tok ? qr[g * kFaTile + e] : 0.0f);
     }
     if constexpr (kRelLds) {
@@ -213,9 +219,12 @@ __device__ __attribute__((always_inline)) inline void fa_body(AttnArgs a, const 
   fa_f8 o[kFaHead / kFaTile] = {};
   auto out_at = [&](uint32_t t, int nt) -> uint64_t { return ((uint64_t) t * H + h) * kFaHead + nt * kFaTile + col; };
   if constexpr (!SPLIT && !TAIL)
+    OSMOS_CUDA_UNROLL
     for (int j = 0; j < 8; j++)
       if (rtok(2 * j + half) < n_tok)
+        OSMOS_CUDA_UNROLL
         for (int nt = 0; nt < kFaHead / kFaTile; nt++) out[out_at(rtok(2 * j + half), nt)] = 0.0f;
+  OSMOS_CUDA_UNROLL
   for (int j = 0; j < 8; j++) {
     if constexpr (!SPLIT) {
       const uint32_t t = rtok(2 * j + half);
@@ -249,12 +258,13 @@ __device__ __attribute__((always_inline)) inline void fa_body(AttnArgs a, const 
   // halves a 16-byte load - the same values either way
   constexpr bool kQ8 = sizeof(KV) == 1, kHalf = sizeof(KV) <= 2;  // (kHalf: 8 f16s a load - a Q8 record's too)
   constexpr bool kV5 = std::is_same<KV, Kv85>::value;             // (the values Q5 records)
+  constexpr bool kNoPrefetch = osmos_cuda && ((SPLIT && (W == 1 || !kHalf || (W == 8 && G == 3))) || (!SPLIT && W <= 8));
   constexpr uint32_t kVRec = kV5 ? ATTN_KV5_RECORD : ATTN_KV8_RECORD;
   constexpr int kVec = 8, kVecs = kStage * kFaHead / kVec, kVItems = (kVecs + kNth - 1) / kNth;
-  float kr[kHalf ? 1 : kItems], vr[kHalf ? 1 : kItems];
-  fa_h8 kh[kHalf && !kQ8 ? kVItems : 1], vh[kHalf && !kQ8 ? kVItems : 1];
-  Kv8Raw k8[kQ8 ? kVItems : 1], v8[kQ8 && !kV5 ? kVItems : 1];  // (a Q8 / Q5 tile as loaded: its values at the store)
-  Kv5Raw v5[kV5 ? kVItems : 1];
+  float kr[(kHalf || kNoPrefetch) ? 1 : kItems], vr[(kHalf || kNoPrefetch) ? 1 : kItems];
+  fa_h8 kh[(kHalf && !kQ8 && !kNoPrefetch) ? kVItems : 1], vh[(kHalf && !kQ8 && !kNoPrefetch) ? kVItems : 1];
+  Kv8Raw k8[(kQ8 && !kNoPrefetch) ? kVItems : 1], v8[(kQ8 && !kV5 && !kNoPrefetch) ? kVItems : 1];  // (a Q8 / Q5 tile as loaded: its values at the store)
+  Kv5Raw v5[(kV5 && !kNoPrefetch) ? kVItems : 1];
   uint2 kq[kKD ? kFaHead / kVec : 1];  // (K-direct: the lane's key's record - its int8s 8 a piece, a scale a block)
   _Float16 ksc[kKD ? kFaHead / ATTN_KV8_BLOCK : 1];
   const uint32_t page_mask = block_table ? (1u << a.page_shift) - 1u : 0u;
@@ -263,15 +273,25 @@ __device__ __attribute__((always_inline)) inline void fa_body(AttnArgs a, const 
     return ((uint64_t) (uint32_t) block_table[ak >> a.page_shift] << a.page_shift) + (ak & page_mask);
   };
   // K-direct: the lane's key's record, loaded after this tile's scores (its only reader), in flight under the rest
-  auto fetch_k = [&](uint32_t kb) {
+  auto fetch_k = [&](uint32_t kb)
+#if defined(__CUDACC__)
+      __attribute__((always_inline))
+#endif
+  {
     const bool in = kb + col < n_keys;
     const uint64_t pbase = block_table ? phys_at(kb) : (uint64_t) kb;
     const uint8_t* rec = (const uint8_t*) k + ((pbase + col) * a.kv_heads + kvh) * ATTN_KV8_RECORD;
+    OSMOS_CUDA_UNROLL
     for (int i = 0; i < kFaHead / kVec; i++) kq[i] = in ? *(const uint2*) (rec + i * kVec) : uint2{0, 0};
+    OSMOS_CUDA_UNROLL
     for (int b = 0; b < kFaHead / ATTN_KV8_BLOCK; b++)
       ksc[b] = in ? *(const _Float16*) (rec + ATTN_HEAD + 2 * b) : (_Float16) 0.0f;
   };
-  auto fetch = [&](uint32_t kb) {
+  auto fetch = [&](uint32_t kb)
+#if defined(__CUDACC__)
+      __attribute__((always_inline))
+#endif
+  {
     const uint64_t p0 = block_table ? phys_at(kb) : (uint64_t) kb;
     const uint64_t p1 = (ST > 1 && block_table && kb + kFaTile < n_keys) ? phys_at(kb + kFaTile) : p0 + kFaTile;
     auto prow = [&](uint32_t r) -> uint64_t {
@@ -279,6 +299,7 @@ __device__ __attribute__((always_inline)) inline void fa_body(AttnArgs a, const 
       else return r < (uint32_t) kFaTile ? p0 + r : p1 + (r - kFaTile);
     };
     if constexpr (kQ8)
+      OSMOS_CUDA_UNROLL
       for (int it = 0; it < kVItems; it++) {
         const uint32_t i = threadIdx.x + it * kNth, r = i % kStage, d = i / kStage * kVec;  // (a wave's threads its keys: V^T's stores apart)
         const bool in = i < (uint32_t) kVecs && kb + r < n_keys;
@@ -290,6 +311,7 @@ __device__ __attribute__((always_inline)) inline void fa_body(AttnArgs a, const 
           v8[it] = in ? kv8_raw((const uint8_t*) v + at * kVRec, d) : Kv8Raw{};
       }
     else if constexpr (kHalf)
+      OSMOS_CUDA_UNROLL
       for (int it = 0; it < kVItems; it++) {
         const uint32_t i = threadIdx.x + it * kNth, r = i % kStage, d = i / kStage * kVec;  // (a wave's threads its keys: V^T's stores apart)
         const bool in = i < (uint32_t) kVecs && kb + r < n_keys;
@@ -297,6 +319,7 @@ __device__ __attribute__((always_inline)) inline void fa_body(AttnArgs a, const 
         kh[it] = in ? *(const fa_h8*) (k + at) : fa_h8{}, vh[it] = in ? *(const fa_h8*) (v + at) : fa_h8{};
       }
     else
+      OSMOS_CUDA_UNROLL
       for (int it = 0; it < kItems; it++) {
         const uint32_t i = threadIdx.x + it * kNth, r = i / kFaHead, d = i % kFaHead, key = kb + r;
         const bool in = i < kStage * kFaHead && key < n_keys;
@@ -305,12 +328,58 @@ __device__ __attribute__((always_inline)) inline void fa_body(AttnArgs a, const 
       }
   };
   if (klo <= khi) {
-    fetch(klo);
+    if constexpr (!kNoPrefetch) fetch(klo);
     if constexpr (kKD) fetch_k(klo);
   }
   for (uint32_t kb0 = klo; kb0 <= khi; kb0 += kStage) {
     __syncthreads();  // the last stage's K, V read by every wave
-    if constexpr (kHalf)
+    if constexpr (kNoPrefetch) {
+      const uint64_t p0 = block_table ? phys_at(kb0) : (uint64_t) kb0;
+      const uint64_t p1 = (ST > 1 && block_table && kb0 + kFaTile < n_keys) ? phys_at(kb0 + kFaTile) : p0 + kFaTile;
+      auto prow = [&](uint32_t r) -> uint64_t {
+        if constexpr (ST == 1) return p0 + r;
+        else return r < (uint32_t) kFaTile ? p0 + r : p1 + (r - kFaTile);
+      };
+      if constexpr (kQ8) {
+        for (int it = 0; it < kVItems; it++) {
+          const uint32_t i = threadIdx.x + it * kNth, r = i % kStage, d = i / kStage * kVec;
+          if (i >= (uint32_t) kVecs) continue;
+          const bool in = kb0 + r < n_keys;
+          const uint64_t at = prow(r) * a.kv_heads + kvh;
+          const fa_h8 kv = kv8_vals(in ? kv8_raw((const uint8_t*) k + at * ATTN_KV8_RECORD, d) : Kv8Raw{});
+          fa_h8 vv;
+          if constexpr (kV5)
+            vv = kv5_vals(in ? kv5_raw((const uint8_t*) v + at * kVRec, d) : Kv5Raw{});
+          else
+            vv = kv8_vals(in ? kv8_raw((const uint8_t*) v + at * kVRec, d) : Kv8Raw{});
+          *(fa_h8*) (ks + r * kFaRow + d) = kv;
+          OSMOS_CUDA_UNROLL
+          for (int e = 0; e < kVec; e++) vt[(d + e) * kVKey + r] = vv[e];
+        }
+      } else if constexpr (kHalf) {
+        for (int it = 0; it < kVItems; it++) {
+          const uint32_t i = threadIdx.x + it * kNth, r = i % kStage, d = i / kStage * kVec;
+          if (i >= (uint32_t) kVecs) continue;
+          const bool in = kb0 + r < n_keys;
+          const uint64_t at = (prow(r) * a.kv_heads + kvh) * kFaHead + d;
+          const fa_h8 kv = in ? *(const fa_h8*) (k + at) : fa_h8{}, vv = in ? *(const fa_h8*) (v + at) : fa_h8{};
+          *(fa_h8*) (ks + r * kFaRow + d) = kv;
+          OSMOS_CUDA_UNROLL
+          for (int e = 0; e < kVec; e++) vt[(d + e) * kVKey + r] = vv[e];
+        }
+      } else {
+        for (int it = 0; it < kItems; it++) {
+          const uint32_t i = threadIdx.x + it * kNth, r = i / kFaHead, d = i % kFaHead;
+          if (i < kStage * kFaHead) {
+            const bool in = kb0 + r < n_keys;
+            const uint64_t at = (prow(r) * a.kv_heads + kvh) * kFaHead + d;
+            ks[r * kFaRow + d] = (_Float16) (in ? (float) k[at] : 0.0f);
+            vt[d * kVKey + r] = (_Float16) (in ? (float) v[at] : 0.0f);
+          }
+        }
+      }
+    } else if constexpr (kHalf)
+      OSMOS_CUDA_UNROLL
       for (int it = 0; it < kVItems; it++) {
         const uint32_t i = threadIdx.x + it * kNth, r = i % kStage, d = i / kStage * kVec;  // (a wave's threads its keys: V^T's stores apart)
         if (i >= (uint32_t) kVecs) continue;
@@ -324,26 +393,44 @@ __device__ __attribute__((always_inline)) inline void fa_body(AttnArgs a, const 
         } else
           kv = kh[it], vv = vh[it];
         if constexpr (!kKD) *(fa_h8*) (ks + r * kFaRow + d) = kv;
+        OSMOS_CUDA_UNROLL
         for (int e = 0; e < kVec; e++) vt[(d + e) * kVKey + r] = vv[e];
       }
 
     else
+      OSMOS_CUDA_UNROLL
       for (int it = 0; it < kItems; it++) {
         const uint32_t i = threadIdx.x + it * kNth, r = i / kFaHead, d = i % kFaHead;
         if (i < kStage * kFaHead) ks[r * kFaRow + d] = (_Float16) kr[it], vt[d * kVKey + r] = (_Float16) vr[it];
       }
     __syncthreads();
-    if (kb0 + kStage <= khi) fetch(kb0 + kStage);  // the next stage's, in flight under this one's WMMAs
+    if constexpr (!kNoPrefetch)
+      if (kb0 + kStage <= khi) fetch(kb0 + kStage);  // the next stage's, in flight under this one's WMMAs
     if (!active) continue;                         // (its loads done: no row of its own)
+#if defined(__CUDACC__)
+#pragma clang loop unroll(disable)
+#endif
     for (int sub = 0; sub < ST; sub++) {
     const uint32_t kb = kb0 + (uint32_t) sub * kFaTile;  // this tile's first key
     if (kb > khi) break;
     fa_f8 sacc = {};
+    if constexpr (osmos_cuda && kQLds && !kKD) {
+#if defined(__CUDACC__)
+#pragma clang loop unroll(disable)
+#endif
+      for (int g = 0; g < kFaHead / kFaTile; g++) {
+        const fa_h16 kb16 = *(const fa_h16*) (ks + (sub * kFaTile + col) * kFaRow + g * kFaTile);
+        const fa_h16 qg = *(const fa_h16*) (qs[wave] + col * kFaRow + g * kFaTile);
+        sacc = osmos_wmma_f16(qg, kb16, sacc);
+      }
+    } else
+    OSMOS_CUDA_UNROLL
     for (int g = 0; g < kFaHead / kFaTile; g++) {
       fa_h16 kb16;
       if constexpr (kKD) {  // the lane's key's B fragment: dims g 16 .. g 16 + 15, kv8_vals' values
         constexpr int kPer = ATTN_KV8_BLOCK / kVec;  // (pieces a scale)
         const fa_h8 lo = kv8_vals({kq[2 * g], ksc[2 * g / kPer]}), hi = kv8_vals({kq[2 * g + 1], ksc[(2 * g + 1) / kPer]});
+        OSMOS_CUDA_UNROLL
         for (int e = 0; e < kVec; e++) kb16[e] = lo[e], kb16[kVec + e] = hi[e];
       } else
         kb16 = *(const fa_h16*) (ks + (sub * kFaTile + col) * kFaRow + g * kFaTile);
@@ -399,6 +486,29 @@ __device__ __attribute__((always_inline)) inline void fa_body(AttnArgs a, const 
     const uint32_t tlo = rtok(0), thi = rtok(kFaTile - 1) < n_tok - 1 ? rtok(kFaTile - 1) : n_tok - 1;
     const int64_t c_lo = (int64_t) (base + tlo) - kb, c_last = (int64_t) (base + thi) - kb;
     const int cmin = c_lo > 0 ? (int) c_lo : 0, cmax = c_last < kFaTile - 2 ? (int) c_last : kFaTile - 2;
+#if defined(__CUDACC__)
+    const bool do_cut = cmin <= cmax;
+#pragma unroll
+    for (int nt = 0; nt < kFaHead / kFaTile; nt++) {
+#pragma unroll
+      for (int j = 0; j < 8; j++) o[nt][j] *= alpha[j];
+      const fa_h16 bv = *(const fa_h16*) (vt + (nt * kFaTile + col) * kVKey + sub * kFaTile);
+      const fa_f8 prev = o[nt];
+      o[nt] = osmos_wmma_f16(pa, bv, prev);
+      if (do_cut) {
+        for (int c = cmin; c <= cmax; c++) {
+          fa_h16 bc = bv;
+#pragma unroll
+          for (int e = 0; e < kFaTile; e++)
+            if (e > c) bc[e] = (_Float16) 0.0f;
+          const fa_f8 d = osmos_wmma_f16(pa, bc, prev);
+#pragma unroll
+          for (int j = 0; j < 8; j++)
+            if ((int64_t) (base + rtok(2 * j + half)) == (int64_t) kb + c) o[nt][j] = d[j];
+        }
+      }
+    }
+#else
     if (cmin <= cmax) {
 #pragma unroll
       for (int nt = 0; nt < kFaHead / kFaTile; nt++) {
@@ -422,9 +532,11 @@ __device__ __attribute__((always_inline)) inline void fa_body(AttnArgs a, const 
         o[nt] = osmos_wmma_f16(pa, bv, o[nt]);
       }
     }
+#endif
     osmos_wave_barrier();
     if constexpr (!SPLIT)
       if ((pos0 + kb + kFaTile) % kFaUnit == 0 || kb + kFaTile > khi) {  // a unit's end: folded, the next from nothing
+        OSMOS_CUDA_UNROLL
         for (int j = 0; j < 8; j++) {
           float ca, cb, fgm = gm(j), fgl = gl(j);
           fa_fold_coef(fgm, fgl, m[j], l[j], ca, cb);
@@ -432,6 +544,7 @@ __device__ __attribute__((always_inline)) inline void fa_body(AttnArgs a, const 
           if (col == 0) gm(j) = fgm, gl(j) = fgl;
           osmos_wave_barrier();
           const uint32_t t = rtok(2 * j + half);
+          OSMOS_CUDA_UNROLL
           for (int nt = 0; nt < kFaHead / kFaTile; nt++) {
             if (t < n_tok) out[out_at(t, nt)] = out[out_at(t, nt)] * ca + o[nt][j] * cb;
             o[nt][j] = 0.0f;
@@ -441,14 +554,17 @@ __device__ __attribute__((always_inline)) inline void fa_body(AttnArgs a, const 
       }
     }  // (the stage's tiles)
   }
+  OSMOS_CUDA_UNROLL
   for (int j = 0; j < 8 && active; j++) {
     const uint32_t t = rtok(2 * j + half);
     if (t >= n_tok) continue;
     if constexpr (SPLIT) {  // the unit's partial: m, l, then o (the fold's)
       float* pp = part + (((uint64_t) blockIdx.z * n_tok + t) * H + rhead(2 * j + half)) * (kFaHead + 2);
       if (col == 0) pp[0] = m[j], pp[1] = l[j];
+      OSMOS_CUDA_UNROLL
       for (int nt = 0; nt < kFaHead / kFaTile; nt++) pp[2 + nt * kFaTile + col] = o[nt][j];
     } else
+      OSMOS_CUDA_UNROLL
       for (int nt = 0; nt < kFaHead / kFaTile; nt++) {
         const uint64_t i = out_at(t, nt);
         out[i] = out[i] / gl(j) * (gate ? sigmoid(gate[i]) : 1.0f);
@@ -497,16 +613,20 @@ __global__ __launch_bounds__(W * 32) void fa_interior_kernel(AttnArgs a, const f
   {
     const uint32_t t = t0 + col;
     const float* qr = q + ((uint64_t) t * H + h) * kFaHead;
+    OSMOS_CUDA_UNROLL
     for (int g = 0; g < kFaHead / kFaTile; g++)
+      OSMOS_CUDA_UNROLL
       for (int e = 0; e < kFaTile; e++) qa[g][e] = (_Float16) (t < n_tok ? qr[g * kFaTile + e] : 0.0f);
   }
 
   float m[8], l[8], gmr[8], glr[8];
   fa_f8 o[kFaHead / kFaTile] = {};
   auto out_at = [&](uint32_t t, int nt) -> uint64_t { return ((uint64_t) t * H + h) * kFaHead + nt * kFaTile + col; };
+  OSMOS_CUDA_UNROLL
   for (int j = 0; j < 8; j++) {
     const uint32_t t = t0 + 2 * j + half;
     if (t < n_tok)
+      OSMOS_CUDA_UNROLL
       for (int nt = 0; nt < kFaHead / kFaTile; nt++) out[out_at(t, nt)] = 0.0f;
     gmr[j] = t < n_tok ? sink[(uint64_t) t * H + h] : 0.0f, glr[j] = 1.0f;
     m[j] = -INFINITY, l[j] = 0.0f;
@@ -519,6 +639,7 @@ __global__ __launch_bounds__(W * 32) void fa_interior_kernel(AttnArgs a, const f
   const uint32_t page_mask = page_size - 1u;
   auto fetch = [&](uint64_t phys_base, uint32_t valid_len) {
     if constexpr (kQ8)
+      OSMOS_CUDA_UNROLL
       for (int it = 0; it < kVItems; it++) {
         const uint32_t i = threadIdx.x + it * kNth, r = i % kStage, d = i / kStage * kVec;
         const bool in = (kVecs == kNth * kVItems ? true : i < (uint32_t) kVecs) && r < valid_len;
@@ -530,6 +651,7 @@ __global__ __launch_bounds__(W * 32) void fa_interior_kernel(AttnArgs a, const f
           v8[it] = in ? kv8_raw((const uint8_t*) v + at * kVRec, d) : Kv8Raw{};
       }
     else
+      OSMOS_CUDA_UNROLL
       for (int it = 0; it < kVItems; it++) {
         const uint32_t i = threadIdx.x + it * kNth, r = i % kStage, d = i / kStage * kVec;
         const bool in = (kVecs == kNth * kVItems ? true : i < (uint32_t) kVecs) && r < valid_len;
@@ -560,6 +682,7 @@ __global__ __launch_bounds__(W * 32) void fa_interior_kernel(AttnArgs a, const f
   }
   for (uint32_t kb0 = 0; kb0 < end_keys;) {
     __syncthreads();
+    OSMOS_CUDA_UNROLL
     for (int it = 0; it < kVItems; it++) {
       const uint32_t i = threadIdx.x + it * kNth, r = i % kStage, d = i / kStage * kVec;
       if (kVecs != kNth * kVItems && i >= (uint32_t) kVecs) continue;
@@ -573,6 +696,7 @@ __global__ __launch_bounds__(W * 32) void fa_interior_kernel(AttnArgs a, const f
       } else
         kv = kh[it], vv = vh[it];
       *(fa_h8*) (ks + r * kFaRow + d) = kv;
+      OSMOS_CUDA_UNROLL
       for (int e = 0; e < kVec; e++) vt[(d + e) * kVKey + r] = vv[e];
     }
     __syncthreads();
@@ -626,6 +750,7 @@ __global__ __launch_bounds__(W * 32) void fa_interior_kernel(AttnArgs a, const f
       if (__any(any_chg)) {
 #pragma unroll
         for (int nt = 0; nt < kFaHead / kFaTile; nt++)
+          OSMOS_CUDA_UNROLL
           for (int j = 0; j < 8; j++) o[nt][j] *= alpha[j];
       }
       const fa_h16 pa = *(const fa_h16*) (ps[wave] + col * kFaKey);
@@ -640,14 +765,17 @@ __global__ __launch_bounds__(W * 32) void fa_interior_kernel(AttnArgs a, const f
       }
       osmos_wave_barrier();
       if ((pos0 + kb + kFaTile) % kFaUnit == 0) {
+        OSMOS_CUDA_UNROLL
         for (int j = 0; j < 8; j++) {
           float ca, cb, fgm = gmr[j], fgl = glr[j];
           fa_fold_coef(fgm, fgl, m[j], l[j], ca, cb);
           gmr[j] = fgm, glr[j] = fgl;
           const uint32_t t = t0 + 2 * j + half;
           if (t < n_tok)
+            OSMOS_CUDA_UNROLL
             for (int nt = 0; nt < kFaHead / kFaTile; nt++)
               out[out_at(t, nt)] = out[out_at(t, nt)] * ca + o[nt][j] * cb;
+          OSMOS_CUDA_UNROLL
           for (int nt = 0; nt < kFaHead / kFaTile; nt++) o[nt][j] = 0.0f;
           m[j] = -INFINITY, l[j] = 0.0f;
         }
@@ -656,6 +784,7 @@ __global__ __launch_bounds__(W * 32) void fa_interior_kernel(AttnArgs a, const f
     kb0 = next_kb0;
     cur_len = next_len;
   }
+  OSMOS_CUDA_UNROLL
   for (int j = 0; j < 8; j++) {
     const uint32_t t = t0 + 2 * j + half;
     if (col == 0 && t < n_tok) {

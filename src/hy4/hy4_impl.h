@@ -29,6 +29,21 @@
 #include "osmos/model/qtype.h"
 #include "osmos/run/adapter_gpu.h"
 #include "osmos/run/gpu.h"
+#ifndef __HIP_PLATFORM_AMD__
+#include "cuda_hy4_cpu_q4_128.h"
+
+typedef struct Hy4CpuGpuTab
+{
+  const void *wg[HY4_CPU_Q4_MAX_ROWS];
+  const void *wu[HY4_CPU_Q4_MAX_ROWS];
+  const void *wd[HY4_CPU_Q4_MAX_ROWS];
+  int32_t cnt[HY4_CPU_Q4_MAX_ROWS];
+  int32_t xrow[HY4_CPU_Q4_MAX_ROWS];
+  int32_t gidx[HY4_CPU_Q4_MAX_ROWS];
+  int32_t sidx[HY4_CPU_Q4_MAX_ROWS];
+  float wsel[HY4_CPU_Q4_MAX_ROWS];
+} Hy4CpuGpuTab;
+#endif
 
 #define F sizeof(float)
 #define HY4_ROW_THREADS 64 /* Engram SSD readers (rowread threads) */
@@ -186,6 +201,26 @@ struct Hy4Forward
   uint32_t ram_vram_cnt[HY4_MAX_LAYERS];
   /* Active x16 pointer set per phase for hy4_mat* / hy4_heads_mm */
   void *x16;
+#ifndef __HIP_PLATFORM_AMD__
+  /* CUDA-only hybrid CPU Q4_128 AVX-512 VNNI Tier-1 pinned-RAM decode path (0-ULP vs GPU q8_experts) */
+  struct Hy4CpuQ4Pool *cpu_q4;
+  bool owns_cpu_q4;
+  bool cpu_q4_slot[HY4_MAX_LAYERS];
+  int8_t *cpu_xq_h;
+  float *cpu_xqd_h;
+  int32_t *cpu_idx_h, *cpu_idx_d;
+  float *cpu_wtok_h, *cpu_wtok_d;
+  float *cpu_y_h, *cpu_y_d;
+  volatile uint32_t *cpu_seq_h;
+  uint32_t *cpu_seq_d;
+  uint32_t cpu_seq_val;
+  Hy4CpuGpuTab *cpu_tab_h, *cpu_tab_d;
+  void *cpu_d2h_ev;
+  Hy4CpuQ4Expert *cpu_experts;
+  uint32_t *cpu_row_tok;
+  float *cpu_row_scale;
+  int32_t *cpu_eslot;
+#endif
 
   void *ix_spread; /* standalone ledger-named HY4_IX_SPREAD allocation (SCOPE.md fault seam) */
   AttnCore *mla[HY4_MAX_LAYERS];

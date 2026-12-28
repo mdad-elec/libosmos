@@ -140,6 +140,10 @@ void hy4_moe_abort_stage(Hy4Forward *f)
     return;
   if (f->copy_st)
     (void)gpu_stream_drain(f->copy_st);
+#ifndef __HIP_PLATFORM_AMD__
+  if (f->cpu_q4)
+    (void)hy4_cpu_q4_wait(f->cpu_q4);
+#endif
   f->staged_layer = -1;
   f->staged_slot0 = 0;
 }
@@ -422,6 +426,281 @@ static bool routed(Hy4Forward *f, int l, uint32_t n, bool read, bool pre_staged,
          hy4_part_done(f, 20, &t);
 }
 
+#ifndef __HIP_PLATFORM_AMD__
+/* Hybrid CUDA + CPU AVX-512 VNNI decode MoE: VRAM experts run on GPU q8_experts while Tier-1 pinned-RAM Q4_128
+   experts execute concurrently on the persistent Threadripper CPU pool (0-ULP bit-exact vs GPU q8_experts). */
+static bool hy4_moe_cpu_decode(Hy4Forward *f, int l, uint32_t n, const float *logit, const float *rin, const float *ga,
+                               const float *up, const int32_t **sidx_out, bool *shared_done, bool *bad_route)
+{
+  const Hy4Geometry *g = &f->w->geo;
+  const Hy4Layer *L = &f->w->layer[l];
+  const uint32_t D = (uint32_t)g->n_embd, E = (uint32_t)g->n_experts, K = (uint32_t)g->n_used;
+  const uint32_t lat = (uint32_t)g->latent, ffe = (uint32_t)g->ff_exp, sh = ffe * (uint32_t)g->n_shexp;
+  const uint32_t nk = n * K;
+  const uint32_t ml = moe_local_slot(f, l);
+  const uint64_t rlo = f->ram_lo, rhi = f->ram_hi;
+  double t = f->pf.on > 1 ? osmos_now_s() : 0;
+
+  /* 1. Route directly into coherent mapped cpu_idx/cpu_wtok + round xq/xqd & async D2H */
+  if (!ops_router_scored(logit, hy4_fv(f, L->router_bias), E, K, g->expert_scale, OPS_SCORE_SIGMOID, n, f->cpu_idx_d,
+                         f->cpu_wtok_d, f->st) ||
+      !q8_round(rin, n, lat, lat, f->xq, f->xqd, f->st) ||
+      hipMemcpyAsync(f->cpu_xq_h, f->xq, (size_t)n * lat, hipMemcpyDeviceToHost, (hipStream_t)f->st) != hipSuccess ||
+      hipMemcpyAsync(f->cpu_xqd_h, f->xqd, (size_t)n * (lat / 32u) * F, hipMemcpyDeviceToHost, (hipStream_t)f->st) !=
+          hipSuccess ||
+      hipEventRecord((hipEvent_t)f->cpu_d2h_ev, (hipStream_t)f->st) != hipSuccess)
+    return false;
+
+  /* 2. Overlap shared expert on GPU stream while CPU wakes on cpu_d2h_ev and launches AVX-512 VNNI */
+  if (!ops_swiglu(ga, up, sh, INFINITY, NULL, n, f->sh_act, f->st) ||
+      !hy4_mat(f, L->sh_down, D, sh, f->sh_act, n, f->sh, false))
+    return false;
+  *shared_done = true;
+
+  /* 3. Spin-wait for D2H completion & ensure prior layer's CPU job fully retired */
+  if (!gpu_event_wait(f->cpu_d2h_ev, true) || !hy4_cpu_q4_wait(f->cpu_q4))
+    return false;
+
+  /* 4. Validate bounds + per-token uniqueness, count picks, and bucket by expert in O(nk) */
+  int32_t *eslot = f->cpu_eslot;
+  uint32_t u_eid[HY4_CPU_Q4_MAX_ROWS];
+  uint32_t u_cnt[HY4_CPU_Q4_MAX_ROWS];
+  int32_t u_head[HY4_CPU_Q4_MAX_ROWS];
+  int32_t u_tail[HY4_CPU_Q4_MAX_ROWS];
+  int32_t p_next[HY4_CPU_Q4_MAX_ROWS];
+  uint32_t nu = 0u;
+  uint64_t *pdst = f->picks_all && ml < f->n_moe_slots ? f->picks_all + (size_t)ml * E : NULL;
+
+  for (uint32_t ti = 0; ti < n; ti++)
+  {
+    const uint32_t base_p = ti * K;
+    for (uint32_t k = 0; k < K; k++)
+    {
+      const int32_t eid = f->cpu_idx_h[base_p + k];
+      if (eid < 0 || (uint32_t)eid >= E)
+      {
+        for (uint32_t u = 0; u < nu; u++)
+          eslot[u_eid[u]] = -1;
+        f->pin_flags[1] = 1;
+        *bad_route = true;
+        return true;
+      }
+      for (uint32_t j = 0; j < k; j++)
+        if (f->cpu_idx_h[base_p + j] == eid)
+        {
+          for (uint32_t u = 0; u < nu; u++)
+            eslot[u_eid[u]] = -1;
+          f->pin_flags[1] = 1;
+          *bad_route = true;
+          return true;
+        }
+      const uint32_t p = base_p + k;
+      if (pdst)
+        pdst[(uint32_t)eid]++;
+      int32_t s = eslot[(uint32_t)eid];
+      if (s < 0)
+      {
+        s = (int32_t)nu;
+        eslot[(uint32_t)eid] = s;
+        u_eid[nu] = (uint32_t)eid;
+        u_cnt[nu] = 1u;
+        u_head[nu] = (int32_t)p;
+        u_tail[nu] = (int32_t)p;
+        p_next[p] = -1;
+        nu++;
+      }
+      else
+      {
+        u_cnt[s]++;
+        p_next[u_tail[s]] = (int32_t)p;
+        u_tail[s] = (int32_t)p;
+        p_next[p] = -1;
+      }
+    }
+  }
+  for (uint32_t u = 0; u < nu; u++)
+    eslot[u_eid[u]] = -1;
+
+  /* 5. Partition unique experts into Tier-0 VRAM (grouped by count 1..Q8_MAX_TOKENS) and Tier-1 pinned RAM (CPU) */
+  const size_t tab_base = (size_t)ml * 3u * E;
+  uint32_t bhead[Q8_MAX_TOKENS + 1];
+  uint32_t btail[Q8_MAX_TOKENS + 1];
+  for (uint32_t c = 0; c <= Q8_MAX_TOKENS; c++)
+    bhead[c] = UINT32_MAX, btail[c] = UINT32_MAX;
+
+  uint32_t ve_eid[HY4_CPU_Q4_MAX_ROWS];
+  int32_t ve_p0[HY4_CPU_Q4_MAX_ROWS];
+  uint32_t ve_next[HY4_CPU_Q4_MAX_ROWS];
+  uint32_t nve = 0u;
+
+  uint32_t cpu_u[HY4_CPU_Q4_MAX_ROWS];
+  uint32_t ncu = 0u;
+
+  for (uint32_t u = 0; u < nu; u++)
+  {
+    const uint32_t eid = u_eid[u];
+    const uint64_t p0 = (uint64_t)(uintptr_t)f->h_tab[tab_base + eid];
+    if (p0 >= rlo && p0 < rhi)
+    {
+      cpu_u[ncu++] = u;
+      continue;
+    }
+    int32_t cur = u_head[u];
+    uint32_t rem = u_cnt[u];
+    while (rem > 0u)
+    {
+      const uint32_t c = rem > Q8_MAX_TOKENS ? Q8_MAX_TOKENS : rem;
+      const uint32_t idx = nve++;
+      ve_eid[idx] = eid;
+      ve_p0[idx] = cur;
+      ve_next[idx] = UINT32_MAX;
+      if (bhead[c] == UINT32_MAX)
+        bhead[c] = btail[c] = idx;
+      else
+        ve_next[btail[c]] = idx, btail[c] = idx;
+      for (uint32_t j = 0; j < c; j++)
+        cur = p_next[cur];
+      rem -= c;
+    }
+  }
+
+  Hy4CpuGpuTab *th = f->cpu_tab_h;
+  Hy4CpuGpuTab *td = f->cpu_tab_d;
+  uint32_t ng = 0u, n_gpu = 0u, max_vram_cnt = 0u;
+  for (uint32_t c = Q8_MAX_TOKENS; c >= 1u; c--)
+  {
+    for (uint32_t idx = bhead[c]; idx != UINT32_MAX; idx = ve_next[idx])
+    {
+      const uint32_t eid = ve_eid[idx];
+      th->wg[ng] = f->h_tab[tab_base + eid];
+      th->wu[ng] = f->h_tab[tab_base + E + eid];
+      th->wd[ng] = f->h_tab[tab_base + 2u * E + eid];
+      th->cnt[ng] = (int32_t)c;
+      th->xrow[ng] = (int32_t)n_gpu;
+      if (c > max_vram_cnt)
+        max_vram_cnt = c;
+      int32_t p = ve_p0[idx];
+      for (uint32_t j = 0; j < c; j++)
+      {
+        const uint32_t r = n_gpu + j;
+        th->gidx[r] = (int32_t)((uint32_t)p / K);
+        th->wsel[r] = f->cpu_wtok_h[p];
+        th->sidx[p] = (int32_t)r;
+        p = p_next[p];
+      }
+      n_gpu += c;
+      ng++;
+    }
+  }
+
+  uint32_t nc = 0u, n_cpu = 0u;
+  for (uint32_t i = 0; i < ncu; i++)
+  {
+    const uint32_t u = cpu_u[i];
+    const uint32_t eid = u_eid[u];
+    const uint32_t c = u_cnt[u];
+    f->cpu_experts[nc] = (Hy4CpuQ4Expert){f->h_tab[tab_base + eid], f->h_tab[tab_base + E + eid],
+                                          f->h_tab[tab_base + 2u * E + eid], n_cpu, c};
+    int32_t p = u_head[u];
+    for (uint32_t j = 0; j < c; j++)
+    {
+      const uint32_t cr = n_cpu + j;
+      f->cpu_row_tok[cr] = (uint32_t)p / K;
+      f->cpu_row_scale[cr] = f->cpu_wtok_h[p];
+      th->sidx[p] = (int32_t)(n_gpu + cr);
+      p = p_next[p];
+    }
+    n_cpu += c;
+    nc++;
+  }
+
+  /* 6. Submit Tier-1 RAM Q4_128 experts to Threadripper AVX-512 VNNI workers BEFORE launching GPU VRAM experts */
+  if (n_cpu > 0u)
+  {
+    f->cpu_seq_val = (f->cpu_seq_val + 1u) & 0x7FFFFFFFu;
+    if (!f->cpu_seq_val)
+      f->cpu_seq_val = 1u;
+    const Hy4CpuQ4Job job = {
+        .dim = lat,
+        .ff = ffe,
+        .lim = g->clamp[l],
+        .n_tok = n,
+        .xq = f->cpu_xq_h,
+        .xqd = f->cpu_xqd_h,
+        .experts = f->cpu_experts,
+        .n_experts = nc,
+        .total_rows = n_cpu,
+        .row_tok = f->cpu_row_tok,
+        .row_scale = f->cpu_row_scale,
+        .y_out = f->cpu_y_h,
+        .seq = f->cpu_seq_h,
+        .seq_val = f->cpu_seq_val,
+    };
+    if (!hy4_cpu_q4_submit(f->cpu_q4, &job))
+      return false;
+  }
+
+  /* 7. H2D routing table, launch GPU VRAM q8_experts (concurrent with CPU!), then ops_wait + ops_copy CPU outputs */
+  bool ok = true;
+  if (ng > 0u)
+  {
+    ok = hipMemcpyAsync(td, th, sizeof *td, hipMemcpyHostToDevice, (hipStream_t)f->st) == hipSuccess;
+    const bool fused_round = q8_experts_round_fused(L->exp_gate->type, L->exp_up->type, lat, ffe, Q8_ACT_LANE);
+    const Q8Experts e = {
+        .gate_type = L->exp_gate->type,
+        .up_type = L->exp_up->type,
+        .down_type = L->exp_down->type,
+        .wg = td->wg,
+        .wu = td->wu,
+        .wd = td->wd,
+        .cnt = td->cnt,
+        .xrow = td->xrow,
+        .xin = td->gidx,
+        .n = ng,
+        .max_cnt = max_vram_cnt,
+        .max_entries = 0u,
+        .by_count = false,
+        .h_cnt = th->cnt,
+        .d = lat,
+        .ff = ffe,
+        .x = NULL,
+        .x_rows = n,
+        .xq = f->xq,
+        .xqd = f->xqd,
+        .scale = td->wsel,
+        .lim = g->clamp[l],
+        .ga = f->eg_g,
+        .up = f->eg_u,
+        .h = fused_round ? NULL : f->eg_h,
+        .h_rows = n_gpu,
+        .hq = f->hq,
+        .hqd = f->hqd,
+        .y = f->eg_y,
+    };
+    ok = ok && hy4_part_done(f, 17, &t) && q8_experts(&e, f->st);
+  }
+  else
+  {
+    ok = hipMemcpyAsync(td->sidx, th->sidx, (size_t)nk * sizeof(int32_t), hipMemcpyHostToDevice, (hipStream_t)f->st) ==
+             hipSuccess &&
+         hy4_part_done(f, 17, &t);
+  }
+  if (ok && n_cpu > 0u)
+  {
+    ok = ops_wait(f->cpu_seq_d, f->cpu_seq_val, f->st) &&
+         ops_copy(f->eg_y + (size_t)n_gpu * lat, f->cpu_y_d, (uint64_t)n_cpu * lat * F, f->st);
+  }
+  if (!ok)
+  {
+    if (n_cpu > 0u)
+      (void)hy4_cpu_q4_wait(f->cpu_q4);
+    return false;
+  }
+  *sidx_out = td->sidx;
+  return hy4_part_done(f, 20, &t);
+}
+#endif
+
 bool hy4_moe(Hy4Forward *f, uint32_t n, int l, bool read, bool on_xn, const float *next_fn, uint32_t next_rows)
 {
   const Hy4Geometry *g = &f->w->geo;
@@ -486,18 +765,36 @@ bool hy4_moe(Hy4Forward *f, uint32_t n, int l, bool read, bool on_xn, const floa
                                                     0, NULL, 0, sh, f->sh_ga, n, f->st)
                                 : hy4_mat_pair(f, L->sh_gate, sh, ga, L->sh_up, sh, up, f->xn, D, n, read, &on_xn));
   const int32_t *sidx = f->sidx;
+#ifndef __HIP_PLATFORM_AMD__
+  bool shared_done = sh_fused;
+  bool bad_route = false;
+  const bool use_cpu_q4 = !read && f->cpu_q4 && f->cpu_q4_slot[ml] && f->whole && f->q8 && q8_enabled() &&
+                          !f->probe && !f->w4a4_experts && n <= HY4_CPU_Q4_MAX_TOK &&
+                          (uint64_t)n * K <= HY4_CPU_Q4_MAX_ROWS;
+#endif
   const bool routed_ok =
       on_x && hy4_seen(f, "ffn_x", l, f->xn, (uint64_t)n * D, false) &&
       hy4_seen(f, "rin", l, rin, (uint64_t)n * lat, false) && hy4_part_done(f, 15, &t) &&
+#ifndef __HIP_PLATFORM_AMD__
+      (use_cpu_q4 ? hy4_moe_cpu_decode(f, l, n, logit, rin, ga, up, &sidx, &shared_done, &bad_route)
+                  : ((fused_route || ops_router_scored(logit, hy4_fv(f, L->router_bias), E, K, g->expert_scale,
+                                                       OPS_SCORE_SIGMOID, n, f->idx, f->wtok, f->st)) &&
+                     hy4_part_done(f, 16, &t) && routed(f, l, n, read, pre_staged, base_slot, logit, rin, &sidx)));
+#else
       (fused_route || ops_router_scored(logit, hy4_fv(f, L->router_bias), E, K, g->expert_scale, OPS_SCORE_SIGMOID, n,
                                         f->idx, f->wtok, f->st)) &&
       hy4_part_done(f, 16, &t) && routed(f, l, n, read, pre_staged, base_slot, logit, rin, &sidx);
+#endif
   if (!routed_ok)
   {
     if (pre_staged || f->staged_layer >= 0)
       hy4_moe_abort_stage(f);
     return false;
   }
+#ifndef __HIP_PLATFORM_AMD__
+  if (bad_route)
+    return true;
+#endif
   MvOut tail_out[2];
   MvSlab tail[2];
   const bool tail_slabs =
@@ -532,7 +829,11 @@ bool hy4_moe(Hy4Forward *f, uint32_t n, int l, bool read, bool on_xn, const floa
          (!(f->ad.sites & OSMOS_ADAPTER_FFN) ||
           osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_FFN, l, f->out_moe, n, D, f->st)) &&
          hy4_part_done(f, 21, &t) &&
+#ifndef __HIP_PLATFORM_AMD__
+         (shared_done ||
+#else
          (sh_fused ||
+#endif
           ((sh_mm ? ops_swiglu_x16(ga, up, sh, INFINITY, NULL, n, f->probe ? f->sh_act : NULL, f->x16, f->overflow,
                                    f->st)
                   : ops_swiglu(ga, up, sh, INFINITY, NULL, n, f->sh_act, f->st)) &&

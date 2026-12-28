@@ -107,7 +107,9 @@ int round_plan_lanes(Multi *m, Lane **go, int32_t (*dr)[OSMOS_MAX_BLOCK], float 
   if (m->fatal)
     return *need1_out = 0, 0;
   uint32_t need_draft = need1;
-  for (int j = 0; j < n; j++)
+  const bool skip_draft =
+      m->sv->draft_max_lanes && (uint32_t)n > m->sv->draft_max_lanes && !m->sv->draft_max && m->sv->draft_cum == 0.0f;
+  for (int j = 0; !skip_draft && j < n; j++)
   {
     int cap_j = block ? round_lane_cap(m, go[j], (int)block) : 0;
     if (!go[j]->g.spec || !oseq_draft_ready(go[j]->c->s) || slack <= 0 || cap_j <= 0)

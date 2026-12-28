@@ -27,6 +27,18 @@ void hy4_stage_destroy_body(Hy4Forward *f)
     (void)gpu_stream_drain((void *)f->st);
   if (f->copy_st)
     (void)gpu_stream_drain((void *)f->copy_st);
+#ifndef __HIP_PLATFORM_AMD__
+  if (f->cpu_q4)
+    (void)hy4_cpu_q4_wait(f->cpu_q4);
+  gpu_event_destroy(f->cpu_d2h_ev), f->cpu_d2h_ev = NULL;
+  if (f->owns_cpu_q4 && f->cpu_q4)
+    hy4_cpu_q4_destroy(f->cpu_q4);
+  f->cpu_q4 = NULL, f->owns_cpu_q4 = false;
+  free(f->cpu_experts), f->cpu_experts = NULL;
+  free(f->cpu_row_tok), f->cpu_row_tok = NULL;
+  free(f->cpu_row_scale), f->cpu_row_scale = NULL;
+  free(f->cpu_eslot), f->cpu_eslot = NULL;
+#endif
   hy4_dfly_free(f);
   gpu_event_destroy(f->wait_ev);
   if (f->stage_start_ev)
@@ -497,6 +509,15 @@ bool hy4_forward_whole(const Hy4Forward *f)
     if (f->stages[d] && !f->stages[d]->whole)
       return false;
   return true;
+}
+bool hy4_forward_ram_spilled(const Hy4Forward *f)
+{
+  if (!f)
+    return false;
+  for (uint32_t d = 0; d < (f->n_stages ? f->n_stages : 1u); d++)
+    if (f->stages[d] && !f->stages[d]->is_unified && f->stages[d]->ex.slots != NULL)
+      return true;
+  return false;
 }
 float hy4_forward_resident_frac(const Hy4Forward *f)
 {

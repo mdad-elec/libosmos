@@ -109,7 +109,11 @@ static std::vector<uint8_t> weights(uint32_t type, uint64_t rows, uint32_t cols)
   return w;
 }
 
+#if defined(__CUDACC__)
+static inline void test_slabs() {
+#else
 static void test_slabs() {
+#endif
   const uint32_t D = 1056, D2 = 768, xs = D + 32;  // 33 chunks of 32: a whole group and a rest at every U
   struct Case {
     uint32_t main, n, main_rows[2], a_rows[2], b_rows[2];

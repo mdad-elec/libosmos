@@ -16,7 +16,6 @@ extern "C" {
 #include "osmos/gpu/m5_fuse.h"
 }
 
-#if !defined(__CUDACC__)
 namespace {
 
 using quant::kBF16;
@@ -24,6 +23,9 @@ using quant::kIQ1_M;
 using quant::kIQ2_XS;
 using quant::kMXFP4;
 using quant::kMXFP8;
+#if defined(__CUDACC__)
+using quant::kQ8_0;
+#endif
 
 constexpr uint32_t kUpWaves = q8::kFusedWaves, kDownWaves = q8::kWavesPerBlock;
 constexpr int kFew = 4;  // an entry's rows in the launch that is shared; entries of 5 to 8 have their own (q8_m5.hip's)
@@ -51,11 +53,19 @@ struct Mix {
 // the shapes faster than their two launches in the same place (gfx1151, Nano's blocks, DESIGN.md "the decode step's
 // launches"): more rows, and a lone MXFP8 one, were not
 constexpr bool up_slab_wins(uint32_t type, uint32_t n_tok) {
+#if defined(__CUDACC__)
+  return (type == QTYPE_BF16 || type == QTYPE_Q8_0 || type == QTYPE_MXFP8) && n_tok >= 1u && n_tok <= 4u;
+#else
   return type == QTYPE_BF16 ? n_tok >= 1u && n_tok <= 6u : type == QTYPE_MXFP8 && n_tok >= 2u && n_tok <= 4u;
+#endif
 }
 
 template <quant::Type TE, int MAX_NT, quant::Type TS, int NT, int R, int U>
+#if defined(__CUDACC__)
+__global__ __launch_bounds__(q8::kWave* kUpWaves, 1) void up_slab_kernel(
+#else
 __global__ __launch_bounds__(q8::kWave* kUpWaves) osmos_waves_per_eu(16) void up_slab_kernel(
+#endif
     Experts e, float clamp, float inv, const float* scale, int8_t* hq, float* hqd, slabs::Slab s, Mix mix) {
   uint32_t at;
   if (mix.slab(blockIdx.x, &at)) {
@@ -124,7 +134,7 @@ struct Gather {
   float eps;
 };
 
-template <int NT, int U>
+template <int NT, int U, quant::Type TS = kMXFP8>
 __global__ __launch_bounds__(mv::kWave* mv::kWavesPerBlock) void crelu2_gather_kernel(const uint8_t* w, uint32_t rows,
                                                                                      uint32_t cols, const float* x,
                                                                                      uint32_t xs, mv::Crelu2Out out,
@@ -136,7 +146,7 @@ __global__ __launch_bounds__(mv::kWave* mv::kWavesPerBlock) void crelu2_gather_k
                                  blockIdx.x, lds, sh_idx);
     return;
   }
-  mv::rows_of_out<kMXFP8, NT, 1, U, mv::kWavesPerBlock, mv::Crelu2Out, slabs::RangeBlock>(
+  mv::rows_of_out<TS, NT, 1, U, mv::kWavesPerBlock, mv::Crelu2Out, slabs::RangeBlock>(
       w, rows, cols, x, xs, out, NT, slabs::RangeBlock{blockIdx.x - g.n});
 }
 
@@ -179,22 +189,14 @@ uint32_t many_entries(const M5Experts* e) {
 }
 
 }  // namespace
-#endif
 
 extern "C" bool m5_experts_up_slab_ok(const M5Experts* e, const MvSlab* s, uint32_t n_tok) {
-#if defined(__CUDACC__)
-  return (void) e, (void) s, (void) n_tok, false;
-#else
   return experts_ok(e, 16) && !(e->rows % LANE_Q8_VALUES) && s && s->cols && !(s->cols % quant::kQ32) &&
          up_slab_wins(s->type, n_tok) && e->max_cnt <= n_tok && !g_osmos_calib_tap;
-#endif
 }
 
 extern "C" bool m5_experts_up_slab(const M5Experts* e, float clamp_scale, const float* scale, int8_t* hq, float* hqd,
                                    const MvSlab* s, uint32_t n_tok, void* stream) {
-#if defined(__CUDACC__)
-  return (void) e, (void) clamp_scale, (void) scale, (void) hq, (void) hqd, (void) s, (void) n_tok, (void) stream, false;
-#else
   slabs::Slab k;
   if (!m5_experts_up_slab_ok(e, s, n_tok) || !launches::pos_finite(clamp_scale) || !hq || !hqd ||
       !slabs::slab_of(*s, n_tok, &k))
@@ -209,7 +211,11 @@ extern "C" bool m5_experts_up_slab(const M5Experts* e, float clamp_scale, const 
       constexpr int NT = decltype(nt)::value;
       constexpr quant::Type T = decltype(type)::value;
       if constexpr (up_slab_wins((uint32_t) T, NT)) {
+#if defined(__CUDACC__)
+        constexpr int U = NT == 1 ? (T == kMXFP8 ? 2 : 4) : (NT <= 2 && T != kMXFP8 ? 2 : 1);
+#else
         constexpr int U = T == kMXFP8 || NT > 3 ? 1 : NT == 1 ? 4 : 2;  // no more fit the 96 VGPRs of 16 waves
+#endif
         Mix mix;
         mix.blocks = (k.rows + kUpWaves - 1u) / kUpWaves;
         // spread over the blocks sure to have work: at least one token's picks (entries / n_tok)
@@ -221,6 +227,9 @@ extern "C" bool m5_experts_up_slab(const M5Experts* e, float clamp_scale, const 
       return false;
     };
     const bool ok = with_tokens(n_tok, [&](auto nt) {
+#if defined(__CUDACC__)
+      if (s->type == QTYPE_Q8_0) return go(nt, std::integral_constant<quant::Type, kQ8_0>{});
+#endif
       return s->type == QTYPE_BF16 ? go(nt, std::integral_constant<quant::Type, kBF16>{})
                                    : go(nt, std::integral_constant<quant::Type, kMXFP8>{});
     });
@@ -229,23 +238,15 @@ extern "C" bool m5_experts_up_slab(const M5Experts* e, float clamp_scale, const 
         x.w, x.cnt, x.xrow, x.xin, x.rows, x.cols, x.q, x.d, clamp_scale, inv, scale, hq, hqd, kFew, (int32_t) e->max_cnt);
     return launches::ok();
   });
-#endif
 }
 
 extern "C" bool m5_experts_down_wide_ok(const M5Experts* e, const M5Wide* a, uint32_t n_tok) {
-#if defined(__CUDACC__)
-  return (void) e, (void) a, (void) n_tok, false;
-#else
   return experts_ok(e, 32) && a && a->streams == kStreams && a->dim && !(a->dim % 4u) && a->dim <= kWideDim && n_tok &&
          n_tok <= MV_MAX_TOKENS;
-#endif
 }
 
 extern "C" bool m5_experts_down_wide(const M5Experts* e, float* y, uint32_t ys, const M5Wide* a, uint32_t n_tok,
                                      void* stream) {
-#if defined(__CUDACC__)
-  return (void) e, (void) y, (void) ys, (void) a, (void) n_tok, (void) stream, false;
-#else
   using launches::a16;
   if (!m5_experts_down_wide_ok(e, a, n_tok) || !y || ys < e->rows || !a->R || !a->u || !a->write || !a->ret || !a->read ||
       !a->gamma || !a->out || !a16(a->R) || !a16(a->u) || !a16(a->extra_u) || !a16(a->gamma) || !a16(a->out) ||
@@ -268,25 +269,21 @@ extern "C" bool m5_experts_down_wide(const M5Experts* e, float* y, uint32_t ys, 
         x.w, x.cnt, x.xrow, x.xin, x.rows, x.cols, x.q, x.d, y, ys, kFew, (int32_t) e->max_cnt);
     return launches::ok();
   });
-#endif
 }
 
 extern "C" bool m5_crelu2_gather_ok(uint32_t type, uint32_t cols, const M5Gather* g, uint32_t n_tok) {
 #if defined(__CUDACC__)
-  return (void) type, (void) cols, (void) g, (void) n_tok, false;
+  const bool ty_ok = type == QTYPE_MXFP8 || type == QTYPE_Q8_0 || type == QTYPE_BF16;
 #else
-  return type == QTYPE_MXFP8 && cols && !(cols % LANE_Q8_VALUES) && g && g->K && g->K <= 64u && g->dim &&
-         !(g->dim % 4u) && g->dim <= 4u * m5norm::kThreads && n_tok && n_tok <= MV_MAX_TOKENS && !g_osmos_calib_tap;
+  const bool ty_ok = type == QTYPE_MXFP8;
 #endif
+  return ty_ok && cols && !(cols % LANE_Q8_VALUES) && g && g->K && g->K <= 64u && g->dim &&
+         !(g->dim % 4u) && g->dim <= 4u * m5norm::kThreads && n_tok && n_tok <= MV_MAX_TOKENS && !g_osmos_calib_tap;
 }
 
 extern "C" bool m5_crelu2_gather(uint32_t type, const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_t xs,
                                  uint32_t n_tok, float clamp_scale, float* y, uint32_t ys, const M5Gather* g,
                                  void* stream) {
-#if defined(__CUDACC__)
-  return (void) type, (void) w, (void) rows, (void) cols, (void) x, (void) xs, (void) n_tok, (void) clamp_scale,
-         (void) y, (void) ys, (void) g, (void) stream, false;
-#else
   using launches::a16;
   if (!m5_crelu2_gather_ok(type, cols, g, n_tok) || !w || !rows || !x || !a16(x) || xs % quant::kChunk ||
       (n_tok > 1 && (xs < cols || ys < rows)) || !y || !launches::pos_finite(clamp_scale) || !g->src || !g->sidx ||
@@ -294,12 +291,28 @@ extern "C" bool m5_crelu2_gather(uint32_t type, const void* w, uint32_t rows, ui
     return false;
   const Gather k = {g->src, g->gamma, g->sidx, g->out, g->K, g->dim, n_tok, g->eps};
   const mv::Crelu2Out out = {y, ys, clamp_scale, 1.0f / clamp_scale};
+  const uint32_t grid = n_tok + (rows + mv::kWavesPerBlock - 1u) / mv::kWavesPerBlock;
   return with_tokens(n_tok, [&](auto nt) {
-    constexpr int NT = decltype(nt)::value, U = NT == 2 ? 4 : NT == 4 ? 1 : 2;  // mv.hip's MXFP8 shapes
-    const uint32_t grid = n_tok + (rows + mv::kWavesPerBlock - 1u) / mv::kWavesPerBlock;
-    crelu2_gather_kernel<NT, U><<<grid, mv::kWave * mv::kWavesPerBlock, 0, launches::st(stream)>>>(
+    constexpr int NT = decltype(nt)::value;
+#if defined(__CUDACC__)
+    if (type == QTYPE_Q8_0) {
+      constexpr int U = NT == 1 ? 4 : NT <= 4 ? 2 : 1;
+      crelu2_gather_kernel<NT, U, kQ8_0><<<grid, mv::kWave * mv::kWavesPerBlock, 0, launches::st(stream)>>>(
+          (const uint8_t*) w, rows, cols, x, xs, out, k);
+      return launches::ok();
+    }
+    if (type == QTYPE_BF16) {
+      constexpr int U = NT == 1 ? 4 : NT <= 4 ? 2 : 1;
+      crelu2_gather_kernel<NT, U, kBF16><<<grid, mv::kWave * mv::kWavesPerBlock, 0, launches::st(stream)>>>(
+          (const uint8_t*) w, rows, cols, x, xs, out, k);
+      return launches::ok();
+    }
+    constexpr int U = NT == 1 ? 4 : NT <= 2 ? 2 : 1;
+#else
+    constexpr int U = NT == 2 ? 4 : NT == 4 ? 1 : 2;  // mv.hip's MXFP8 shapes
+#endif
+    crelu2_gather_kernel<NT, U, kMXFP8><<<grid, mv::kWave * mv::kWavesPerBlock, 0, launches::st(stream)>>>(
         (const uint8_t*) w, rows, cols, x, xs, out, k);
     return launches::ok();
   });
-#endif
 }

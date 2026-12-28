@@ -66,6 +66,23 @@ static bool launches(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t n
   if (ok && f->pf.on > 1 && read == (f->pf.on > 2))
     ok = gpu_stream_drain((void *)f->st), f->pf.part_s[6] += osmos_now_s() - t0;
   ok = ok && hy4_moe_prime_step(f, n, read);
+#ifndef __HIP_PLATFORM_AMD__
+  /* Pre-prime secondary stages' first MoE layer RAM batches on their independent PCIe links while GPU 0 computes */
+  if (ok && read && f->n_stages > 1u)
+  {
+    for (uint32_t d = 1u; ok && d < f->n_stages; d++)
+    {
+      Hy4Forward *st = f->stages[d];
+      if (!st || !st->stage_disjoint || !st->copy_st)
+        continue;
+      if (hipSetDevice(st->device_id) == hipSuccess)
+        ok = hy4_moe_prime_step(st, n, true);
+      else
+        ok = false;
+    }
+    (void)hipSetDevice(f->device_id);
+  }
+#endif
   bool dot_ready = false;
   for (int l = f->layer_lo; ok && l < f->layer_hi; l++)
   {
@@ -220,6 +237,10 @@ static bool step(Hy4Forward *f, Hy4Seq *const *seqs, const uint32_t *lens, uint3
   if (!drained)
     drained = gpu_stream_drain(f->st);
   ok = ok && drained;
+#ifndef __HIP_PLATFORM_AMD__
+  if (f->cpu_q4 && !hy4_cpu_q4_wait(f->cpu_q4))
+    ok = false;
+#endif
   if (f->pf.on)
     f->pf.steps++, f->pf.dsteps += read == (f->pf.on > 2), f->pf.tokens += n, f->pf.step_s += osmos_now_s() - pf0;
   if (f->n_stages <= 1u && f->ex.mem && drained)

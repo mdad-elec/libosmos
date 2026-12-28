@@ -357,6 +357,44 @@ static void drafted(OsmosModel* m, const std::vector<int32_t>& ids, const std::s
   osmos_destroy(e);
 }
 
+// 16 sequences drafting at once against each alone, past the rows one matvec takes: each lane's drafts and confidences
+// its own bits. the floors alone: the cost rule's depth is the count's by design
+static void sixteen_together(OsmosModel* m, const std::vector<int32_t>& ids, const char* path, const char* name,
+                             const char* feature = nullptr) {
+  constexpr uint32_t kLanes = 16;
+  char err[OSMOS_ERR] = "";
+  OsmosOptions o = {kCtx, kStep, 0, nullptr, false, path, false, 0, false};
+  o.kv_tokens = kLanes * kCtx, o.no_draft_depth = true, o.drafter_feature = feature;
+  Osmos* e = osmos_create(m, &o, err);
+  if (!e) std::fprintf(stderr, "  %s\n", err);
+  CHECK(e);
+  OsmosSeq* s[kLanes];
+  int32_t y[kLanes], all[kLanes][OSMOS_MAX_BLOCK] = {}, one[OSMOS_MAX_BLOCK];
+  float cf[kLanes][OSMOS_MAX_BLOCK] = {}, c1[OSMOS_MAX_BLOCK];
+  int cnt[kLanes], drafted = 0, off = 0;
+  for (uint32_t i = 0; i < kLanes; i++) {
+    s[i] = oseq_create(e, err);
+    CHECK(s[i]);
+    y[i] = prompt(e, s[i], ids, true, i * 2, 100 + i * 4);
+  }
+  for (uint32_t n : {9u, kLanes}) {
+    CHECK(oseq_draft_all(s, y, n, 0.0f, 0.0f, all, cf, cnt, err));
+    for (uint32_t i = 0; i < n; i++) {
+      const int k = oseq_draft(s[i], y[i], 0.0f, 0.0f, one, c1, err);
+      CHECK(k > 0 && k == cnt[i]);
+      drafted += k;
+      if (!std::memcmp(one, all[i], k * 4) && !std::memcmp(c1, cf[i], k * 4)) continue;
+      off++;
+      std::printf("  %s: lane %u of %u not its own bits: first draft %d %.9g, alone %d %.9g\n", name, i, n, all[i][0],
+                  cf[i][0], one[0], c1[0]);
+    }
+  }
+  for (OsmosSeq* q : s) oseq_destroy(q);
+  osmos_destroy(e);
+  CHECK(!off);
+  std::printf("  %s: 9 and 16 sequences drafting at once, %d drafts - each the bits of its own\n", name, drafted);
+}
+
 // the MTP head by its drafts' cost (the default), then under the floors alone: each drafted the bits of plain; the
 // first's drafts at 16 positions a prefix of the second's, the same bits, and some rounds shorter
 static void by_cost_and_floors(OsmosModel* m, const std::vector<int32_t>& ids, const std::string& path) {
@@ -414,6 +452,7 @@ int main() {
     std::printf("  Qwen4-35B-A3B:\n");
     by_cost_and_floors(m4, ids, "inline");
     draft_rollback_mixr(m4, ids, "inline", q4);
+    sixteen_together(m4, ids, "inline", "the MTP head");
     const std::string q4_mtp = home_path(kQwen4Mtp);
     if (!access(q4_mtp.c_str(), R_OK)) drafted(m4, ids, q4_mtp, "Qwen4 standalone MTP", false, nullptr);
     const std::string q4_df = home_path(kQwen4Dflash);

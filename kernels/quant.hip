@@ -98,6 +98,18 @@ __global__ void repack_bf16r_kernel(const uint4* __restrict__ src, uint4* __rest
   }
 }
 
+// QUANT_BF16R's rows back in their order, as F32: a thread a chunk
+__global__ void dequant_bf16r_kernel(const uint8_t* __restrict__ src, uint64_t chunks, uint32_t cols,
+                                     float* __restrict__ dst) {
+  const uint32_t cpr = cols / quant::kChunk;
+  const uint64_t stride = (uint64_t) gridDim.x * blockDim.x;
+  for (uint64_t i = (uint64_t) blockIdx.x * blockDim.x + threadIdx.x; i < chunks; i += stride) {
+    int k;
+    const uint8_t* b = quant::at<quant::kBF16R>(src, (uint32_t) (i / cpr), cols, (uint32_t) (i % cpr), &k);
+    quant::decode<quant::kBF16R>(b, k, dst + i * quant::kChunk);
+  }
+}
+
 // quantize F32 values (multiple of 32) into ggml's Q4_0 layout (18 B / 32 values: f16 d = v_max / -8, 16 nibble bytes);
 // its codes from the f16 d the decoder reads (ggml's quantize_row_q4_0 from the F32 d: a code may differ)
 __global__ void pack_q4_0_kernel(const float* __restrict__ src, uint64_t blocks, uint8_t* __restrict__ dst) {
@@ -156,6 +168,15 @@ extern "C" bool quant_repack_bf16r(const void* src, uint32_t rows, uint32_t cols
   const uint32_t blocks = rows < kMaxBlocks ? rows : (uint32_t) kMaxBlocks;
   repack_bf16r_kernel<<<blocks, kThreads, (size_t) cols * QTYPE_BF16_BYTES, (hipStream_t) stream>>>(
       (const uint4*) src, (uint4*) dst, rows, cpr);
+  return hipGetLastError() == hipSuccess;
+}
+
+extern "C" bool quant_dequant_bf16r(const void* src, uint32_t rows, uint32_t cols, float* dst, void* stream) {
+  if (!src || !dst || (uintptr_t) src % 16 || !rows || cols < 2048 || cols > 16384 || (cols & (cols - 1))) return false;
+  const uint64_t chunks = (uint64_t) rows * (cols / quant::kChunk);
+  const uint64_t blocks = (chunks + kThreads - 1) / kThreads;
+  dequant_bf16r_kernel<<<(unsigned) (blocks < kMaxBlocks ? blocks : kMaxBlocks), kThreads, 0, (hipStream_t) stream>>>(
+      (const uint8_t*) src, chunks, cols, dst);
   return hipGetLastError() == hipSuccess;
 }
 

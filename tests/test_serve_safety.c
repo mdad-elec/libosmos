@@ -1665,6 +1665,46 @@ static void test_multi_and_round(void)
         assert(pg.rid == 99 && got_t0 == 12345.5 && m_pr.nwait == 0 && m_pr.wait_bytes == 0);
         free(m_pr.wait);
       }
+
+      /* H7 (0.38.6): draft_max_lanes skips drafting above active-lane ceiling and honors --draft-max / --draft-cum */
+      {
+        Osmos eng_dl = {.apart = false, .block = 7, .draft_toks = {9, 9}, .draft_cnt = 2};
+        Server sv_dl = {.e = &eng_dl, .max_ctx = 4096, .round_tokens = 64, .whole = true, .draft_max_lanes = 5};
+        OsmosSeq sqs[6];
+        Conv cs[6];
+        Lane lns[6];
+        for (int i = 0; i < 6; i++)
+        {
+          sqs[i] = (OsmosSeq){.e = &eng_dl, .pos = 16};
+          cs[i] = (Conv){.s = &sqs[i]};
+          lns[i] = (Lane){.c = &cs[i], .st = ANSWERING, .t = 5, .limit = 64, .produced = 1, .g = {.spec = true}};
+        }
+        Lane *go[6];
+        int32_t dr[6][OSMOS_MAX_BLOCK];
+        float cf[6][OSMOS_MAX_BLOCK];
+        int k[6];
+        uint32_t need1 = 0;
+        /* 6 active lanes > draft_max_lanes (5): must skip oseq_draft_all cleanly */
+        Multi m_dl = {.sv = &sv_dl, .lane = lns, .n = 6};
+        assert(round_plan_lanes(&m_dl, go, dr, cf, k, &need1) == 6 && eng_dl.draft_calls == 0);
+        for (int i = 0; i < 6; i++)
+          assert(k[i] == 0);
+        /* 5 active lanes <= draft_max_lanes (5): must draft all 5 */
+        m_dl.n = 5;
+        assert(round_plan_lanes(&m_dl, go, dr, cf, k, &need1) == 5 && eng_dl.draft_calls == 5);
+        for (int i = 0; i < 5; i++)
+          assert(k[i] == 2);
+        /* 6 active lanes with explicit --draft-max override: must honor user flag and draft all 6 */
+        m_dl.n = 6, sv_dl.draft_max = 4;
+        assert(round_plan_lanes(&m_dl, go, dr, cf, k, &need1) == 6 && eng_dl.draft_calls == 11);
+        for (int i = 0; i < 6; i++)
+          assert(k[i] == 2);
+        /* 6 active lanes with explicit --draft-cum override: must honor user flag and draft all 6 */
+        sv_dl.draft_max = 0, sv_dl.draft_cum = 0.45f;
+        assert(round_plan_lanes(&m_dl, go, dr, cf, k, &need1) == 6 && eng_dl.draft_calls == 17);
+        for (int i = 0; i < 6; i++)
+          assert(k[i] == 2);
+      }
     }
   }
   printf("  multi/round: S2/S4/S5/S6/S9/S10, 0-ULP draft-cap/seed-skip, greedy coalescing, fatal exit & SRPT ok\n");

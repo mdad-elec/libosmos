@@ -10,6 +10,11 @@
 #include <string.h>
 #include <unistd.h>
 #include <hip/hip_runtime_api.h>
+#ifndef __HIP_PLATFORM_AMD__
+#include <ctype.h>
+#include <sched.h>
+#include "lane.h"
+#endif
 
 #include "ds4_impl.h"
 #include "osmos/err.h"
@@ -23,6 +28,149 @@
 #include "osmos/run/gpu.h"
 
 #define FWD_ROW_THREADS 64 /* Engram's readers: past 64 threads no faster (DESIGN.md) */
+
+#ifndef __HIP_PLATFORM_AMD__
+/* Estimate PCIe H2D link bandwidth in GB/s from Linux sysfs (current_link_width * max_link_speed * ~0.115 GB/s/GT). */
+static double ds4_cuda_pcie_gbps(int dev_id)
+{
+  char bdf[32] = "";
+  if (cudaDeviceGetPCIBusId(bdf, (int)sizeof bdf, dev_id) != cudaSuccess || !bdf[0])
+    return 28.0;
+  for (char *p = bdf; *p; p++)
+    *p = (char)tolower((unsigned char)*p);
+  char path[96];
+  snprintf(path, sizeof path, "/sys/bus/pci/devices/%s/current_link_width", bdf);
+  FILE *fp = fopen(path, "r");
+  if (!fp)
+    return 28.0;
+  double width = 0.0;
+  if (fscanf(fp, "%lf", &width) != 1 || width <= 0.0)
+    width = 0.0;
+  fclose(fp);
+  if (width <= 0.0)
+    return 28.0;
+  snprintf(path, sizeof path, "/sys/bus/pci/devices/%s/max_link_speed", bdf);
+  double speed = 16.0;
+  fp = fopen(path, "r");
+  if (fp)
+  {
+    double s = 0.0;
+    if (fscanf(fp, "%lf", &s) == 1 && s > 0.0)
+      speed = s;
+    fclose(fp);
+  }
+  const double gbps = width * speed * 0.115;
+  return gbps > 4.0 ? gbps : 28.0;
+}
+
+static int ds4_cuda_phys_cores(void)
+{
+  cpu_set_t mask;
+  if (sched_getaffinity(0, sizeof mask, &mask) != 0)
+    return 0;
+  int n_prim = 0;
+  for (int cpu = 0; cpu < CPU_SETSIZE; cpu++)
+  {
+    if (!CPU_ISSET(cpu, &mask))
+      continue;
+    int first_sib = cpu;
+    char path[96];
+    snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list", cpu);
+    FILE *fp = fopen(path, "r");
+    if (fp)
+    {
+      int v = cpu;
+      if (fscanf(fp, "%d", &v) == 1 && v >= 0)
+        first_sib = v;
+      fclose(fp);
+    }
+    if (first_sib == cpu)
+      n_prim++;
+  }
+  return n_prim;
+}
+
+/* Auto-enable 0-ULP AVX-512 VNNI hybrid CPU+GPU decode for Tier-1 RAM-spilled experts on discrete CUDA GPUs when the
+   caller did not pass --cpu-threads. Called before experts_plan()/experts_create() so 70+ GiB hipHostRegister()
+   metadata cannot starve the ~55 MiB pinned CpuLane buffers; degrades silently if CPU lacks AVX-512 VNNI or RAM is tight. */
+void fwd_cuda_auto_cpu(Forward *f, uint32_t n_stages)
+{
+  if (!f || f->cpu || f->lane_threads || !f->lane || f->no_int8 || !q8_enabled() || f->w4a4_experts || f->whole ||
+      !ledger_is_discrete(f->ledger))
+    return;
+  const char *env = getenv("OSMOS_DS4_CPU");
+  if (env && env[0] == '0' && env[1] == '\0')
+    return;
+  const Geometry *g = f->g;
+  if (g->n_embd % LANE_Q8_VALUES != 0 || g->expert_ff % LANE_Q8_VALUES != 0)
+    return;
+  bool any_eq = false;
+  for (int l = 0; l < f->n_layers; l++)
+  {
+    const LayerWeights *L = &f->w->layer[l];
+    if (!lane_q8_types(L->exp_gate->type, L->exp_up->type, L->exp_down->type))
+      return; /* never disable GPU Q8 on mixed-quant layers */
+    if (L->exp_gate->type == L->exp_up->type)
+      any_eq = true;
+  }
+  if (!any_eq || ledger_ram_left_settled(f->ledger) < (256ull << 20))
+    return;
+  const int n_phys = ds4_cuda_phys_cores();
+  int auto_t = n_phys > 1 ? n_phys - 1 : 0;
+  if (auto_t > 24)
+    auto_t = 24;
+  if (auto_t < 4)
+    return;
+  char cerr[OSMOS_ERR] = "";
+  if (!fwd_cpu_create(f, auto_t, NULL, cerr))
+  {
+    ledger_clear_why(f->ledger);
+    (void)hipGetLastError();
+    return;
+  }
+  f->lane_threads = auto_t;
+  bool stages_ok = true;
+  for (uint32_t d = 1; stages_ok && d < n_stages; d++)
+  {
+    Forward *st = f->stages[d];
+    if (!st || hipSetDevice(st->device_id) != hipSuccess)
+    {
+      stages_ok = false;
+      break;
+    }
+    st->cpu = f->cpu;
+    st->lane_threads = auto_t;
+    memcpy(st->map, f->map, sizeof st->map);
+    memcpy(st->map_len, f->map_len, sizeof st->map_len);
+    st->cpu_xf = f->cpu_xf, st->cpu_rw = f->cpu_rw;
+    st->cpu_x = f->cpu_x, st->cpu_w = f->cpu_w;
+    st->cpu_y = f->cpu_y, st->cpu_seq = f->cpu_seq, st->on_cpu = f->on_cpu;
+    if (hipHostGetDevicePointer((void **)&st->cpu_y_dev, st->cpu_y, 0) != hipSuccess ||
+        hipHostGetDevicePointer((void **)&st->cpu_seq_dev, st->cpu_seq, 0) != hipSuccess)
+      stages_ok = false;
+  }
+  if (n_stages > 1u)
+    (void)hipSetDevice(f->device_id);
+  if (!stages_ok)
+  {
+    for (uint32_t d = 1; d < n_stages; d++)
+    {
+      Forward *st = f->stages[d];
+      if (!st)
+        continue;
+      st->cpu = NULL, st->lane_threads = 0;
+      memset(st->map, 0, sizeof st->map);
+      memset(st->map_len, 0, sizeof st->map_len);
+      st->cpu_xf = st->cpu_rw = st->cpu_x = st->cpu_w = st->cpu_y = st->cpu_y_dev = NULL;
+      st->cpu_seq = st->cpu_seq_dev = NULL, st->on_cpu = NULL;
+    }
+    fwd_cpu_destroy(f);
+    f->lane_threads = 0;
+    ledger_clear_why(f->ledger);
+    (void)hipGetLastError();
+  }
+}
+#endif
 
 static bool subs(Forward *f)
 {
@@ -481,6 +629,14 @@ Forward *forward_create_with(const Weights *w, const ForwardOptions *o, char err
   if (n_stages > 1u)
     (void)hipSetDevice(f->device_id);
   ok = ok && fwd_experts(f, budget, picks, o->keep, o->npu != NULL, err);
+#ifndef __HIP_PLATFORM_AMD__
+  if (ok)
+  {
+    for (uint32_t d = 0; d < n_stages; d++)
+      if (f->stages[d])
+        f->stages[d]->pcie_gbps = ds4_cuda_pcie_gbps(f->stages[d]->device_id);
+  }
+#endif
   for (uint32_t d = 0; ok && d < n_stages; d++)
   {
     Forward *st = f->stages[d];

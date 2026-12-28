@@ -287,26 +287,49 @@ Measured on **1× & 2× RTX 5090** (`sm_120`, 32 GB GDDR7 each, CUDA 13.0 + Clan
 </picture>
 
 <details>
-<summary>Blackwell multi-stream decode table (<code>decode_bench.py</code>, 2K prompt / 128 decode)</summary>
+<summary>Blackwell multi-stream decode table (<code>v0.38.6</code>, <code>osmos-api</code> 128-tok C11 code &amp; <code>decode_bench.py</code>)</summary>
 
-| Pack · Config | GPUs | Plain: `1 / 2 / 4 / 8` streams | Drafted: `1 / 2 / 4 / 8` streams |
+| Pack · Config | GPUs | 4K Prefill | Plain: `1 / 4 / 8` streams | Drafted: `1 / 4 / 8` streams |
+| --- | --- | ---: | ---: | ---: |
+| `osmos35b` *(v0.38.6)* | 1×5090 | **9,954 tok/s** | 163.8 / 563.2 / **988.3 tok/s** | 299.4 / 792.3 / **1,276.8 tok/s** |
+| `qwen4-35b-a3b-fp8 --int4` *(v0.38.6)* | 1×5090 | **11,805 tok/s** | 177.3 / 600.4 / **1,114.9 tok/s** | 326.6 / 810.6 / **1,260.4 tok/s** *(DFlash2: 280.6)* |
+| `qwen4-35b-a3b-fp8` *(lossless, v0.38.6)* | 2×5090 | **11,444 tok/s** | 145.7 / 486.2 / **897.0 tok/s** | 266.5 / 685.9 / **1,111.1 tok/s** *(DFlash2: 217.0)* |
+| `nemochonk-nano-liberated --q8-dense` *(v0.38.6)* | 2×5090 | **8,245 tok/s** | 206.6 / 570.9 / **864.1 tok/s** | **329.5** / 631.1 / 817.8 tok/s |
+| `nemochonk-nano-liberated-q1 --kv-q4 --q8-dense` *(v0.38.6)* | 1×5090 | **6,693 tok/s** | 207.4 / 557.4 / **831.5 tok/s** | **272.0** / 517.4 / 732.6 tok/s |
+| `nemochonk-nano-liberated` *(lossless BF16, v0.38.6)* | 2×5090 | — | 160.4 / 509.6 / **791.8 tok/s** | 249.7 / 536.0 / **795.9 tok/s** |
+| `muse-glimmer-1.5` *(30B dense, v0.37.1)* | 1×5090 | **6,487 tok/s** | 87.5 / 330.4 / **649.1 tok/s** | 208.4 / 505.1 / **685.2 tok/s** *(984.7 S=16)* |
+| `hy4.1-flash` *(180B lossless INT4†, v0.38.6)* | 2×5090 | **2,294 tok/s** | 76.6 / 203.6 / **332.7 tok/s** | **106.5** / 201.1 / **324.9 tok/s** *(auto-skip >5 lanes)* |
+| `nemochonk-nano-liberated` *(lossless, 24T)* | 1×5090 | — | 98.3 / 172.0 / **188.7 tok/s** | **114.0** / 166.3 / 181.6 tok/s |
+| `osmos-evo-1214-s --q5k-dense` *(768B, auto-CPU, v0.38.6)* | 2×5090 | **1,449 tok/s** | 46.1 / **127.4 tok/s** *(S=1/4)* | 71.7 / **143.8 tok/s** *(S=1/4)* |
+| `hy4.1-flash` *(180B lossless INT4†, v0.38.6)* | 1×5090 | — | 57.8 / **133.7 tok/s** *(S=1/4)* | **61.9** / 109.2 tok/s *(S=1/4)* |
+| `osmos-evo-1214-s --q5k-dense` *(768B, auto-CPU, v0.38.6)* | 1×5090 | — | 33.2 / **95.8 tok/s** *(S=1/4)* | 46.3 / **102.7 tok/s** *(S=1/4)* |
+| `ud-q2_k_xl-1214 --q5k-dense` *(768B, auto-CPU, v0.38.6)* | 2×5090 | **695 tok/s** | 24.5 / **83.0 tok/s** *(S=1/4)* | 31.6 / **94.9 tok/s** *(S=1/4)* |
+
+*†`hy4.1-flash` Blackwell multi-stream measured via warm `osmos-api` C11 code decode with `--picks` (0-ULP bit-exact across 1×/2× GPU and plain/DFly2.1; automatic DFly2.1 skip past 5 active lanes on RAM-spilled CUDA).*
+
+</details>
+
+#### Context-depth scaling (`4K → 1M`)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/charts/blackwell_depth-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/charts/blackwell_depth-light.png">
+  <img alt="NVIDIA Blackwell (1x & 2x RTX 5090) Context-Depth Scaling (4K to 1M)" src="docs/charts/blackwell_depth-light.png">
+</picture>
+
+<details>
+<summary>Blackwell long-context table (<code>v0.38.6</code> pre-spill pass, fresh <code>0 → D</code> <code>--no-slots --no-cache-prompt</code>, <code>reused == 0</code>)</summary>
+
+| Pack · Config | GPUs | Prefill `4K / 32K / 128K / 256K / 512K / 1M` (tok/s) | Plain decode `4K / 128K / 256K / 512K / 1M` (tok/s) |
 | --- | --- | ---: | ---: |
-| `qwen4-35b-a3b-fp8 --int4` *(v0.37.1)* | 1×5090 | 145.7 / 278.9 / 486.8 / **889.6 tok/s** | 260.4 / 638.4 / 786.7 / **1,124.6 tok/s** |
-| `osmos35b` *(v0.37.1)* | 1×5090 | 138.6 / 251.1 / 479.0 / **819.6 tok/s** | 228.9 / 496.5 / 740.3 / **1,032.0 tok/s** |
-| `muse-glimmer-1.5` *(30B dense, v0.37.1)* | 1×5090 | 87.5 / 169.6 / 330.4 / **649.1 tok/s** | 208.4 / 307.4 / 505.1 / **685.2 tok/s** *(984.7 S=16)* |
-| `nemochonk-nano-liberated-q1 --kv-q4` *(v0.37.1)* | 1×5090 | 178.7 / 294.5 / 451.7 / **526.1 tok/s** | **218.6** / 297.7 / 416.6 / 403.7 tok/s |
-| `qwen4-35b-a3b-fp8` *(lossless, v0.37.1)* | 2×5090 | 120.7 / 205.0 / 356.2 / **585.1 tok/s** | 238.0 / 521.1 / 613.7 / **855.3 tok/s** |
-| `nemochonk-nano-liberated --int4-dense` | 2×5090 | 160.2 / 325.9 / 475.2 / **694.9 tok/s** | 232.4 / 410.5 / 523.9 / **632.2 tok/s** |
-| `nemochonk-nano-liberated --q8-dense` *(v0.37.1)* | 2×5090 | 160.9 / 269.9 / 456.3 / **607.3 tok/s** | 214.6 / 305.7 / 460.0 / **500.2 tok/s** |
-| `nemochonk-nano-liberated` *(lossless, 24T)* | 2×5090 | 131.0 / 258.4 / 411.2 / **529.0 tok/s** | 175.5 / 296.8 / 410.4 / **534.8 tok/s** |
-| `hy4.1-flash` *(180B lossless INT4†, v0.38.0)* | 2×5090 | 54.7 / — / 150.1 / **264.0 tok/s** | 56.5 / — / 144.3 / **222.9 tok/s** *(74.8 C99; 4,173 tok/s 8K prefill)* |
-| `nemochonk-nano-liberated` *(lossless, 24T)* | 1×5090 | 98.3 / 137.5 / 172.0 / **188.7 tok/s** | **114.0** / 140.6 / 166.3 / 181.6 tok/s |
-| `hy4.1-flash` *(180B lossless INT4†, v0.38.0)* | 1×5090 | 32.0 / — / **81.6 tok/s** *(S=1/4)* | 27.1 / — / **78.8 tok/s** *(S=1/4; 38.0 C99; 2,774 tok/s 4K prefill)* |
-| `osmos-evo-1214-s --q5k-dense` *(768B, 24T)* | 2×5090 | 37.1 / 55.0 / **71.2 tok/s** *(S=1/2/4)* | 42.2 / 59.5 / **73.8 tok/s** *(S=1/2/4)* |
-| `osmos-evo-1214-s --q5k-dense` *(768B, 24T)* | 1×5090 | 27.3 / 36.6 / **45.0 tok/s** *(S=1/2/4)* | 28.7 / 39.5 / **48.7 tok/s** *(S=1/2/4)* |
-| `ud-q2_k_xl-1214 --q5k-dense` *(768B, 24T)* | 2×5090 | 21.7 / 32.3 / **42.3 tok/s** *(S=1/2/4)* | 26.3 / 34.1 / **44.2 tok/s** *(S=1/2/4)* |
-
-*†`hy4.1-flash` Blackwell multi-stream measured via warm `osmos-api` C11 code decode with `--picks` (0-ULP bit-exact across 1×/2× GPU and plain/DFly2.1).*
+| `qwen4-35b-a3b-fp8` *(lossless)* | 2×5090 | 9,968 / 9,451 / 9,014 / 8,528 / 7,449 / **6,053** | 126.3 / 123.7 / 118.7 / 115.2 / **109.0** |
+| `qwen4-35b-a3b-fp8 --int4` | 1×5090 | 8,748 / 8,766 / 8,302 / 7,721 / **6,508** / — | 157.3 / 154.9 / 149.6 / **143.6** / — |
+| `nemochonk-nano-liberated --q8-dense` | 2×5090 | 8,526 / 8,191 / 7,830 / 7,295 / 6,299 / **4,852** | 195.1 / 168.4 / 152.8 / 131.3 / **106.5** |
+| `osmos35b` *(1M on 1×5090)* | 1×5090 | 6,419 / 7,133 / 6,776 / 6,387 / 5,528 / **4,417** | 140.7 / 139.4 / 134.6 / 130.3 / **122.9** |
+| `nemochonk-nano-liberated-q1 --kv-q4` *(1M on 1×5090)* | 1×5090 | 4,972 / 4,931 / 4,740 / 4,484 / 3,985 / **3,217** | 162.5 / 145.5 / 134.5 / 117.6 / **98.6** |
+| `muse-glimmer-1.5` *(30B dense)* | 1×5090 | 6,487 / 5,139 / 3,441 / **2,383** / — / — | 86.8 / 60.5 / **45.7** / — / — |
+| `hy4.1-flash` *(180B INT4)* | 2×5090 | 1,900 / 1,895 / 1,857 / 1,803 / 1,713 / **1,528** | 63.2 / 51.8 / 51.8 / 53.3 / **48.9** |
+| `osmos-evo-1214-s --q5k-dense` *(768B)* | 2×5090 | 987 / 1,685 / 1,799 / **1,788** / — / — | 40.3 / 35.4 / **33.7** / — / — |
 
 </details>
 

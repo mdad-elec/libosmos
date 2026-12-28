@@ -73,6 +73,12 @@
 #define DS4_STAGE_VRAM_KEEP (320ull << 20) /* preserve >= 320 MiB VRAM headroom for multi-lane Seq window rings */
 #define DS4_STAGE_RAM_KEEP (16ull << 20)   /* keep at least 16 MiB free host RAM headroom for stage descriptors */
 
+#ifndef __HIP_PLATFORM_AMD__
+#define DS4_STAGE_TABS 4u /* 4-deep descriptor ring: decouples host tab staging from 2-slab GPU compute */
+#else
+#define DS4_STAGE_TABS 2u
+#endif
+
 /* Double-buffered VRAM expert staging ring for discrete-GPU large-step MoE prefill (hip_ds4_stage.c):
    copies pinned-RAM experts (Tier-1 / cold Tier-2) on copy_st at ~56 GB/s PCIe DMA overlapped with compute on NULL. */
 typedef struct Ds4StageRing
@@ -81,8 +87,8 @@ typedef struct Ds4StageRing
   uint8_t *slab[2];
   uint64_t slab_bytes;
   uint64_t max_expert_bytes;
-  uint8_t *tab_h[2];
-  uint8_t *tab_d[2];
+  uint8_t *tab_h[DS4_STAGE_TABS];
+  uint8_t *tab_d[DS4_STAGE_TABS];
   uint64_t tab_cap;
   const void **lane_dev; /* host [3 * LANE_PAIRS] scratch for ds4_stage_ring_lane (avoids 144 KiB stack frame) */
   hipStream_t copy_st;
@@ -90,6 +96,11 @@ typedef struct Ds4StageRing
   hipEvent_t used[2];
   bool armed[2];
   uint32_t cur_slot;
+#ifndef __HIP_PLATFORM_AMD__
+  hipEvent_t tab_used[DS4_STAGE_TABS];
+  bool tab_armed[DS4_STAGE_TABS];
+  uint32_t tab_slot;
+#endif
 } Ds4StageRing;
 
 typedef struct LaneHostScratch LaneHostScratch;
@@ -102,6 +113,9 @@ typedef struct Ds4StageJob
   uint64_t g_bytes, u_bytes, d_bytes;
   const float *xf, *rwp;
   void *xe16;
+#ifndef __HIP_PLATFORM_AMD__
+  const void *x16; /* optional whole-step tiled f16 of xf for fused mm_group_swiglu_vram (NULL: unfused xe16) */
+#endif
   float *ga, *upr, *ye;
   int32_t *ovf;
   const int32_t *gidx, *hidx;
@@ -446,6 +460,9 @@ struct Forward
   float *h_bounce_h, *h_bounce_fpre, *h_bounce_taps;
   uint32_t bounce_rows;
   hipEvent_t bounce_ev[2];
+#ifndef __HIP_PLATFORM_AMD__
+  double pcie_gbps; /* estimated PCIe H2D bandwidth (GB/s) for this stage's device */
+#endif
 };
 
 struct Seq
@@ -649,6 +666,9 @@ bool fwd_cpu_submit(Forward *f, int l, uint32_t picks, uint32_t nc, const int32_
 /* hip_ds4_make.c / hip_ds4_mgpu.c: per-stage buffer init/teardown and multi-GPU pipeline split */
 bool fwd_stage_init_bufs(Forward *f, bool has_npu, uint32_t kv_tokens, char *err);
 void fwd_stage_destroy_body(Forward *f);
+#ifndef __HIP_PLATFORM_AMD__
+void fwd_cuda_auto_cpu(Forward *f, uint32_t n_stages);
+#endif
 bool ds4_mgpu_plan(const Weights *w, int n_layers, const ForwardOptions *o, uint32_t kv_pages,
                    uint32_t layer_lo[OSMOS_MAX_GPUS], uint32_t layer_hi[OSMOS_MAX_GPUS], char err[OSMOS_ERR]);
 bool ds4_mgpu_create_stages(Forward *f, const ForwardOptions *o, uint32_t kv_tokens,

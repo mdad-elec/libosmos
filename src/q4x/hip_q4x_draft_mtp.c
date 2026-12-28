@@ -335,8 +335,9 @@ static bool step(Q4xForward *f, Q4xSeq *const *s, const int32_t *tok, const int3
     c[i] = (Q4xCache){f->mkc_pool, f->mvc_pool, f->mixk_pool, s[i]->mixr, s[i]->kv.d_pages, pos[i], i, 1, NULL};
   memcpy(m->tok_host, tok, n * sizeof *tok);
   draft_tables(f, s, pos, n, c);
-  const bool use_mm_head = f->mtp_head && n > MV_MAX_TOKENS && n <= MM_MAX_TOKENS &&
-                           mm_known(f->mtp_head_type) && mm_fits(f->mtp_head_type, dv, D);
+  /* mm at every lane count: a lane drafted with others has the bits of one alone */
+  const bool use_mm_head =
+      f->mtp_head && n <= MM_MAX_TOKENS && mm_known(f->mtp_head_type) && mm_fits(f->mtp_head_type, dv, D);
   const bool head_x16 =
       use_mm_head || (!f->mtp_head && n <= MM_MAX_TOKENS && q4x_mm_takes(f, f->w->output, dv, D, D, dv));
   const bool ok =

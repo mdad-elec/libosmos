@@ -141,17 +141,41 @@ __device__ inline void attn_part_body(const float* q, uint32_t n_q, int32_t pos0
       l = l * a + sum, m = tm, scale[r] = a;
     }
     __syncthreads();
+#if defined(__CUDACC__)
+#pragma unroll
+    for (uint32_t k = 0; k < MaxRows / kValHalves; k++) {
+      const uint32_t r = dh + k * kValHalves;
+      if (r < rows) {
+        float o = acc[k] * scale[r];
+#pragma unroll 8
+        for (uint32_t i = 0; i < kTile; i++) o += sc[r][i] * tile[i * kHeadPad + dl];
+        acc[k] = o;
+      }
+    }
+#else
     for (uint32_t k = 0, r = dh; r < rows; k++, r += kValHalves) {
       float o = acc[k] * scale[r];
 #pragma unroll 8
       for (uint32_t i = 0; i < kTile; i++) o += sc[r][i] * tile[i * kHeadPad + dl];
       acc[k] = o;
     }
+#endif
   }
+#if defined(__CUDACC__)
+#pragma unroll
+  for (uint32_t k = 0; k < MaxRows / kValHalves; k++) {
+    const uint32_t r = dh + k * kValHalves;
+    if (r < rows) {
+      const uint32_t qi = q0 + r / grp, h = g * grp + r % grp;
+      part[(((uint64_t) qi * heads + h) * spans + blockIdx.y) * (kHead + 2) + 2 + dl] = acc[k];
+    }
+  }
+#else
   for (uint32_t k = 0, r = dh; r < rows; k++, r += kValHalves) {
     const uint32_t qi = q0 + r / grp, h = g * grp + r % grp;
     part[(((uint64_t) qi * heads + h) * spans + blockIdx.y) * (kHead + 2) + 2 + dl] = acc[k];
   }
+#endif
   if (threadIdx.x < rows) {
     const uint32_t r = threadIdx.x, qi = q0 + r / grp, h = g * grp + r % grp;
     float* pp = part + (((uint64_t) qi * heads + h) * spans + blockIdx.y) * (kHead + 2);

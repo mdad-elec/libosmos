@@ -4,6 +4,7 @@
 #include <hip/hip_runtime_api.h>
 
 #include "osmos/gpu/graph.h"
+#include "osmos/gpu/m5_head.h"
 #include "osmos/gpu/mv.h"
 #include "osmos/gpu/npu_pack.h"
 #include "osmos/gpu/ops.h"
@@ -104,11 +105,17 @@ typedef DfBuf Q4xDfBuf; /* the drafter's buffers: the DFlash2 core's (dflash_cor
 #define Q4X_GRAPH_MAX_LEN 9u
 #define Q4X_GRAPH_CAP 64u
 #define Q4X_GRAPH_WARM_CAP 32u
-/* Break-even capture amortization (measured ~4 ms capture vs ~0.4 ms/replay -> ~10 replays):
-   steady 1-tok/lane decode warms lazy per-device rings and skips 3-step dense->sparse transitions;
-   variable-n verify shapes capture only after repeating past break-even. */
-#define Q4X_GRAPH_WARM_DEC 4u
+/* Break-even capture amortization: steady decode and single-lane CUDA verify capture quickly;
+   multi-lane variable-n verify shapes capture only after repeating past break-even. */
+#ifndef __HIP_PLATFORM_AMD__
+#define Q4X_GRAPH_WARM_DEC 2u
+#define Q4X_GRAPH_WARM_VER_1 2u
 #define Q4X_GRAPH_WARM_VER 12u
+#else
+#define Q4X_GRAPH_WARM_DEC 4u
+#define Q4X_GRAPH_WARM_VER_1 12u
+#define Q4X_GRAPH_WARM_VER 12u
+#endif
 /* 2-stage multi-GPU causal micro-batch prefill pipeline: activates on whole-resident 2-GPU prefill steps where
    compute dominates per-stage weight reads (c * n >> 2 * T_weight), keeping both GPUs busy concurrently at 0-ULP. */
 #define Q4X_PIPE_MIN_TOK 1024u
@@ -126,6 +133,7 @@ typedef struct Q4xStepCtrl
   uint32_t tok_in[Q4X_GRAPH_MAX_TOK];
   uint64_t score_off[Q4X_GRAPH_MAX_RUNS];
   const int32_t *pages[Q4X_GRAPH_MAX_RUNS];
+  float *ple_hist[Q4X_GRAPH_MAX_RUNS];
   /* state[l][0]: DeltaNet conv ring or QSA ixr ring; state[l][1]: DeltaNet ssm state ring */
   float *state[Q4X_MAX_LAYERS][2][Q4X_GRAPH_MAX_RUNS];
 } Q4xStepCtrl;
@@ -141,7 +149,21 @@ typedef struct Q4xGraphShape
   uint8_t ix_chunked;
   uint8_t step_q8;
   uint8_t pending_in;
+  uint8_t defer_head;
 } Q4xGraphShape;
+
+typedef struct Q4xHead
+{
+  void *q4;      /* Q4_0 copy of w->output [V][D]: borrowed from mtp_head when shared, else owned in bufs */
+  void *slab;    /* single GPU slab holding bounds, scratch, xn and x16 (owned in bufs) */
+  void *bounds;
+  void *scratch;
+  float *xn;     /* [M5_HEAD_MAX_ROWS * D] saved contiguous normalized hidden rows for deferred head */
+  void *x16;     /* xn as mm's f16, where the full head is mm's (m5_head_mm_screen); NULL: mv's */
+  void *x16s;    /* and a screen's that starts past row 0: tiles from its own first row */
+  uint32_t rows; /* deferred kept rows from the last step (0 = already scored) */
+  float have[M5_HEAD_MAX_ROWS];
+} Q4xHead;
 
 typedef struct Q4xGraphEntry
 {
@@ -270,8 +292,10 @@ struct Q4xForward
   const void **exp_tab;         /* every expert resident: their addresses' device table [layer][tensor][expert] */
   const void **h_tab;           /* host mirror of exp_tab (whole, or Tier-0 VRAM pointers when streamed) */
   const void **mtp_exp_tab;     /* MTP head's experts' device table [tensor][expert] (for route_tok + q8_experts) */
-  void *mtp_head;               /* optional Q4_0 shortlist draft-only lm_head (NULL: use w->output) */
+  void *mtp_head;               /* optional Q4_0 draft-only lm_head shared by MTP & DFlash2 (NULL: use w->output) */
   uint32_t mtp_head_type;
+  uint32_t mtp_head_rows;
+  Q4xHead head;                 /* optional deferred Q4_0-screened target lm_head (hip_q4x_head.c) */
   bool exp_units;               /* the experts behind the store (q4x_weights_experts: none an overlay's) */
   bool whole;                   /* every expert resident in GPU/RAM (no NVMe membrane streaming) */
   uint32_t lanes;               /* planned concurrent sequence lanes (Q4xOptions.lanes; 0: 1) */
@@ -439,6 +463,14 @@ bool q4x_repack_w4a4(Q4xForward *f, char *err);
 bool q4x_repack_bf16r(Q4xForward *f, char *err);
 uint64_t q4x_mtp_head_bytes(const Q4xForward *f);
 bool q4x_build_mtp_head(Q4xForward *f, char *err);
+uint64_t q4x_seq_vram_bytes(const Q4xForward *f);
+bool q4x_head_wants_raw_output(const Q4xForward *f);
+bool q4x_head_screens(const Q4xForward *f);
+bool q4x_head_make(Q4xForward *f, uint64_t budget, char *err);
+bool q4x_head_can_defer(const Q4xForward *f, uint32_t kept, bool compact, uint32_t row0, uint32_t ns, uint32_t sp0_t);
+bool q4x_head_keep(Q4xForward *f, uint32_t kept);
+void q4x_head_arm(Q4xForward *f, uint32_t kept);
+bool q4x_head_need(void *ctx, uint32_t slot, uint32_t n, float margin);
 /* the NPU's (hip_q4x_npu.c): a layer's share of n tokens' picks taken from its tables and packed (0: none); its gate and
    up, then its down, once the GPU's of each are queued */
 int q4x_npu_take(Q4xForward *f, const Q4xLayer *L, uint32_t n, const Q4xExpertBounds *bd, const Q4xExpertTiles *et,
@@ -539,9 +571,10 @@ void q4x_mgpu_destroy_stages(Q4xForward *f);
 const Q4xForward *q4x_mgpu_stage_for_layer(const Q4xForward *f, int l, uint32_t *idx_out);
 bool q4x_mgpu_seq_create(Q4xForward *f, Q4xSeq *s, char err[OSMOS_ERR]);
 void q4x_mgpu_seq_destroy(Q4xSeq *s);
-bool q4x_mgpu_step(Q4xForward *f, const Q4xRun *r, uint32_t runs, uint32_t n, uint64_t pos_rows, char err[OSMOS_ERR]);
-bool q4x_mgpu_step_piped(Q4xForward *f, const Q4xRun *r, uint32_t runs, uint32_t n, uint64_t pos_rows,
-                         char err[OSMOS_ERR]);
+bool q4x_mgpu_step(Q4xForward *f, const Q4xRun *r, uint32_t runs, uint32_t n, uint64_t pos_rows, uint32_t ret_t0,
+                   uint32_t ret_k, char err[OSMOS_ERR]);
+bool q4x_mgpu_step_piped(Q4xForward *f, const Q4xRun *r, uint32_t runs, uint32_t n, uint64_t pos_rows, uint32_t ret_t0,
+                         uint32_t ret_k, char err[OSMOS_ERR]);
 
 /* hip_q4x_layers.c's, for hip_q4x_moe.c, hip_q4x_attn.c, hip_q4x_step.c, drafters */
 const float *q4x_fv(const Q4xForward *f, const GgufTensor *t);

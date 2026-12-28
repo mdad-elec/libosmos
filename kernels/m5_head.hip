@@ -2,10 +2,9 @@
 // copy, the exact score - mv.h's own sums, so its bits - for the ids the bound leaves, -inf for the rest. The idea is
 // Crucible's (engine/model/nemochonk/kernels/head_screen.h, Apache-2.0); no code of it is here.
 #include "launch.h"
-#include "mv.h"
+#include "m5_head_rows.h"
 
 extern "C" {
-#include "osmos/gpu/m5_head.h"
 #include "osmos/gpu/mv.h"
 #include "osmos/model/qtype.h"
 }
@@ -14,42 +13,14 @@ namespace {
 
 using launches::ok;
 using launches::st;
+using namespace m5_head;
 
-constexpr int kWave = mv::kWave, kThreads = kWave * mv::kWavesPerBlock;
-constexpr uint32_t kSeeds = M5_HEAD_SEEDS, kMaxBlocks = M5_HEAD_MAX_COLS / M5_HEAD_BLOCK;
-constexpr uint32_t kBlockChunks = M5_HEAD_BLOCK / quant::kChunk;
 constexpr int kRescoreTile = 8;  // batch rows sharing radius, block bounds, and surviving weight rows per launch tile
 
 // mv.h's sum of one row rounds at most 3072 / 32 fmaf + 5 adds = 101 times on a path (M5_HEAD_MAX_COLS), the two
 // scores together by gamma(101) (|w| + |q|) |x| < 1.21e-5 |w| |x| + 6.1e-6 |e| |x|. The norms' own sums round as
 // often: both allowances are taken wider than that by half again
-constexpr float kNormUp = 1.0001f, kRoundUp = 2.0e-5f;
-// added to each norm: covers squares and products under F32's normal range (including under FTZ)
-constexpr float kTiny = 0x1p-56f;
-// a norm past this is not bounded (its sums could overflow): infinite, so its ids are all scored exactly
-constexpr float kHuge = 1e15f;
-
-__device__ inline float wave_sum(float s) {
-  for (int o = kWave / 2; o > 0; o >>= 1) s += __shfl_xor(s, o, kWave);
-  return s;
-}
-__device__ inline float wave_max(float m) {
-  for (int o = kWave / 2; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor(m, o, kWave));
-  return m;
-}
-__device__ inline float norm_up(float sq) {
-  const float n = sqrtf(sq);
-  return n < kHuge ? n : INFINITY;  // (a NaN too)
-}
-
-// the bounds' arrays (m5_head_bound_bytes): an id's radius {over the whole row, the unit of its blocks' codes}, then its
-// blocks' codes, M5_HEAD_BLOCK values each
-struct Bounds {
-  float2* radius;
-  uint8_t* block;
-};
-inline Bounds bounds_of(const void* b, uint32_t V) { return {(float2*) b, (uint8_t*) b + (uint64_t) V * sizeof(float2)}; }
-
+constexpr float kRoundUp = 2.0e-5f;
 // a wave a row: |w - q| whole and by blocks (rounded up to 8 bits of the greatest), and |w|
 template <quant::Type T>
 __global__ __launch_bounds__(kThreads) void bound_kernel(const uint8_t* __restrict__ w, const uint8_t* __restrict__ q,
@@ -193,13 +164,6 @@ __global__ __launch_bounds__(kThreads) void seed_kernel(const uint8_t* __restric
   if (!lane) peaks[(uint64_t) r * kSeeds + s] = v;
 }
 
-// a row's side of the bounds: the least bounded score kept (the greatest seed less the margin, rounded down), |x|, and
-// |x| by blocks
-struct Row {
-  float cut, norm;
-  float block[kMaxBlocks];
-};
-
 __global__ __launch_bounds__(kWave) void row_kernel(const float* __restrict__ x, uint32_t cols,
                                                     const float* __restrict__ peaks, float margin,
                                                     Row* __restrict__ out) {
@@ -218,7 +182,12 @@ __global__ __launch_bounds__(kWave) void row_kernel(const float* __restrict__ x,
 
 // Single-row rescore (rows == 1): lean fast path, zero LDS overhead.
 template <quant::Type T>
-__global__ __launch_bounds__(kThreads) void rescore_kernel(const uint8_t* __restrict__ w, uint32_t V, uint32_t cols,
+#if defined(__CUDACC__)
+__global__ __launch_bounds__(kThreads, 4) void rescore_kernel(
+#else
+__global__ __launch_bounds__(kThreads) void rescore_kernel(
+#endif
+    const uint8_t* __restrict__ w, uint32_t V, uint32_t cols,
                                                            const float* __restrict__ x, Bounds b,
                                                            const Row* __restrict__ side, float* __restrict__ y,
                                                            uint32_t* __restrict__ kept, uint8_t* __restrict__ best) {

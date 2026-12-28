@@ -2,6 +2,8 @@
 
 #include "osmos/dflash/dflash_core.h"
 #include "osmos/err.h"
+#include "osmos/gpu/mm.h"
+#include "osmos/gpu/mv.h"
 #include "q4x_impl.h"
 
 /* DFlash2's drafter on Qwen (osmos/q4x/forward.h, q4x_dflash_seed[_all] / q4x_dflash_draft[_all]): delegates
@@ -42,8 +44,16 @@ static bool h_mat_n(void *c, const GgufTensor *const *t, const uint32_t *rows, f
 static bool h_head_ready(void *c, const float *x, uint32_t xs, uint32_t n, float *logits, bool ready)
 {
   Q4xForward *f = ((Q4xDfCtx *)c)->f;
-  const uint32_t V = f->df_vocab;
-  return q4x_mat(f, f->w->output, V, (uint32_t)f->df->geo.n_embd, x, xs, n, logits, V, ready);
+  const uint32_t V = f->df_vocab, D = (uint32_t)f->df->geo.n_embd;
+  if (!f->probe && f->mtp_head && f->mtp_head_rows >= V && xs >= D)
+  {
+    /* mm at every row count: lanes drafted together are more rows than a lane alone, their bits the same */
+    if (mm_known(f->mtp_head_type) && mm_fits(f->mtp_head_type, V, D))
+      return mm_tokens(f->mtp_head_type, f->mtp_head, V, logits, V, NULL, 0, NULL, 0, D, x, xs, n, f->b.x16,
+                       f->df_overflow, ready, f->s0);
+    return mv_strided(f->mtp_head_type, f->mtp_head, V, D, x, xs, n, logits, V, f->s0);
+  }
+  return q4x_mat(f, f->w->output, V, D, x, xs, n, logits, V, ready);
 }
 
 static bool h_head(void *c, const float *x, uint32_t xs, uint32_t n, float *logits)

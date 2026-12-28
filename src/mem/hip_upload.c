@@ -414,7 +414,9 @@ static bool gpu_quant_rows(OsmosLedger *l, uint32_t type, const void *src, uint6
   {
     const uint32_t m = V - r < chunk ? V - r : chunk;
     uint8_t *dst = (uint8_t *)q + (uint64_t)r * rb;
-    ok = quant_dequant(type, (const uint8_t *)src + (uint64_t)r * row_bytes, (uint64_t)m * D, tmp, NULL) &&
+    const uint8_t *from = (const uint8_t *)src + (uint64_t)r * row_bytes;
+    ok = (type == QUANT_BF16R ? quant_dequant_bf16r(from, m, D, tmp, NULL)
+                              : quant_dequant(type, from, (uint64_t)m * D, tmp, NULL)) &&
          (q4 ? quant_pack_q4_0(tmp, (uint64_t)m * D, dst, NULL) : q4x_kv_put(tmp, NULL, m, D, dst, NULL, NULL));
   }
   if (hipDeviceSynchronize() != hipSuccess)

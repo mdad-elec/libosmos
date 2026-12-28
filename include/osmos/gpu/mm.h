@@ -14,6 +14,9 @@
 #define MM_BF16_SPLIT (0x200u | QTYPE_BF16)
 bool mm_known(uint32_t type);
 bool mm_fits(uint32_t type, uint32_t rows, uint32_t cols);
+/* how a row's sum is split at every token count: waves parts, part p the slabs (slab values) p, p + waves .. in order,
+   the parts added from 0 up (a kernel giving mm's bits for a row alone: m5_head_mm.hip) */
+bool mm_split(uint32_t type, uint32_t cols, uint32_t *slab, uint32_t *waves);
 bool mm_gemm(uint32_t type, uint32_t rows, uint32_t cols, uint32_t n);
 uint32_t mm_col_tiles(uint32_t type, uint32_t n);
 bool mm_x16(const float *x, uint32_t xs, uint32_t n, uint32_t cols, void *x16, int32_t *overflow, void *stream);
@@ -119,6 +122,13 @@ bool mm_group_clamped_relu2(uint32_t type, const void *const *wu, const int32_t 
                             uint32_t rows, uint32_t cols, const void *x16, const uint32_t *xoff, const int32_t *gidx,
                             const float *scale, const uint32_t *yoff, float clamp_scale, void *xe16, int32_t *overflow,
                             void *stream);
+#ifndef __HIP_PLATFORM_AMD__
+/* same bits as mm_group_clamped_relu2, for VRAM-resident/pre-staged experts (allows narrower BN on CUDA) */
+bool mm_group_clamped_relu2_vram(uint32_t type, const void *const *wu, const int32_t *cnt, uint32_t n_mat,
+                                 uint32_t max_cnt, uint32_t rows, uint32_t cols, const void *x16, const uint32_t *xoff,
+                                 const int32_t *gidx, const float *scale, const uint32_t *yoff, float clamp_scale,
+                                 void *xe16, int32_t *overflow, void *stream);
+#endif
 /* one role's experts (entries sorted by ascending h_cnt): one mm_group launch per run of equal mm_col_tiles */
 static inline bool mm_group_runs(uint32_t type, const void *const *w, const int32_t *h_cnt, const int32_t *cnt,
                                  uint32_t ne, uint32_t rows, uint32_t cols, const void *x16, const uint32_t *xo,
@@ -145,8 +155,13 @@ static inline bool mm_group_tile_runs(uint32_t type, const void *const *ptr, con
   for (uint32_t r = 0; ok && r < n_runs; r++)
     if (count[r] && (r == 0 || limit > (uint32_t)MM_TILE << (r - 1)))
     {
-      const uint32_t at = first[r];
-      ok = mm_group(type, ptr + at, cnt + at, count[r], (uint32_t)MM_TILE << r, rows, cols, x16, xo ? xo + at : NULL,
+      const uint32_t at = first[r], cap = (uint32_t)MM_TILE << r;
+#ifndef __HIP_PLATFORM_AMD__
+      const uint32_t mc = (limit && limit < cap) ? limit : cap;
+#else
+      const uint32_t mc = cap;
+#endif
+      ok = mm_group(type, ptr + at, cnt + at, count[r], mc, rows, cols, x16, xo ? xo + at : NULL,
                     cols, y, yo + at, rows, stream);
     }
   return ok;
@@ -161,8 +176,13 @@ static inline bool mm_group_tile_runs_vram(uint32_t type, const void *const *ptr
   for (uint32_t r = 0; ok && r < n_runs; r++)
     if (count[r] && (r == 0 || limit > (uint32_t)MM_TILE << (r - 1)))
     {
-      const uint32_t at = first[r];
-      ok = mm_group_vram(type, ptr + at, cnt + at, count[r], (uint32_t)MM_TILE << r, rows, cols, x16,
+      const uint32_t at = first[r], cap = (uint32_t)MM_TILE << r;
+#ifndef __HIP_PLATFORM_AMD__
+      const uint32_t mc = (limit && limit < cap) ? limit : cap;
+#else
+      const uint32_t mc = cap;
+#endif
+      ok = mm_group_vram(type, ptr + at, cnt + at, count[r], mc, rows, cols, x16,
                          xo ? xo + at : NULL, cols, y, yo + at, rows, stream);
     }
   return ok;
@@ -197,8 +217,13 @@ static inline bool mm_group_tile_runs_swiglu(uint32_t type, const void *const *p
   for (uint32_t r = 0; ok && r < n_runs; r++)
     if (count[r] && (r == 0 || limit > (uint32_t)MM_TILE << (r - 1)))
     {
-      const uint32_t at = first[r];
-      ok = mm_group_swiglu(type, pg + at, pu + at, cnt + at, count[r], (uint32_t)MM_TILE << r, rows, cols, x16,
+      const uint32_t at = first[r], cap = (uint32_t)MM_TILE << r;
+#ifndef __HIP_PLATFORM_AMD__
+      const uint32_t mc = (limit && limit < cap) ? limit : cap;
+#else
+      const uint32_t mc = cap;
+#endif
+      ok = mm_group_swiglu(type, pg + at, pu + at, cnt + at, count[r], mc, rows, cols, x16,
                            xo + at, gidx, scale, yo + at, lim, xe16, overflow, stream);
     }
   return ok;
@@ -215,8 +240,13 @@ static inline bool mm_group_tile_runs_swiglu_vram(uint32_t type, const void *con
   for (uint32_t r = 0; ok && r < n_runs; r++)
     if (count[r] && (r == 0 || limit > (uint32_t)MM_TILE << (r - 1)))
     {
-      const uint32_t at = first[r];
-      ok = mm_group_swiglu_vram(type, pg + at, pu + at, cnt + at, count[r], (uint32_t)MM_TILE << r, rows, cols, x16,
+      const uint32_t at = first[r], cap = (uint32_t)MM_TILE << r;
+#ifndef __HIP_PLATFORM_AMD__
+      const uint32_t mc = (limit && limit < cap) ? limit : cap;
+#else
+      const uint32_t mc = cap;
+#endif
+      ok = mm_group_swiglu_vram(type, pg + at, pu + at, cnt + at, count[r], mc, rows, cols, x16,
                                 xo + at, gidx, scale, yo + at, lim, xe16, overflow, stream);
     }
   return ok;
@@ -294,6 +324,26 @@ static inline bool mm_group_tile_runs_clamped_relu2(uint32_t type, const void *c
     }
   return ok;
 }
+#ifndef __HIP_PLATFORM_AMD__
+/* same bits as mm_group_tile_runs_clamped_relu2, for VRAM-resident/pre-staged experts */
+static inline bool mm_group_tile_runs_clamped_relu2_vram(uint32_t type, const void *const *pu, const int32_t *cnt,
+                                                         const uint32_t *first, const uint32_t *count, uint32_t n_runs,
+                                                         uint32_t limit, uint32_t rows, uint32_t cols, const void *x16,
+                                                         const uint32_t *xo, const int32_t *gidx, const float *scale,
+                                                         const uint32_t *yo, float clamp_scale, void *xe16,
+                                                         int32_t *overflow, void *stream)
+{
+  bool ok = true;
+  for (uint32_t r = 0; ok && r < n_runs; r++)
+    if (count[r] && (r == 0 || limit > (uint32_t)MM_TILE << (r - 1)))
+    {
+      const uint32_t at = first[r];
+      ok = mm_group_clamped_relu2_vram(type, pu + at, cnt + at, count[r], (uint32_t)MM_TILE << r, rows, cols, x16,
+                                       xo + at, gidx, scale, yo + at, clamp_scale, xe16, overflow, stream);
+    }
+  return ok;
+}
+#endif
 /* Mistral 5 fused exp_up + clamped_relu2 * scale over sorted h_cnt runs (streamed FP16 MoE) */
 static inline bool mm_group_runs_clamped_relu2(uint32_t type, const void *const *wu, const int32_t *h_cnt,
                                                const int32_t *cnt, uint32_t ne, uint32_t rows, uint32_t cols,

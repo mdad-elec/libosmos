@@ -26,9 +26,6 @@ template <class T> static void upload(T* d, const std::vector<T>& h) {
 }
 
 int main() {
-#if defined(__CUDACC__)
-  return 77;
-#else
   int devices = 0;
   if (hipGetDeviceCount(&devices) != hipSuccess || !devices) return 77;
   constexpr uint32_t rows = 768, cols = 4096, blocks = cols / m5down::kValues;  // Nano
@@ -96,5 +93,4 @@ int main() {
   }
   for (void* p : std::vector<void*>{cnt, xo, yo, dx, raw, packed, tab, y}) CHECK(hipFree(p) == hipSuccess);
   return 0;
-#endif
 }

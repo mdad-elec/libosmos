@@ -1,6 +1,10 @@
 /* Hy4 multi-GPU bandwidth-weighted pipeline layer split (hy4_impl.h) */
 #include <hip/hip_runtime_api.h>
 #include <pthread.h>
+#ifndef __HIP_PLATFORM_AMD__
+#include <ctype.h>
+#include <stdio.h>
+#endif
 #include <stdlib.h>
 #include <string.h>
 
@@ -319,9 +323,47 @@ static uint64_t layer_total_bytes(const Hy4Forward *f, int l, uint32_t kv_pages,
   return b;
 }
 
+#ifndef __HIP_PLATFORM_AMD__
+/* Query relative PCIe host-to-device bandwidth weight (current_link_width * max_link_speed) via Linux sysfs.
+   Uses max_link_speed rather than current_link_speed because idle GPUs downclock to 2.5 GT/s (P8). Returns 0 if unknown. */
+static double cuda_pcie_weight(int dev_id)
+{
+  char bdf[32] = "";
+  if (cudaDeviceGetPCIBusId(bdf, (int)sizeof bdf, dev_id) != cudaSuccess || !bdf[0])
+    return 0.0;
+  for (char *p = bdf; *p; p++)
+    *p = (char)tolower((unsigned char)*p);
+  char path[96];
+  snprintf(path, sizeof path, "/sys/bus/pci/devices/%s/current_link_width", bdf);
+  FILE *fp = fopen(path, "r");
+  if (!fp)
+    return 0.0;
+  double width = 0.0;
+  if (fscanf(fp, "%lf", &width) != 1 || width <= 0.0)
+    width = 0.0;
+  fclose(fp);
+  if (width <= 0.0)
+    return 0.0;
+  snprintf(path, sizeof path, "/sys/bus/pci/devices/%s/max_link_speed", bdf);
+  double speed = 1.0;
+  fp = fopen(path, "r");
+  if (fp)
+  {
+    double s = 0.0;
+    if (fscanf(fp, "%lf", &s) == 1 && s > 0.0)
+      speed = s;
+    fclose(fp);
+  }
+  return width * speed;
+}
+#endif
+
 static bool split_with_slack(uint32_t n_layers, const uint64_t *lbytes, uint32_t ng, uint64_t *vram,
-                             const uint64_t *fixed, const double *bw, uint64_t slack, uint32_t *layer_lo,
-                             uint32_t *layer_hi)
+                             const uint64_t *fixed, const double *bw,
+#ifndef __HIP_PLATFORM_AMD__
+                             const double *pcie,
+#endif
+                             uint64_t slack, uint32_t *layer_lo, uint32_t *layer_hi)
 {
   uint64_t total_layers = 0, total_avail = 0;
   for (uint32_t l = 0; l < n_layers; l++)
@@ -331,13 +373,41 @@ static bool split_with_slack(uint32_t n_layers, const uint64_t *lbytes, uint32_t
   if (total_avail < total_layers)
   {
     const uint64_t deficit = total_layers - total_avail + slack * ng;
+#ifndef __HIP_PLATFORM_AMD__
+    double pcie_sum = 0.0, pcie_min = 0.0, pcie_max = 0.0;
+    bool use_pcie = pcie != NULL;
+    for (uint32_t d = 0; use_pcie && d < ng; d++)
+    {
+      if (!(pcie[d] > 0.0))
+        use_pcie = false;
+      else
+      {
+        pcie_sum += pcie[d];
+        if (d == 0u || pcie[d] < pcie_min)
+          pcie_min = pcie[d];
+        if (d == 0u || pcie[d] > pcie_max)
+          pcie_max = pcie[d];
+      }
+    }
+    if (use_pcie && pcie_max <= pcie_min * 1.1)
+      use_pcie = false;
     for (uint32_t d = 0; d < ng; d++)
     {
       const uint64_t a = vram[d] > fixed[d] ? vram[d] - fixed[d] : 0;
-      const uint64_t add =
-          total_avail ? (uint64_t)((__uint128_t)deficit * a / total_avail) + slack : deficit / ng + slack;
+      const uint64_t add = use_pcie     ? (uint64_t)((double)deficit * (pcie[d] / pcie_sum)) + slack
+                           : total_avail ? (uint64_t)((__uint128_t)deficit * a / total_avail) + slack
+                                         : deficit / ng + slack;
       vram[d] += add;
     }
+#else
+    for (uint32_t d = 0; d < ng; d++)
+    {
+      const uint64_t a = vram[d] > fixed[d] ? vram[d] - fixed[d] : 0;
+      const uint64_t add = total_avail ? (uint64_t)((__uint128_t)deficit * a / total_avail) + slack
+                                       : deficit / ng + slack;
+      vram[d] += add;
+    }
+#endif
   }
   bool ok = mem_gpu_layer_split(n_layers, lbytes, ng, vram, fixed, bw, layer_lo, layer_hi);
   for (int retry = 0; !ok && retry < 4; retry++)
@@ -376,6 +446,9 @@ bool hy4_mgpu_plan(const Hy4Forward *f, const Hy4Options *o, uint32_t kv_pages, 
   const uint64_t stage_scr = (scr_mb << 20) + FIT_HEADROOM;
   uint64_t vram[OSMOS_MAX_GPUS], fixed[OSMOS_MAX_GPUS], vram_orig[OSMOS_MAX_GPUS];
   double bw[OSMOS_MAX_GPUS];
+#ifndef __HIP_PLATFORM_AMD__
+  double pcie[OSMOS_MAX_GPUS] = {0};
+#endif
   for (uint32_t d = 0; d < ng; d++)
   {
     GpuDeviceInfo info;
@@ -383,6 +456,9 @@ bool hy4_mgpu_plan(const Hy4Forward *f, const Hy4Options *o, uint32_t kv_pages, 
       return osmos_fail(err, "hy4: GPU device %d not available", o->devices[d]);
     vram_orig[d] = vram[d] = info.free_bytes;
     bw[d] = info.bw_gbps > 0.0 ? info.bw_gbps : 1.0;
+#ifndef __HIP_PLATFORM_AMD__
+    pcie[d] = cuda_pcie_weight(o->devices[d]);
+#endif
     uint64_t fx = stage_scr;
     if (d == 0u)
       fx += emb_b + out_b + log_b;
@@ -394,7 +470,11 @@ bool hy4_mgpu_plan(const Hy4Forward *f, const Hy4Options *o, uint32_t kv_pages, 
   }
 
   const uint64_t slack = max_layer > (256ull << 20) ? max_layer : (256ull << 20);
+#ifndef __HIP_PLATFORM_AMD__
+  if (!split_with_slack((uint32_t)g->n_layers, lbytes, ng, vram, fixed, bw, pcie, slack, layer_lo, layer_hi))
+#else
   if (!split_with_slack((uint32_t)g->n_layers, lbytes, ng, vram, fixed, bw, slack, layer_lo, layer_hi))
+#endif
     return osmos_fail(err, "hy4: could not partition %d layers across %u GPUs", g->n_layers, ng);
 
   /* DFly2 / DFly2.1 attends directly to target sparse layers {25,29,33,37,41}: keep all of them on the last stage */
@@ -417,7 +497,11 @@ bool hy4_mgpu_plan(const Hy4Forward *f, const Hy4Options *o, uint32_t kv_pages, 
       {
         uint64_t vsub[OSMOS_MAX_GPUS];
         memcpy(vsub, vram_orig, sizeof vsub);
+#ifndef __HIP_PLATFORM_AMD__
+        if (!split_with_slack((uint32_t)min_t, lbytes, ng - 1u, vsub, fixed, bw, pcie, slack, layer_lo, layer_hi))
+#else
         if (!split_with_slack((uint32_t)min_t, lbytes, ng - 1u, vsub, fixed, bw, slack, layer_lo, layer_hi))
+#endif
           return osmos_fail(err, "hy4: could not partition layers 0..%d before DFly2 stage across %u GPUs", min_t - 1,
                             ng - 1u);
         layer_lo[ng - 1u] = (uint32_t)min_t;
@@ -674,7 +758,10 @@ bool hy4_mgpu_step(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t n, 
       }
     }
     ok = ok && hipMemcpyAsync(cur->h, f->h_bounce_h, h_bytes, hipMemcpyHostToDevice, (hipStream_t)cur->st) == hipSuccess;
-    ok = ok && hy4_moe_prime_step(cur, n, read);
+#ifndef __HIP_PLATFORM_AMD__
+    if (cur->staged_layer < 0)
+#endif
+      ok = ok && hy4_moe_prime_step(cur, n, read);
     cur->pf.read = read;
     bool dot_ready = false;
     for (int l = cur->layer_lo; ok && l < cur->layer_hi; l++)

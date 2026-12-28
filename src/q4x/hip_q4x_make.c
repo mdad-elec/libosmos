@@ -354,11 +354,20 @@ Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, cons
            (total_moe ? (uint64_t)((__uint128_t)extra * st->stage_moe_bytes / total_moe) : 0u);
     }
     const uint64_t bufs_pre_exp = st->bufs.bytes;
-    if (!q4x_experts(st, sb, d == 0u && o->npu != NULL, err) ||
-        (d == 0u && o->npu && !q4x_npu_make(st, o->npu, o->npu_share, err)) ||
-        !q4x_room_left(st, "the forward", err))
+    const bool huge_exp = (!ledger_is_discrete(st->ledger) && n_stages == 1u) || (d == 0u && o->npu != NULL);
+    if (!q4x_experts(st, sb, huge_exp, err) ||
+        (d == 0u && o->npu && !q4x_npu_make(st, o->npu, o->npu_share, err)))
       return (void)(n_stages > 1u && hipSetDevice(f->device_id)), q4x_forward_destroy(f), NULL;
     st->fixed_bytes += (st->bufs.bytes - bufs_pre_exp) + st->w4_ex.bytes + st->npu_bytes;
+    if (d == 0u)
+    {
+      const uint64_t bufs_pre_head = st->bufs.bytes;
+      if (!q4x_head_make(st, sb, err))
+        return (void)(n_stages > 1u && hipSetDevice(f->device_id)), q4x_forward_destroy(f), NULL;
+      st->fixed_bytes += st->bufs.bytes - bufs_pre_head;
+    }
+    if (!q4x_room_left(st, "the forward", err))
+      return (void)(n_stages > 1u && hipSetDevice(f->device_id)), q4x_forward_destroy(f), NULL;
     const bool q8_dims =
         !st->no_int8 && st->b.q_gidx && w->geo.n_embd % QTYPE_Q8_0_VALUES == 0 && w->geo.ff_exp % QTYPE_Q8_0_VALUES == 0;
     if (q8_dims && !st->w4a4_experts && (st->exp_tab || st->ex.mem))

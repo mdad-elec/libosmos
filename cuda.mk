@@ -22,7 +22,8 @@ CUDA_LINK = -L$(CUDA)/lib64 -lcudart -Wl,-rpath,$(CUDA)/lib64 -lpthread -lm
 # the vision encoder (src/vision/hip_vision.c, kernels/vit.hip) out: its attention's softmax rows are RDNA's WMMA
 # lane layout (a lane's 8 rows, port.h's osmos_slots); CUDA's when vision comes to it
 CUDA_HOST_SRCS := $(filter-out $(SRC_DIR)/vision/%,$(filter-out $(SRC_DIR)/mem/hip_slots.c,$(filter-out $(SRC_DIR)/npu/%,$(shell find $(SRC_DIR) -name 'hip_*.c')))) \
-	$(SRC_DIR)/npu/hip_npu_none.c $(SRC_DIR)/vision/cuda_vision_none.c $(SRC_DIR)/mem/cuda_slots.c
+	$(SRC_DIR)/npu/hip_npu_none.c $(SRC_DIR)/vision/cuda_vision_none.c $(SRC_DIR)/mem/cuda_slots.c \
+	$(SRC_DIR)/hy4/cuda_hy4_cpu_q4_128.c
 CUDA_HOST_OBJS := $(patsubst $(SRC_DIR)/%.c,$(CUDA_OBJ)/%.o,$(CUDA_HOST_SRCS))
 # -Wno-pass-failed: an unroll clang's CUDA pipeline declines (the MoE routers') is a speed, not a result
 CUDA_KERNEL_SRCS := $(filter-out $(KERNEL_DIR)/vit.hip,$(wildcard $(KERNEL_DIR)/*.hip))
@@ -33,9 +34,9 @@ CUDA_TESTS ?= test_kvfmt_gpu test_mv_gpu test_mv_f32_wide_gpu test_mm_gpu test_q
 	test_attn_gpu test_attn_dec16_gpu test_mg_attn_gpu test_fq4_gpu test_select_gpu test_argmax_gpu \
 	test_fuse_gpu test_copy_gpu test_gated_mean_gpu test_wait_gpu test_q4x_attn_gpu test_q4x_deltanet_gpu \
 	test_q4x_conv_sum_gpu test_q4x_qsa_gpu test_lsa_gpu test_mm_fp4_gpu test_lfm3_rope_gpu test_w4a4_gpu \
-	test_m5_ops_gpu test_m5_dsa_gpu test_bands_gpu test_m5_head_gpu test_m5_fuse_gpu \
+	test_m5_ops_gpu test_m5_dsa_gpu test_bands_gpu test_m5_head_gpu test_m5_head_mm_gpu test_m5_fuse_gpu test_m5_down_gpu test_m5_down_mm_gpu \
 	test_ledger_discrete_gpu test_gpu_info_cuda_gpu test_ds4_stage_ring_gpu \
-	test_q4x_ctrl_gpu test_q4x_dflash_ops_gpu test_mgpu_pipe_gpu test_adapter_gpu test_adapter_all_families_gpu test_hy4_safety_gpu test_hy4_f16_gpu
+	test_q4x_ctrl_gpu test_q4x_dflash_ops_gpu test_mgpu_pipe_gpu test_adapter_gpu test_adapter_all_families_gpu test_hy4_safety_gpu test_hy4_f16_gpu test_hy4_cpu_q4_128_gpu
 CUDA_TEST_BINS := $(patsubst %,$(BIN_DIR)/cuda/%,$(CUDA_TESTS))
 CUDA_SERVE := $(BIN_DIR)/cuda/osmos-serve
 CUDA_CALIBRATE := $(BIN_DIR)/cuda/calibrate_dense
@@ -59,7 +60,10 @@ $(CUDA_LIB): $(CUDA_HOST_OBJS) $(CUDA_KERNEL_OBJS) | $(LIB_DIR)
 	rm -f $@
 	$(AR) $(ARFLAGS) $@ $^
 
+$(CUDA_OBJ)/hy4/cuda_hy4_cpu_q4_128.o: CFLAGS += -ffp-contract=off
+
 $(BIN_DIR)/cuda/test_ds4_stage_ring_gpu: CUDA_GPUFLAGS += -Isrc/ds4
+$(BIN_DIR)/cuda/test_hy4_cpu_q4_128_gpu: CUDA_GPUFLAGS += -Isrc/hy4
 
 $(BIN_DIR)/cuda/%: $(TEST_DIR)/gpu/%.hip $(LIB) $(CUDA_LIB) $(CUDA_VIEW)/.made
 	@mkdir -p $(dir $@) $(CUDA_OBJ)/tests/gpu

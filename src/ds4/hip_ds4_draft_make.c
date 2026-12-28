@@ -214,6 +214,21 @@ static bool scratch(Drafter *d)
   for (uint32_t i = 0; i < DRAFTER_LANES; i++)
     if (hipEventCreateWithFlags(&d->tap_ev[i], hipEventDisableTiming) != hipSuccess)
       return false;
+#ifndef __HIP_PLATFORM_AMD__
+  if (hipStreamCreateWithFlags(&d->g_st, hipStreamNonBlocking) != hipSuccess ||
+      hipEventCreateWithFlags(&d->g_in_ev, hipEventDisableTiming) != hipSuccess ||
+      hipEventCreateWithFlags(&d->g_out_ev, hipEventDisableTiming) != hipSuccess)
+  {
+    (void)hipGetLastError();
+    if (d->g_in_ev)
+      (void)hipEventDestroy(d->g_in_ev), d->g_in_ev = NULL;
+    if (d->g_out_ev)
+      (void)hipEventDestroy(d->g_out_ev), d->g_out_ev = NULL;
+    if (d->g_st)
+      (void)hipStreamDestroy(d->g_st), d->g_st = NULL;
+    d->g_disabled = true;
+  }
+#endif
   int32_t sel[DRAFTER_BLOCK * DRAFTER_BLOCK] = {0}, n_sel[DRAFTER_BLOCK], pair[DRAFTER_LANE_PAIRS];
   float pre0[DRAFTER_ROWS * OPS_MAX_HC] = {0};
   for (uint32_t t = 0; t < B; t++)
@@ -428,6 +443,17 @@ void fwd_drafter_destroy(Drafter *d)
     return;
   /* B12: drain any async widen()/copy kernels before freeing device/resident memory */
   (void)hipDeviceSynchronize();
+#ifndef __HIP_PLATFORM_AMD__
+  for (uint32_t i = 0; i < DRAFTER_GRAPH_SLOTS; i++)
+    if (d->g_cache[i].exec)
+      (void)hipGraphExecDestroy(d->g_cache[i].exec), d->g_cache[i].exec = NULL;
+  if (d->g_in_ev)
+    (void)hipEventDestroy(d->g_in_ev), d->g_in_ev = NULL;
+  if (d->g_out_ev)
+    (void)hipEventDestroy(d->g_out_ev), d->g_out_ev = NULL;
+  if (d->g_st)
+    (void)hipStreamDestroy(d->g_st), d->g_st = NULL;
+#endif
   for (uint32_t i = 0; i < DRAFTER_LANES; i++)
     if (d->tap_ev[i])
       (void)hipEventDestroy(d->tap_ev[i]), d->tap_ev[i] = NULL;

@@ -42,20 +42,19 @@ __device__ inline __attribute__((always_inline)) void wide_norm_f4(
   const float4* g2v = (const float4*) g2;
   float4* o1v = (float4*) (out1 ? out1 + (uint64_t) t * D : nullptr);
   float4* o2v = (float4*) (out2 ? out2 + (uint64_t) t * D : nullptr);
-  const bool cached = D4 <= RegVecs * kThreads;
+  const bool cached = !(osmos_cuda && HasR2 && FixedS == 0u && RegVecs >= 4u) && (D4 <= RegVecs * kThreads);
   float ss1 = 0.0f, ss2 = 0.0f;
   if (cached) {
+    constexpr bool kPreloadG = osmos_cuda && DoWrite && !HasR2 && RegVecs <= 3u;
     float4 reg1[RegVecs];
     float4 reg2[HasR2 ? RegVecs : 1];
-    float4 g1r[(osmos_cuda && DoWrite) ? RegVecs : 1];
-    float4 g2r[(osmos_cuda && DoWrite && HasR2) ? RegVecs : 1];
+    float4 g1r[kPreloadG ? RegVecs : 1];
 #pragma unroll
     for (uint32_t j = 0; j < RegVecs; j++) {
       const uint32_t d4 = tid + j * kThreads;
       if (d4 < D4) {
-        if constexpr (osmos_cuda && DoWrite) {
+        if constexpr (kPreloadG) {
           g1r[j] = __ldg(g1v + d4);
-          if constexpr (HasR2) g2r[j] = __ldg(g2v + d4);
         }
         float4 upd = {};
         if constexpr (DoWrite) {
@@ -126,14 +125,22 @@ __device__ inline __attribute__((always_inline)) void wide_norm_f4(
       const uint32_t d4 = tid + j * kThreads;
       if (d4 < D4) {
         const float4 m1 = reg1[j];
-        const float4 gg1 = (osmos_cuda && DoWrite) ? g1r[j] : g1v[d4];
+#if defined(__CUDACC__)
+        const float4 gg1 = kPreloadG ? g1r[j] : __ldg(g1v + d4);
+#else
+        const float4 gg1 = g1v[d4];
+#endif
         const float4 y1 =
             make_float4(m1.x * inv1 * gg1.x, m1.y * inv1 * gg1.y, m1.z * inv1 * gg1.z, m1.w * inv1 * gg1.w);
         if (o1v) o1v[d4] = y1;
         if (side1.x16) mm::x16_put4((_Float16*) side1.x16, side1.row0 + t, d4 * 4u, side1.cols, y1, side1.overflow);
         if constexpr (HasR2) {
           const float4 m2 = reg2[j];
-          const float4 gg2 = (osmos_cuda && DoWrite) ? g2r[j] : g2v[d4];
+#if defined(__CUDACC__)
+          const float4 gg2 = __ldg(g2v + d4);
+#else
+          const float4 gg2 = g2v[d4];
+#endif
           const float4 y2 =
               make_float4(m2.x * inv2 * gg2.x, m2.y * inv2 * gg2.y, m2.z * inv2 * gg2.z, m2.w * inv2 * gg2.w);
           if (o2v) o2v[d4] = y2;

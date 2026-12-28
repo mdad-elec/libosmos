@@ -19,8 +19,15 @@ bool m5_head_make(M5Forward *f, uint64_t budget, char *err)
   const GgufTensor *t = f->w->output;
   const uint32_t D = (uint32_t)f->w->geo.n_embd, V = (uint32_t)f->w->geo.n_vocab;
   const uint32_t ty = m5_type(f, t);
+#ifdef __HIP_PLATFORM_AMD__
   if (f->n_stages != 1u || !f->whole || !m5_merges(f) || !f->graphs_off || !m5_head_shape(ty, V, D))
     return true;
+#else
+  /* On discrete CUDA GPUs, Q4_0 screening wins on BF16 heads (~1.3 GiB); Q8_0 heads run faster inside a single
+     batched mv_strided call without per-slot rescoring or +450 MiB VRAM overhead. */
+  if (!f->is_primary || !f->whole || ty != QTYPE_BF16 || !m5_head_shape(ty, V, D))
+    return true;
+#endif
   const uint64_t q4 = (uint64_t)V * (D / QTYPE_Q4_0_VALUES) * QTYPE_Q4_0_BYTES, bounds = m5_head_bound_bytes(V, D);
   const uint64_t scratch = m5_head_scratch(M5_HEAD_MAX_ROWS), built = f->fixed_bytes + f->pinned_bytes;
   const bool shared = f->mtp_bands && f->mtp_head && f->mtp_head_type == QTYPE_Q4_0; /* gpu_q4_rows of the same rows */
@@ -37,6 +44,14 @@ bool m5_head_make(M5Forward *f, uint64_t budget, char *err)
   const uint64_t need = (shared ? 0u : q4) + (tmp_b > slab_b ? tmp_b : slab_b);
   if (built + need > budget)
     return true; /* the experts' memory first: the full head needs no copy */
+#ifndef __HIP_PLATFORM_AMD__
+  {
+    const uint32_t nl = f->lanes ? f->lanes : 1u;
+    const uint64_t vres = (uint64_t)nl * m5_seq_vram_bytes(f) + (256ull << 20);
+    if (ledger_vram_left(f->ledger) < need + vres)
+      return true; /* keep discrete VRAM headroom for sequences & MTP */
+  }
+#endif
 
   void *q4_own = NULL, *slab = NULL;
   void *q4_use = shared ? f->mtp_head : NULL;
@@ -149,7 +164,11 @@ bool m5_head_picks(M5Forward *f, uint32_t slot, const float **y, const uint8_t *
     return true; /* the step scored it */
   if (h->have[slot] == HEAD_NONE)
     return m5_head_need(f, slot, 1, INFINITY);
+#ifndef __HIP_PLATFORM_AMD__
+  if (h->best && h->have[slot] >= 0.0f && !isinf(h->have[slot]))
+#else
   if (h->have[slot] >= 0.0f && !isinf(h->have[slot]))
+#endif
     *y = NULL, *best = h->best + slot * (V / BANDS_IDS) + f->mtp_prefix / BANDS_IDS;
   return true;
 }

@@ -42,7 +42,13 @@ constexpr int kHeadDimAlign = 256;  // public contract invariant across backends
 // dims, 4 x 4 a thread - for blocks enough to fill the GPU (the large ones gave one token ~5 blocks of scores, 2 of
 // values); a tile changes no sum's order: the same bits. all 64 heads: a block decodes its keys once for all heads
 // (kvload.h). scores' keys 8 a block: more blocks for a token's few keys
+#if defined(__CUDACC__)
+constexpr int kSmallHeads = 64, kSmallR = 4, kSmallC = 4, kSmallKeys = 8, kSmallDims = 16;
+constexpr int kSmThreadsSmall = 32;  // 1 warp per (token, head) -> 64 CTAs/token on 170-SM Blackwell
+#else
 constexpr int kSmallHeads = 64, kSmallR = 4, kSmallC = 4, kSmallKeys = 8, kSmallDims = 64;
+constexpr int kSmThreadsSmall = 256;
+#endif
 constexpr uint32_t kSmallTok = 16;
 constexpr int kSmThreads = 256;  // the softmax's: a wave a (token, head)
 
@@ -201,9 +207,10 @@ __global__ __launch_bounds__((HT / SR) * (SK / SC)) void scores_kernel(Keys K, c
 
 // a row's softmax with the head's sink, a wave a (token, head): p = exp(s - m) in place, den[t][h] its sum + the
 // sink's - lane-strided then a fixed tree (the max exact whatever the order)
+template <int SmT = kSmThreads>
 __device__ inline void softmax_body(Keys K, uint32_t t, const float* __restrict__ sink, uint32_t heads,
                                     float* __restrict__ st, float* __restrict__ dent) {
-  const uint32_t h = blockIdx.x * (kSmThreads / kWave) + threadIdx.x / kWave;
+  const uint32_t h = blockIdx.x * (SmT / kWave) + threadIdx.x / kWave;
   const uint32_t lane = threadIdx.x % kWave;
   if (h >= heads) return;
   uint32_t nw;
@@ -220,10 +227,11 @@ __device__ inline void softmax_body(Keys K, uint32_t t, const float* __restrict_
   if (lane == 0) dent[h] = sum + (neg_inf ? 0.0f : expf(sk - m));
 }
 
-__global__ __launch_bounds__(kSmThreads) void softmax_kernel(Keys K, const float* __restrict__ sink, uint32_t heads,
-                                                            float* __restrict__ s, float* __restrict__ den) {
+template <int SmT = kSmThreads>
+__global__ __launch_bounds__(SmT) void softmax_kernel(Keys K, const float* __restrict__ sink, uint32_t heads,
+                                                      float* __restrict__ s, float* __restrict__ den) {
   const uint32_t t = blockIdx.y;
-  softmax_body(K, t, sink, heads, s + (uint64_t) t * heads * K.stride, den + (uint64_t) t * heads);
+  softmax_body<SmT>(K, t, sink, heads, s + (uint64_t) t * heads * K.stride, den + (uint64_t) t * heads);
 }
 
 // o[t][h][d] = (sum over the keys in order of p[t][h][k] key_k[d]) / den[t][h]: a block a token's 64 heads x VD
@@ -317,8 +325,9 @@ bool launch(const Keys& K, const float* q, const float* sink, float scale, uint3
         <<<dim3((keys + kSmallKeys - 1) / kSmallKeys, heads / kSmallHeads, n_tok), ST, 0, ss>>>(K, q, scale, heads,
                                                                                                 scores);
     if (!ok()) return false;
-    softmax_kernel<<<dim3((heads + kSmThreads / kWave - 1) / (kSmThreads / kWave), n_tok), kSmThreads, 0, ss>>>(
-        K, sink, heads, scores, den);
+    softmax_kernel<kSmThreadsSmall>
+        <<<dim3((heads + kSmThreadsSmall / kWave - 1) / (kSmThreadsSmall / kWave), n_tok), kSmThreadsSmall, 0, ss>>>(
+            K, sink, heads, scores, den);
     if (!ok()) return false;
     values_kernel<kSmallHeads, kSmallR, kSmallC, kSmallDims, F>
         <<<dim3(head_dim / kSmallDims, heads / kSmallHeads, n_tok), VT, 0, ss>>>(K, scores, den, heads, o);
@@ -395,14 +404,14 @@ __global__ __launch_bounds__((HT / SR) * (SK / SC)) void scores_many_kernel(
                                  s + (uint64_t) ti * heads * stride);
 }
 
-template <uint32_t N>
-__global__ __launch_bounds__(kSmThreads) void softmax_many_kernel(
+template <uint32_t N, int SmT = kSmThreadsSmall>
+__global__ __launch_bounds__(SmT) void softmax_many_kernel(
     Ds4Batch<N> b, uint32_t slots, uint32_t window, uint32_t hd, uint32_t stride, const float* __restrict__ sink,
     uint32_t heads, float* __restrict__ s, float* __restrict__ den) {
   const uint32_t ti = blockIdx.y;
   const Ds4Tok& tk = b.t[ti];
-  softmax_body(keys_for(tk, slots, window, hd, stride, 0), 0, sink, heads, s + (uint64_t) ti * heads * stride,
-               den + (uint64_t) ti * heads);
+  softmax_body<SmT>(keys_for(tk, slots, window, hd, stride, 0), 0, sink, heads, s + (uint64_t) ti * heads * stride,
+                    den + (uint64_t) ti * heads);
 }
 
 template <int HT, int VR, int VC, int VD, bool F, uint32_t N>
@@ -429,8 +438,9 @@ inline bool launch_many(const Ds4Tok* toks, uint32_t nt, const AttnCoreDesc& d, 
       <<<dim3((keys + kSmallKeys - 1) / kSmallKeys, d.heads / kSmallHeads, nt), ST, 0, ss>>>(
           b, d.slots, d.window, d.dk, stride, ckv_page_shift, d.scaling, d.heads, scores);
   if (!ok()) return false;
-  softmax_many_kernel<N><<<dim3((d.heads + kSmThreads / kWave - 1) / (kSmThreads / kWave), nt), kSmThreads, 0, ss>>>(
-      b, d.slots, d.window, d.dk, stride, sink, d.heads, scores, den);
+  softmax_many_kernel<N, kSmThreadsSmall>
+      <<<dim3((d.heads + kSmThreadsSmall / kWave - 1) / (kSmThreadsSmall / kWave), nt), kSmThreadsSmall, 0, ss>>>(
+          b, d.slots, d.window, d.dk, stride, sink, d.heads, scores, den);
   if (!ok()) return false;
   values_many_kernel<kSmallHeads, kSmallR, kSmallC, kSmallDims, F, N>
       <<<dim3(d.dk / kSmallDims, d.heads / kSmallHeads, nt), VT, 0, ss>>>(

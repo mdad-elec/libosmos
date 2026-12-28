@@ -47,20 +47,56 @@ __global__ __launch_bounds__(kConvThreads) void gdp_conv_silu_kernel(const uint3
   float* st_base = conv_states[s];
 
   float w[kMaxConv];
+#if defined(__CUDACC__)
+#pragma unroll
+  for (uint32_t j = 0; j < kMaxConv; j++) w[j] = j < k_conv ? conv_w[(uint64_t) c * k_conv + j] : 0.0f;
+#else
   for (uint32_t j = 0; j < k_conv; j++) w[j] = conv_w[(uint64_t) c * k_conv + j];
+#endif
 
   float win[kMaxConv];
   if (pos0 >= 0) {
     const uint32_t slot0 = (uint32_t) pos0 % n_slots;
     const float* prev = st_base + ((uint64_t) slot0 * d_conv + c) * km1;
+#if defined(__CUDACC__)
+#pragma unroll
+    for (uint32_t j = 0; j < kMaxConv; j++) win[j] = j < km1 ? prev[j] : 0.0f;
+#else
     for (uint32_t j = 0; j < km1; j++) win[j] = prev[j];
+#endif
   } else {
+#if defined(__CUDACC__)
+#pragma unroll
+    for (uint32_t j = 0; j < kMaxConv; j++) win[j] = 0.0f;
+#else
     for (uint32_t j = 0; j < km1; j++) win[j] = 0.0f;
+#endif
   }
 
   const uint32_t save_from = len > n_slots ? (len - n_slots) : 0u;
   for (uint32_t t = 0; t < len; t++) {
     const float cur = qkv_in[(uint64_t) (off + t) * d_conv + c];
+#if defined(__CUDACC__)
+#pragma unroll
+    for (uint32_t j = 0; j < kMaxConv; j++)
+      if (j == km1) win[j] = cur;
+    float acc = 0.0f;
+#pragma unroll
+    for (uint32_t j = 0; j < kMaxConv; j++)
+      if (j < k_conv) acc = fmaf(win[j], w[j], acc);
+    qkv_out[(uint64_t) (off + t) * d_conv + c] = silu(acc);
+#pragma unroll
+    for (uint32_t j = 0; j + 1u < kMaxConv; j++)
+      if (j < km1) win[j] = win[j + 1u];
+    if (t >= save_from) {
+      const uint32_t pos = (uint32_t) (pos0 + 1 + (int32_t) t);
+      const uint32_t slot = pos % n_slots;
+      float* dst = st_base + ((uint64_t) slot * d_conv + c) * km1;
+#pragma unroll
+      for (uint32_t j = 0; j + 1u < kMaxConv; j++)
+        if (j < km1) dst[j] = win[j];
+    }
+#else
     win[km1] = cur;
     float acc = 0.0f;
     for (uint32_t j = 0; j < k_conv; j++) acc = fmaf(win[j], w[j], acc);
@@ -72,6 +108,7 @@ __global__ __launch_bounds__(kConvThreads) void gdp_conv_silu_kernel(const uint3
       float* dst = st_base + ((uint64_t) slot * d_conv + c) * km1;
       for (uint32_t j = 0; j < km1; j++) dst[j] = win[j];
     }
+#endif
   }
 }
 
@@ -147,11 +184,25 @@ __global__ __launch_bounds__(kConvThreads) void gdp_conv_silu_chunk_kernel(
       qkv_out[(uint64_t) (off + t) * d_conv + c] = silu(acc);
       win[0] = win[1], win[1] = win[2], win[2] = cur;
     } else {
+#if defined(__CUDACC__)
+#pragma unroll
+      for (uint32_t j = 0; j < kArr; j++)
+        if (j == km1) win[j] = cur;
+      float acc = 0.0f;
+#pragma unroll
+      for (uint32_t j = 0; j < kArr; j++)
+        if (j < k_conv) acc = fmaf(win[j], w[j], acc);
+      qkv_out[(uint64_t) (off + t) * d_conv + c] = silu(acc);
+#pragma unroll
+      for (uint32_t j = 0; j + 1u < kArr; j++)
+        if (j < km1) win[j] = win[j + 1u];
+#else
       win[km1] = cur;
       float acc = 0.0f;
       for (uint32_t j = 0; j < k_conv; j++) acc = fmaf(win[j], w[j], acc);
       qkv_out[(uint64_t) (off + t) * d_conv + c] = silu(acc);
       for (uint32_t j = 0; j < km1; j++) win[j] = win[j + 1u];
+#endif
     }
   }
 }

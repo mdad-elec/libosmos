@@ -213,8 +213,37 @@ bool q4x_attention(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, uint32_t
   }
   else
   {
-    ok = ok && q4x_mat(f, L->q, 2 * q, D, b->mixed, D, n, b->qf, 2 * q, ready) &&
-         q4x_mat2(f, L->k, kv, b->kr, kv, L->v, kv, b->vr, kv, D, b->mixed, D, n, ready);
+    ok = ok && q4x_mat(f, L->q, 2 * q, D, b->mixed, D, n, b->qf, 2 * q, ready);
+    if (ok && ready && n <= MM_BATCH_TOKENS && TY(L->k) == TY(L->v) && q4x_mm_takes(f, L->k, kv, D, D, kv) &&
+        q4x_mm_takes(f, L->v, kv, D, D, kv))
+    {
+      MmPart parts[4] = {
+          {q4x_dev(f, L->k), kv, b->x16, b->kr, kv},
+          {q4x_dev(f, L->v), kv, b->x16, b->vr, kv},
+      };
+      uint32_t np = 2;
+      if (!side_ix && TY(L->ix_k) == TY(L->k) && q4x_mm_takes(f, L->ix_k, Q4X_IX_DIM, D, D, Q4X_IX_DIM))
+      {
+        parts[np++] = (MmPart){q4x_dev(f, L->ix_k), Q4X_IX_DIM, b->x16, b->ikr, Q4X_IX_DIM};
+        ixk_batched = true;
+      }
+      if (!side_ix && any_sparse && !split_dense && TY(L->ix_q) == TY(L->k) &&
+          q4x_mm_takes(f, L->ix_q, ixq, D, D, ixq))
+      {
+        parts[np++] = (MmPart){q4x_dev(f, L->ix_q), ixq, b->x16, b->iqr, ixq};
+        ixq_batched = true;
+      }
+      ok = mm_batch(TY(L->k), D, parts, np, n, f->s0);
+    }
+    else
+      ok = ok && q4x_mat2(f, L->k, kv, b->kr, kv, L->v, kv, b->vr, kv, D, b->mixed, D, n, ready);
+  }
+  if (ok && !side_ix && !ixk_batched && any_sparse && !split_dense && !ixq_batched && pick_full &&
+      TY(L->ix_k) == TY(L->ix_q) && q4x_mm_takes(f, L->ix_k, Q4X_IX_DIM, D, D, Q4X_IX_DIM) &&
+      q4x_mm_takes(f, L->ix_q, ixq, D, D, ixq))
+  {
+    ok = q4x_mat2(f, L->ix_k, Q4X_IX_DIM, b->ikr, Q4X_IX_DIM, L->ix_q, ixq, b->iqr, ixq, D, b->mixed, D, n, ready);
+    ixk_batched = ixq_batched = true;
   }
   ok = ok && q4x_lora(f, Q4X_SITE_ATTN_Q, b->mixed, D, n, b->qf, 2 * q) &&
        q4x_lora(f, Q4X_SITE_ATTN_K, b->mixed, D, n, b->kr, kv) &&

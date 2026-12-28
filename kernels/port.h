@@ -276,23 +276,37 @@ __device__ inline osmos_i8 osmos_wmma_i4(osmos_i2 a, osmos_i2 b, osmos_i8 c) {
 
 // RDNA's tile, lane for lane: lane l's D[j] = C[j] + sum_k A[2j + l/16][k] B[k][l % 16], k ascending, each product
 // fused. A's row m lives in lane m; B's column l % 16 in lane l itself (lanes 16 .. 31 repeat 0 .. 15)
-__device__ inline osmos_f8 osmos_wmma_f16(osmos_h16 a, osmos_h16 b, osmos_f8 c) {
+__device__ __attribute__((always_inline)) inline osmos_f8 osmos_wmma_f16(osmos_h16 a, osmos_h16 b, osmos_f8 c) {
   const int lane = threadIdx.x & 31, half = lane >> 4;
   typedef _Float16 h2 __attribute__((ext_vector_type(2)));
-  uint32_t aw[8];
-  for (int w = 0; w < 8; w++) aw[w] = __builtin_bit_cast(uint32_t, h2{a[2 * w], a[2 * w + 1]});
-  osmos_f8 d = c;
+  uint32_t aw[8], bw[8];
+#pragma unroll
+  for (int w = 0; w < 8; w++) {
+    aw[w] = __builtin_bit_cast(uint32_t, h2{a[2 * w], a[2 * w + 1]});
+    bw[w] = __builtin_bit_cast(uint32_t, h2{b[2 * w], b[2 * w + 1]});
+  }
+  float d0 = c[0], d1 = c[1], d2 = c[2], d3 = c[3], d4 = c[4], d5 = c[5], d6 = c[6], d7 = c[7];
+#pragma clang loop unroll(disable)
   for (int j = 0; j < 8; j++) {
     const int m = 2 * j + half;
-    float acc = d[j];
+    float acc = j == 0 ? d0 : j == 1 ? d1 : j == 2 ? d2 : j == 3 ? d3 : j == 4 ? d4 : j == 5 ? d5 : j == 6 ? d6 : d7;
+#pragma unroll
     for (int w = 0; w < 8; w++) {
       const h2 x = __builtin_bit_cast(h2, __shfl_sync(0xFFFFFFFFu, aw[w], m));
-      acc = __fmaf_rn((float) x[0], (float) b[2 * w], acc);
-      acc = __fmaf_rn((float) x[1], (float) b[2 * w + 1], acc);
+      const h2 y = __builtin_bit_cast(h2, bw[w]);
+      acc = __fmaf_rn((float) x[0], (float) y[0], acc);
+      acc = __fmaf_rn((float) x[1], (float) y[1], acc);
     }
-    d[j] = acc;
+    if (j == 0) d0 = acc;
+    else if (j == 1) d1 = acc;
+    else if (j == 2) d2 = acc;
+    else if (j == 3) d3 = acc;
+    else if (j == 4) d4 = acc;
+    else if (j == 5) d5 = acc;
+    else if (j == 6) d6 = acc;
+    else d7 = acc;
   }
-  return d;
+  return osmos_f8{d0, d1, d2, d3, d4, d5, d6, d7};
 }
 
 // the tile in mma.sync's fragments (m16n8k16, row.col, f16 -> f32), two n8 halves a 16 x 16: lane l, g = l / 4,

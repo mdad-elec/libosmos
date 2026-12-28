@@ -3,6 +3,7 @@
 #include <math.h>
 #include <string.h>
 
+#include "osmos/mem/host_slots.h"
 #include "osmos/mem/membrane.h"
 #include "osmos/mem/moe_stage.h"
 #include "osmos/model/moe_route.h"
@@ -21,10 +22,12 @@
 /* an expert tensor over the tables' runs, a launch each (mm_group: a part's slab decoded once for its 16 << r tokens) */
 static bool experts(const GgufTensor *t, const void **ptr, const int32_t *cnt, const Q4xBuf *b,
                     const Q4xExpertBounds *bd, uint32_t n, uint32_t rows, uint32_t cols, const uint32_t *xo, float *y,
-                    const uint32_t *yo, void *stream)
+                    const uint32_t *yo, bool vram_exp, void *stream)
 {
-  return mm_group_tile_runs(TY(t), ptr, cnt, bd->first, bd->count, Q4X_TILE_RUNS, n, rows, cols, b->xe16, xo, y, yo,
-                            stream);
+  return vram_exp ? mm_group_tile_runs_vram(TY(t), ptr, cnt, bd->first, bd->count, Q4X_TILE_RUNS, n, rows, cols,
+                                            b->xe16, xo, y, yo, stream)
+                  : mm_group_tile_runs(TY(t), ptr, cnt, bd->first, bd->count, Q4X_TILE_RUNS, n, rows, cols, b->xe16, xo,
+                                       y, yo, stream);
 }
 
 /* a streamed layer's tables on the host, q4x_expert_tiles' layout (its bounds' runs: an entry a part of at most 128
@@ -251,7 +254,7 @@ bool q4x_moe(Q4xForward *f, const Q4xLayer *L, uint32_t n, char err[OSMOS_ERR])
                      .x = b->mixed, .x_rows = n, .xq = b->q_x, .xqd = b->q_xd, .lim = INFINITY, .ga = b->ga,
                      .up = b->up, .h = b->ga, .h_rows = e, .hq = b->q_h, .hqd = b->q_hd, .y = b->y};
     const int32_t *sidx = b->q_sidx;
-    const bool fused_rt = tab && E <= 256 && k <= 32 && e <= 1024 && chunk <= ROUTE_MAX_CHUNK;
+    const bool fused_rt = tab && E <= 512 && k <= 32 && e <= 1024 && chunk <= ROUTE_MAX_CHUNK;
     if (fused_rt)
       q8n.x = NULL; /* b->mixed quantized in parallel with routing on idle CUs inside q4x_route_tok */
     const bool tables =
@@ -283,15 +286,20 @@ bool q4x_moe(Q4xForward *f, const Q4xLayer *L, uint32_t n, char err[OSMOS_ERR])
   const bool npu = npu_res > 0;
   const bool wait_sh = f->moe_side;
   f->moe_side = false;
+  const bool vram_exp = !streamed && !host_slots_bytes(f->ex.slots);
   const bool fused_gu = !npu && x16_fits && TY(t[0]) == TY(t[1]) && mm_group_swiglu_ok(TY(t[0]), ff, D);
   if (fused_gu)
   {
     const bool x16_ready = router_x16 || (n <= MM_MAX_TOKENS && (wait_sh || sh_x16_ready || q4x_mm_takes(f, L->router, E, D, D, E)));
     return (x16_ready || (n <= MM_MAX_TOKENS ? mm_x16(b->mixed, D, n, D, b->x16, b->overflow, f->s0)
                                              : mm_x16_whole(b->mixed, D, n, D, b->x16, b->overflow, f->s0))) &&
-           mm_group_tile_runs_swiglu(TY(t[0]), et.ptr[0], et.ptr[1], et.cnt, bd.first, bd.count, Q4X_TILE_RUNS, n, ff,
-                                     D, b->x16, et.xg, et.gidx, NULL, et.yg, INFINITY, b->xe16, b->overflow, f->s0) &&
-           experts(t[2], et.ptr[2], et.cnt, b, &bd, n, D, ff, et.xd, b->y, et.yd, f->s0) &&
+           (vram_exp ? mm_group_tile_runs_swiglu_vram(TY(t[0]), et.ptr[0], et.ptr[1], et.cnt, bd.first, bd.count,
+                                                      Q4X_TILE_RUNS, n, ff, D, b->x16, et.xg, et.gidx, NULL, et.yg,
+                                                      INFINITY, b->xe16, b->overflow, f->s0)
+                     : mm_group_tile_runs_swiglu(TY(t[0]), et.ptr[0], et.ptr[1], et.cnt, bd.first, bd.count,
+                                                 Q4X_TILE_RUNS, n, ff, D, b->x16, et.xg, et.gidx, NULL, et.yg, INFINITY,
+                                                 b->xe16, b->overflow, f->s0)) &&
+           experts(t[2], et.ptr[2], et.cnt, b, &bd, n, D, ff, et.xd, b->y, et.yd, vram_exp, f->s0) &&
            (!wait_sh || hipStreamWaitEvent(f->s0, f->e_out, 0) == hipSuccess) &&
            q4x_moe_sum(b->y, et.where, b->w, n, k, D, b->sh, b->sl, b->out, f->s0);
   }
@@ -311,7 +319,7 @@ bool q4x_moe(Q4xForward *f, const Q4xLayer *L, uint32_t n, char err[OSMOS_ERR])
          (!npu || q4x_npu_gate_up(f, L, D, ff, err)) &&
          q4x_swiglu_rows(b->ga, b->up, ff, et.hidx, bd.slots, b->xe16, b->overflow, f->s0) &&
          (!npu || q4x_npu_pack_down(f, ff)) &&
-         experts(t[2], et.ptr[2], et.cnt, b, &bd, n, D, ff, et.xd, b->y, et.yd, f->s0) &&
+         experts(t[2], et.ptr[2], et.cnt, b, &bd, n, D, ff, et.xd, b->y, et.yd, vram_exp, f->s0) &&
          (!npu || q4x_npu_down(f, L, D, ff, err)) &&
          (!wait_sh || hipStreamWaitEvent(f->s0, f->e_out, 0) == hipSuccess) && /* the shared expert's done */
          q4x_moe_sum(b->y, et.where, b->w, n, k, D, b->sh, b->sl, b->out, f->s0);
@@ -353,6 +361,17 @@ bool q4x_moe_shared(Q4xForward *f, const Q4xLayer *L, uint32_t n)
       f->sh_x16_ready = true;
     return ok;
   }
+  const bool sh_w4 = f->int4 && (!f->recur || !f->visit) && q4x_is_w4a4(f, L->sh_gate) &&
+                     q4x_is_w4a4(f, L->sh_up) && q4x_is_w4a4(f, L->sh_down);
+  /* When both shared and routed experts run W4A4 in a small side-stream step, quantize b.mixed once on s0 into
+     (w4_q, w4_sx) before e_in so both s2 (shared) and s0 (routed) read it read-only (-40 duplicate quants/tok). */
+  const bool share_w4_q = side_stream && sh_w4 && f->w4a4_experts && sh_layer >= 0;
+  if (share_w4_q)
+  {
+    const W4a4Act x_act = {b->w4_q, b->w4_sx, D, n};
+    if (!w4a4_quant_x(b->mixed, D, n, D, &x_act, f->s0))
+      return false;
+  }
   if (side_stream && (hipEventRecord(f->e_in, f->s0) != hipSuccess || hipStreamWaitEvent(f->s2, f->e_in, 0) != hipSuccess))
     return false;
   if (side_stream)
@@ -362,13 +381,13 @@ bool q4x_moe_shared(Q4xForward *f, const Q4xLayer *L, uint32_t n)
     f->st = f->s0;
     return false;
   }
-  if (f->int4 && (!f->recur || !f->visit) && q4x_is_w4a4(f, L->sh_gate) && q4x_is_w4a4(f, L->sh_up) &&
-      q4x_is_w4a4(f, L->sh_down))
+  if (sh_w4)
   {
-    const W4a4Act in_act = side_stream ? (W4a4Act){b->w4_sq, b->w4_ssx, D, n} : (W4a4Act){b->w4_q, b->w4_sx, D, n};
+    const W4a4Act in_act =
+        (side_stream && !share_w4_q) ? (W4a4Act){b->w4_sq, b->w4_ssx, D, n} : (W4a4Act){b->w4_q, b->w4_sx, D, n};
     const W4a4Act mid_act =
         side_stream ? (W4a4Act){b->w4_shq, b->w4_shsx, sff, n} : (W4a4Act){b->w4_hq, b->w4_hsx, sff, n};
-    const bool ok = w4a4_quant_x(b->mixed, D, n, D, &in_act, f->st) &&
+    const bool ok = (share_w4_q || w4a4_quant_x(b->mixed, D, n, D, &in_act, f->st)) &&
                     w4a4_gate_up_swiglu(q4x_dev(f, L->sh_gate), q4x_dev(f, L->sh_up), sff, D, &in_act, n, &mid_act,
                                         f->st) &&
                     w4a4_mat(q4x_dev(f, L->sh_down), D, sff, &mid_act, n, b->sh, D, f->st) &&
@@ -380,9 +399,30 @@ bool q4x_moe_shared(Q4xForward *f, const Q4xLayer *L, uint32_t n)
       if (hipEventRecord(f->e_out, f->s2) != hipSuccess)
         return false;
       f->moe_side = true;
+      if (share_w4_q)
+        f->sh_w4_ready = true;
     }
     else if (ok && !side_stream && !f->sub_step)
       f->sh_w4_ready = true;
+    return ok;
+  }
+  /* Verify-sized (n = 17..64) shared expert on s2: fuse sh_gate + sh_up + SwiGLU directly from read-only b.x16 into
+     b.x16b (sized to MM_SILU_MAX_TOKENS * max(sff, hc_rank)), skipping F32 b.shg/b.shu round-trips & q4x_swiglu. */
+  if (side_stream && n > MM_TILE && sh_down_mm && (!f->recur || !f->visit) && shg_ty == shu_ty &&
+      q4x_mm_takes(f, L->sh_gate, sff, D, D, sff) && mm_swiglu_x16_ok(shg_ty, sff, D))
+  {
+    const bool ok = mm_tokens_swiglu_x16(shg_ty, q4x_dev(f, L->sh_gate), q4x_dev(f, L->sh_up), sff, D, b->x16, n,
+                                         INFINITY, b->x16b, b->overflow, f->st) &&
+                    mm_run(shd_ty, q4x_dev(f, L->sh_down), D, sff, b->x16b, n, b->sh, D, f->st) &&
+                    (!sh_ad || osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_FFN, sh_layer, b->sh, n, D, f->st)) &&
+                    q4x_mat(f, L->sh_gate_inp, 1, D, b->mixed, D, n, b->sl, 1, false);
+    f->st = f->s0;
+    if (ok)
+    {
+      if (hipEventRecord(f->e_out, f->s2) != hipSuccess)
+        return false;
+      f->moe_side = true;
+    }
     return ok;
   }
   const Q4xX16 side_b = {b->x16b, b->overflow, sff, 0};
@@ -460,6 +500,15 @@ bool q4x_ple(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, uint32_t n)
          osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_ENGRAM, l, b->val, n, D, f->s0) &&
          q4x_ple_gate_norm(b->key, b->h, b->val, q4x_fv(f, L->ple_norm_key), q4x_fv(f, L->ple_norm_query),
                            q4x_fv(f, L->ple_norm_conv), n, hc, D, g->rms_eps, NULL, b->gated, b->nrm, f->s0);
+  if (f->gs && f->dev_ctrl)
+  {
+    const Q4xConvCtrl cc = {b->nrm, b->conv, f->dev_ctrl->ple_hist, f->dev_ctrl->off, f->dev_ctrl->len,
+                            f->dev_ctrl->cur, runs, f->gs->max_len};
+    return ok &&
+           q4x_conv_ctrl(&cc, hd, (uint32_t)g->ple_conv, (uint32_t)g->ple_ngram,
+                         f->ple_conv_f32 ? f->ple_conv_f32 : q4x_fv(f, L->ple_conv), Q4X_SLOTS, f->s0) &&
+           q4x_add2(b->h, b->gated, b->conv, (uint64_t)n * hd, f->s0);
+  }
   Q4xConvRun cr[Q4X_MAX_RUNS];
   for (uint32_t i = 0; i < runs; i++) /* a sequence's conv history over its own tokens */
   {

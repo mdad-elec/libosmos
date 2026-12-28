@@ -190,10 +190,10 @@ bool w4a4_route_scored_quant(const float *logits, const float *bias, uint32_t n_
                              const W4a4Act *x_act, void *stream);
 
 /* Fused q4x_route (softmax top-K with kSumFloor renorm) + w4a4_route + optional w4a4_quant_x in one launch (0-ULP
-   identical to the 3 calls). Covers n_exp <= W4A4_ROUTE_SOFTMAX_MAX_EXPERTS (256) and k <= 32.
+   identical to the 3 calls). Covers n_exp <= W4A4_ROUTE_SOFTMAX_MAX_EXPERTS (512) and k <= 32.
    wtok_out is required (written in pick order for q4x_moe_sum); idx_out may be NULL when n_tok * k <= 1024;
    when x != NULL, quantizes [n_tok, cols] into x_act on parallel CTAs in the same launch. */
-#define W4A4_ROUTE_SOFTMAX_MAX_EXPERTS 256u
+#define W4A4_ROUTE_SOFTMAX_MAX_EXPERTS 512u
 #define W4A4_ROUTE_SOFTMAX_MAX_K 32u
 bool w4a4_route_softmax_quant(const float *logits, uint32_t n_tok, uint32_t k, uint32_t n_exp, uint32_t chunk,
                               const void *const *tab, int32_t *idx_out, float *wtok_out, int32_t *gidx, int32_t *sidx,

@@ -259,6 +259,33 @@ static void test_staged_parity(OsmosLedger* L, uint32_t qtype, const char* name)
   CHECK(diffs == 0);
   std::printf("  %s Ds4StageRing 5-slab double-buffered parity (P=%u): 0-ULP exact (0/%zu diffs)\n", name, P, ref_b.size());
 
+#ifndef __HIP_PLATFORM_AMD__
+  if (mm_group_swiglu_ok(qtype, FF, D)) {
+    const uint32_t p16 = (P + MM_TILE - 1u) / MM_TILE * MM_TILE;
+    void* d_x16 = nullptr;
+    CHECK(hipMalloc(&d_x16, (size_t) p16 * D * 2) == hipSuccess);
+    CHECK(mm_x16_whole(d_xf, D, P, D, d_x16, d_ovf, nullptr));
+    CHECK(hipMemset(d_ye_got, 0xFF, (size_t) P * D * 4) == hipSuccess);
+    Ds4StageJob fjob = job;
+    fjob.x16 = d_x16;
+    uint32_t fslot = 0;
+    for (uint32_t b0 = 0; b0 < NE; b0 += 2) {
+      uint32_t idx[2] = {b0, b0 + 1};
+      const void *bg[2] = {hg[b0], hg[b0 + 1]}, *bu[2] = {hu[b0], hu[b0 + 1]}, *bd[2] = {hd[b0], hd[b0 + 1]};
+      CHECK(ds4_stage_ring_run(&r, &fjob, idx, bg, bu, bd, 2, true, &fslot, err));
+    }
+    CHECK(hipDeviceSynchronize() == hipSuccess);
+    CHECK(hipMemcpy(got_b.data(), d_ye_got, got_b.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
+    size_t fdiffs = 0;
+    for (size_t i = 0; i < ref_b.size(); i++)
+      if (ref_b[i] != got_b[i]) fdiffs++;
+    CHECK(fdiffs == 0);
+    CHECK(hipFree(d_x16) == hipSuccess);
+    std::printf("  %s Ds4StageRing fused SwiGLU 5-slab parity (P=%u): 0-ULP exact (0/%zu diffs)\n", name, P,
+                ref_b.size());
+  }
+#endif
+
   for (void* p : {(void*) d_ref, (void*) d_xf, (void*) d_rwp, (void*) d_ga, (void*) d_up, (void*) d_ye_ref,
                   (void*) d_ye_got, (void*) d_xe16, (void*) d_gidx, (void*) d_hidx, (void*) d_ovf,
                   (void*) d_rtab, (void*) d_rcnt, (void*) d_rxg, (void*) d_ryg, (void*) d_rxd, (void*) d_ryd})

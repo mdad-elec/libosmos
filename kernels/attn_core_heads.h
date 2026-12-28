@@ -136,7 +136,12 @@ __device__ inline uint32_t whole_chunks(uint32_t pos0, uint32_t t, uint32_t tt) 
 }
 
 template <int HD>
-__device__ inline void fa_body(const float* q_tok, const uint8_t* kc, const uint8_t* vc, uint32_t n_tok, uint32_t heads,
+#if defined(__CUDACC__)
+__device__ __attribute__((always_inline)) inline void fa_body(
+#else
+__device__ inline void fa_body(
+#endif
+    const float* q_tok, const uint8_t* kc, const uint8_t* vc, uint32_t n_tok, uint32_t heads,
                                uint32_t kv_heads, const Keys& keys, uint32_t t, uint32_t kvh, uint32_t chunk,
                                float scale, float* ml, float* po) {
   constexpr int kRowLds = attn_q4x::kRowLds<HD>, kHead = HD;

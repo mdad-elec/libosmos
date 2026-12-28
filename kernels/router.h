@@ -69,6 +69,59 @@ __device__ inline void token_wave(const float* logits, const float* bias, uint32
                                   uint32_t t, int32_t* idx, float* w, int32_t* idx_lds, float* w_lds = nullptr) {
   const uint32_t lane = threadIdx.x % 32;
   float* w_dst = w_lds ? w_lds : w;
+#if defined(__CUDACC__)
+  if constexpr (R > 16) {
+    uint32_t taken = 0;
+    float sum = 0.0f;
+    for (uint32_t s = 0; s < k; s++) {
+      float bv = -INFINITY;
+      int bi = kPickNone;
+      for (int r = 0; r < R; r++) {
+        const uint32_t e = lane + 32u * (uint32_t) r;
+        if (e < n_exp && !((taken >> r) & 1u)) {
+          const float l = logits[(uint64_t) t * n_exp + e];
+          float kv;
+          if constexpr (Score == OPS_SCORE_SIGMOID_LOGIT_BIAS)
+            kv = pick_key(l + bias[e]);
+          else {
+            const float sv = (Score == OPS_SCORE_SIGMOID) ? sigmoid(l) : sqrtf(softplus(l));
+            kv = pick_key(sv + bias[e]);
+          }
+          if (bi == kPickNone || kv > bv) bv = kv, bi = (int) e;
+        }
+      }
+      for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor(bv, o, 32);
+        const int oi = __shfl_xor(bi, o, 32);
+        if (oi != kPickNone && (bi == kPickNone || ov > bv || (ov == bv && oi < bi))) bv = ov, bi = oi;
+      }
+      if (bi != kPickNone && (uint32_t) bi % 32 == lane) taken |= 1u << ((uint32_t) bi / 32);
+      const int32_t ps = bi;
+      if (!lane) {
+        if (idx) idx[t * k + s] = ps;
+        if (idx_lds) idx_lds[t * k + s] = ps;
+        if (w_dst) {
+          float wv = 0.0f;
+          if ((uint32_t) ps < n_exp) {
+            const float lw = logits[(uint64_t) t * n_exp + (uint32_t) ps];
+            wv = (Score == OPS_SCORE_SIGMOID || Score == OPS_SCORE_SIGMOID_LOGIT_BIAS) ? sigmoid(lw)
+                                                                                       : sqrtf(softplus(lw));
+          }
+          w_dst[t * k + s] = wv;
+          sum += wv;
+        }
+      }
+    }
+    if (lane || !w_dst) return;
+    const float denom = sum + kRouteEps;
+    for (uint32_t s = 0; s < k; s++) {
+      const float ws = w_dst[t * k + s] / denom * scale;
+      if (w) w[t * k + s] = ws;
+      if (w_lds) w_lds[t * k + s] = ws;
+    }
+    return;
+  }
+#endif
   float key[R];
 #pragma unroll
   for (int r = 0; r < R; r++) {
@@ -129,6 +182,52 @@ __device__ inline void tokens_parallel(const float* logits, const float* bias, u
     const uint32_t t = wave;
     float* w_dst = w_lds ? w_lds : w;
     const float* kt = keys_s + (uint64_t) t * n_exp;
+#if defined(__CUDACC__)
+    if constexpr (R > 16) {
+      uint32_t taken = 0;
+      float sum = 0.0f;
+      for (uint32_t s = 0; s < k; s++) {
+        float bv = -INFINITY;
+        int bi = kPickNone;
+        for (int r = 0; r < R; r++) {
+          const uint32_t e = lane + 32u * (uint32_t) r;
+          if (e < n_exp && !((taken >> r) & 1u)) {
+            const float kv = kt[e];
+            if (bi == kPickNone || kv > bv) bv = kv, bi = (int) e;
+          }
+        }
+        for (int o = 16; o > 0; o >>= 1) {
+          const float ov = __shfl_xor(bv, o, 32);
+          const int oi = __shfl_xor(bi, o, 32);
+          if (oi != kPickNone && (bi == kPickNone || ov > bv || (ov == bv && oi < bi))) bv = ov, bi = oi;
+        }
+        if (bi != kPickNone && (uint32_t) bi % 32 == lane) taken |= 1u << ((uint32_t) bi / 32);
+        const int32_t ps = bi;
+        if (!lane) {
+          if (idx) idx[t * k + s] = ps;
+          if (idx_lds) idx_lds[t * k + s] = ps;
+          if (w_dst) {
+            float wv = 0.0f;
+            if ((uint32_t) ps < n_exp) {
+              const float lw = logits[(uint64_t) t * n_exp + (uint32_t) ps];
+              wv = (Score == OPS_SCORE_SIGMOID) ? sigmoid(lw) : sqrtf(softplus(lw));
+            }
+            w_dst[t * k + s] = wv;
+            sum += wv;
+          }
+        }
+      }
+      if (!lane && w_dst) {
+        const float denom = sum + kRouteEps;
+        for (uint32_t s = 0; s < k; s++) {
+          const float ws = w_dst[t * k + s] / denom * scale;
+          if (w) w[t * k + s] = ws;
+          if (w_lds) w_lds[t * k + s] = ws;
+        }
+      }
+      return;
+    }
+#endif
     float key[R];
 #pragma unroll
     for (int r = 0; r < R; r++) {

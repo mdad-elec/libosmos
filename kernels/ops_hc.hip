@@ -62,6 +62,7 @@ __global__ __launch_bounds__(kThreads) void hc_dot_kernel(const float* fn, const
       }
     }
     if (t0 + tok < n_tok) {
+      OSMOS_CUDA_UNROLL
       for (uint32_t j = 0; j < per; j++) {
         const uint32_t r = lane + kHcLanes * j;
         if (r < rows) partial[((uint64_t) (t0 + tok) * rows + r) * kHcParts + p] = acc[j];
@@ -299,11 +300,14 @@ __global__ void hc_post_kernel(const float* y, const float* res, const float* po
   const float* rt = res + (uint64_t) t * hc * dim + d;
   const float* ct = comb + t * hc * hc;
   float r[hc];
+  OSMOS_CUDA_UNROLL
   for (uint32_t k = 0; k < hc; k++) r[k] = rt[(uint64_t) k * dim];
   const float yv = y[(uint64_t) t * dim + d];
   float* ot = out + (uint64_t) t * hc * dim + d;
+  OSMOS_CUDA_UNROLL
   for (uint32_t j = 0; j < hc; j++) {
     float s = ct[j] * r[0];
+    OSMOS_CUDA_UNROLL
     for (uint32_t k = 1; k < hc; k++) s += ct[k * hc + j] * r[k];
     ot[(uint64_t) j * dim] = post[t * hc + j] * yv + s;
   }
@@ -328,6 +332,42 @@ __global__ void hc_post_dot_kernel(const float* y, const float* res, const float
     xs[i] = v;
   }
   __syncthreads();
+#if defined(__CUDACC__)
+  if constexpr (hc <= 4) {
+    // Coalesced 128-byte warp loads of fn into static SMEM (3.1 KB for hc=4) while preserving exact sequential FMA order.
+    constexpr uint32_t kNm = (2u + hc) * hc;
+    __shared__ float fs[kNm][33];
+    const uint32_t wid = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    const uint32_t nwarps = blockDim.x >> 5;
+    float acc = 0.0f;
+    for (uint32_t i0 = 0; i0 < seg; i0 += 32u) {
+      const uint32_t lim = seg - i0 < 32u ? seg - i0 : 32u;
+      for (uint32_t r = wid; r < kNm; r += nwarps)
+        if (lane < lim) fs[r][lane] = fn[(uint64_t) r * len + p * seg + i0 + lane];
+      __syncthreads();
+      if (threadIdx.x <= kNm) {
+        if (lim == 32u) {
+          if (threadIdx.x < kNm) {
+#pragma unroll
+            for (uint32_t u = 0; u < 32u; u++) acc = fmaf(fs[threadIdx.x][u], xs[i0 + u], acc);
+          } else {
+#pragma unroll
+            for (uint32_t u = 0; u < 32u; u++) acc = fmaf(xs[i0 + u], xs[i0 + u], acc);
+          }
+        } else {
+          if (threadIdx.x < kNm) {
+            for (uint32_t u = 0; u < lim; u++) acc = fmaf(fs[threadIdx.x][u], xs[i0 + u], acc);
+          } else {
+            for (uint32_t u = 0; u < lim; u++) acc = fmaf(xs[i0 + u], xs[i0 + u], acc);
+          }
+        }
+      }
+      __syncthreads();
+    }
+    if (threadIdx.x <= kNm) partial[((uint64_t) t * (kNm + 1u) + threadIdx.x) * kHcParts + p] = acc;
+    return;
+  }
+#endif
   for (uint32_t r = threadIdx.x; r <= nm; r += blockDim.x) {
     const float* a = r < nm ? fn + (uint64_t) r * len + p * seg : xs;  // the norm's row: x with itself
     float acc = 0;

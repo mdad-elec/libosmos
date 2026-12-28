@@ -618,6 +618,12 @@ bool fwd_experts(Forward *f, uint64_t budget, const uint64_t *picks, uint32_t ke
   uint64_t plan_budget = budget, plan_fixed = fixed;
   if (ok && ledger_is_discrete(f->ledger))
   {
+#ifndef __HIP_PLATFORM_AMD__
+    /* Allocate CUDA auto-hybrid AVX-512 CpuLane pinned buffers (~55 MiB) BEFORE experts_plan()/experts_create() so
+       full-RAM Tier-1 packs (e.g. UD-Q2_K_XL, 1x5090 DS4) reserve their pinned RAM up front instead of starving
+       after 70+ GiB hipHostRegister(). */
+    fwd_cuda_auto_cpu(f, ns);
+#endif
     const uint64_t rl = ledger_ram_left_settled(f->ledger);
     const uint64_t r_cap = rl > DS4_DISCRETE_RAM_SLACK ? rl - DS4_DISCRETE_RAM_SLACK : 1;
     if (auto_fit)
