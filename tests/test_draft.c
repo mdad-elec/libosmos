@@ -129,6 +129,9 @@ int main(void)
     check(draft_width_budget(&w, 2, 2, avail, cap, conf, B, 7) == 0, "NaN: none");
     const DraftWidths none = {.step = 4};
     check(draft_width_budget(&none, 2, 2, avail, cap, conf, B, 7) == 7, "a family without steps: as given");
+    check(draft_width_budget(NULL, 2, 2, avail, cap, conf, B, 7) == 7, "NULL table: as given");
+    const DraftWidths over = {.n = DRAFT_WIDTHS_MAX + 1u, .step = 4};
+    check(draft_width_budget(&over, 2, 2, avail, cap, conf, B, 7) == 7, "oversized n: as given");
   }
 
   /* draft_lane_cum_min: S=1 untouched when whole or near-resident (>=0.50), raised to 0.45 under heavy NVMe

@@ -198,7 +198,7 @@ static inline uint32_t draft_rank_alloc(uint32_t n, const int *avail, const int 
 static inline uint32_t draft_width_budget(const DraftWidths *w, uint32_t n, uint32_t rows, const int *avail,
                                           const int *cap, const float *conf, uint32_t stride, uint32_t budget)
 {
-  if (!w->n || !w->step || !n || n > DRAFT_RANK_MAX_LANES)
+  if (!w || !w->n || w->n > DRAFT_WIDTHS_MAX || !w->step || !n || n > DRAFT_RANK_MAX_LANES)
     return budget;
   int out[DRAFT_RANK_MAX_LANES];
   uint32_t best = 0;

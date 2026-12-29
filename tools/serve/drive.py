@@ -204,7 +204,7 @@ def pack_serve_args(cfg, include_drafter=True):
         args += ["--calib", str(cfg["calib"])]
     if cfg.get("draft_depth") is False:
         args.append("--no-draft-depth")
-    if cfg.get("draft_widths"):
+    if include_drafter and cfg.get("draft_widths"):
         args.append("--draft-widths")
     if cfg.get("keep"):
         args += ["--keep", str(cfg["keep"])]
