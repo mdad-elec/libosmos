@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.39.1]: NPU Linux 7.4 `amdxdna` `-EFAULT` Diagnostics & Imported DMA-BUF Pre-Faulting
+
+Addresses [#188](https://github.com/mrsirg97-rgb/libosmos/issues/188) (thanks to `@nackenlanger` for reporting the Linux 7.4 NPU `-EFAULT` failure and tracking down the upstream `amdxdna` commits `df4d5352063a`, `e32e83a6c5ec`, and `amd/xdna-driver#1915`):
+
+- **Actionable NPU launch error hint (`include/osmos/npu/npu.h`, `src/npu/npu_xrt.cpp`):** When `DRM_IOCTL_AMDXDNA_EXEC_CMD` fails with `-EFAULT` (`err=-14` / `Bad address`), `npu_submit()` now appends a concise hint naming kernel commit `e32e83a6c5ec` and the workaround (upgrade kernel or remove `"npu"` from `osmos.json`), sized to fit `OSMOS_ERR` without truncation.
+- **Imported dma-buf PTE pre-faulting (`src/npu/npu_xrt.cpp`):** `dma()` and `npu_device()` now read one byte per page of the imported `xrt::bo` mapping before `bo.sync(XCL_BO_SYNC_BO_TO_DEVICE, ...)`, populating lazy `VM_PFNMAP` PTEs once kernels drop `handle_mm_fault()` from `mmap()` (`df4d5352063a` + `e32e83a6c5ec`) even on coherent NPU parts running XRT shims before `amd/xdna-driver#1915`.
+- **Installer `--doctor` & docs (`tools/install/doctor.py`, `README.md`):** `osmos-install --doctor` emits a non-blocking `note` on Linux `7.4.*` when an NPU is present (so patched `7.4.x` kernels are not hard-blocked), and the Strix Halo quick-start callout documents the Linux 7.4 `amdxdna` note.
+
+### Verification
+
+- `make tests`, `make asan`, `make tsan` (including new `npu_launch_hint` assertions in `tests/test_err.c`), `python3 tools/install/test_install.py` (123/123 ok, including `Doctor.test_npu_kernel_7_4_note`), `make api-test` (296 run, 30 skipped), and live XDNA 2 Strix Halo `NPU=1` build + `bin/gpu/test_npu_live_gpu` (`lfm3` `osmos1.7b-Q8_0`: 0 differing bits across repeatability, split-invariance, batch-invariance `S=2`, and suballocated `<2 MiB` dma-buf offsets; `192` calls / `288` parts, 0 ledger leaks).
+
 ## [0.39.0]: Constrained Decoding (`tool_choice` & `response_format`) Across All 9 Model Families + `/v1/models` Capability Discovery
 
 Resolves [#186](https://github.com/mrsirg97-rgb/libosmos/issues/186) (thanks to `@contrapuntal` for reporting the `tool_choice` / `response_format` gaps and capability-discovery need, and `@SirGettinSick` for auditing the API gates and proposing the `/v1/models` `osmos.capabilities` shape) cleanly, generally, and deterministically across **all 9 supported model families** (`hy_v4_flash`, `qwen4exp` Qwen3.8/Qwen4, `lfm3`, `deepseek41`, `minicpm5_moe`, `mistral5`, `inkling2`/`inkling2_loop`, `muse-glimmer`) on both OpenAI `/v1/chat/completions` and Anthropic `/v1/messages`, with **0-byte / 0-ms overhead on unconstrained runs** and **100% 0-ULP bit-exact parity** (`plain == drafted`, `S=1 == S=4`) under speculative decoding (DFly2.1, DFlash2, inline MTP, DSpark).

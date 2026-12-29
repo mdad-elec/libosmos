@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "osmos/err.h"
+#include "osmos/npu/npu.h"
 
 static bool cut(const char *e) { return strlen(e) == OSMOS_ERR - 1 && !strcmp(e + OSMOS_ERR - 4, "..."); }
 
@@ -45,7 +46,19 @@ int main(void)
   osmos_context(e4, "hy_v4_flash");
   assert(!strcmp(e4, "hy_v4_flash: failed, no cause given"));
 
-  printf("  the first cause kept, a context once, a cut message marked, NULL allowed, no cause said\n");
+  /* NPU Linux 7.4 amdxdna -EFAULT launch diagnostic hint: fires only on EXEC_CMD + EFAULT and fits OSMOS_ERR uncut */
+  const char *efault_msg = "DRM_IOCTL_AMDXDNA_EXEC_CMD IOCTL failed (err=-14): Bad address";
+  const char *hint = npu_launch_hint(efault_msg);
+  assert(strstr(hint, "e32e83a6c5ec") != NULL && strstr(hint, "osmos.json") != NULL);
+  char e5[OSMOS_ERR] = "";
+  assert(!osmos_fail(e5, "npu: a launch: %s%s", efault_msg, hint));
+  osmos_context(e5, "lfm3: the NPU");
+  assert(!cut(e5) && strstr(e5, "e32e83a6c5ec") != NULL);
+  assert(npu_launch_hint(NULL)[0] == '\0');
+  assert(npu_launch_hint("DRM_IOCTL_AMDXDNA_EXEC_CMD IOCTL failed (err=-110): Connection timed out")[0] == '\0');
+  assert(npu_launch_hint("some other error (err=-14): Bad address")[0] == '\0');
+
+  printf("  the first cause kept, a context once, a cut message marked, NULL allowed, no cause said, npu hint ok\n");
   printf("[test_err] ok\n");
   return 0;
 }

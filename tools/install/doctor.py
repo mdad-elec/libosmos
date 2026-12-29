@@ -155,12 +155,28 @@ def driver(sys_root="/sys", header="/opt/rocm/include/rocm-core/rocm_version.h")
     return OK, f"amdgpu loaded, kernel {os.uname().release}, ROCm {v or '(no rocm_version.h under /opt/rocm)'}"
 
 
+def is_linux_7_4(release):
+    """True for Linux 7.4.* (upstream amdxdna regression df4d5352063a -> -EFAULT on imported dma-bufs until e32e83a6c5ec)."""
+    return bool(release) and (release == "7.4" or release.startswith(("7.4.", "7.4-")))
+
+
+def npu(release=None, devices=None, libs=None, header="/usr/include/xrt/xrt_kernel.h"):
+    """optional (0.7.0's --npu): none is a note, not a fault; warn softly on Linux 7.4 (issue #188)"""
+    ok, why = host.npu(devices, libs, header)
+    if not ok:
+        return NOTE, why
+    rel = os.uname().release if release is None else release
+    if is_linux_7_4(rel):
+        return NOTE, (f"{why}, but kernel {rel} hits amdxdna -EFAULT on NPU dma-buf launches before commit "
+                      "e32e83a6c5ec (issue #188) - upgrade kernel or omit --npu / remove \"npu\" from osmos.json")
+    return OK, why
+
+
 def run(models):
     """every check in order: host.py's (ok or FAIL), then these"""
     checks = [(OK if ok else FAIL, why) for ok, why in (host.gpu(), host.gpu_memory())]
     checks += [driver(), power(), memory(), tmp(), direct(models), ssd(models), network()]
     tl = host.tools(True, True)
     checks.append((OK if tl[0] else NOTE, tl[1]))
-    nu = host.npu()  # optional (0.7.0's --npu): none is a note, not a fault
-    checks.append((OK if nu[0] else NOTE, nu[1]))
+    checks.append(npu())
     return checks
