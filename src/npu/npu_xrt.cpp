@@ -9,6 +9,7 @@
 #include <exception>
 #include <fstream>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 #include "xrt/xrt_bo.h"
@@ -45,6 +46,24 @@ double now_us() {
 
 void say(char* err, const char* what, const char* why) {
   (void) osmos_fail(err, "npu: %s%s%s", what, why ? ": " : "", why ? why : "");
+}
+
+void say_launch(char* err, const char* why) {
+  const char* hint = npu_launch_hint(why);
+  (void) osmos_fail(err, "npu: a launch%s%s%s", why ? ": " : "", why ? why : "", hint);
+}
+
+// Populate lazy VM_PFNMAP PTEs of an imported dma-buf before NPU DMA (Linux df4d5352063a + e32e83a6c5ec drop
+// handle_mm_fault() from mmap(); coherent NPU parts make bo.sync() a no-op on XRT shims before amd/xdna-driver#1915).
+void touch_imported(xrt::bo& bo, uint64_t off, uint64_t bytes) {
+  if (!bytes) return;
+  const auto* p = bo.map<const volatile unsigned char*>();
+  if (!p) return;
+  const long raw = sysconf(_SC_PAGESIZE);
+  const size_t pg = raw > 0 ? (size_t) raw : 4096u;
+  const size_t start = (size_t) (off & ~((uint64_t) pg - 1u));
+  const size_t end = (size_t) (off + bytes);
+  for (size_t a = start; a < end; a += pg) (void) p[a];
 }
 
 }  // namespace
@@ -93,7 +112,8 @@ static bool dma(Npu* n, Dma& m, uint64_t bytes, char* err) {
     (void) hsa_amd_portable_close_dmabuf(m.fd), m.fd = -1;
     return say(err, "a dma-buf export (offset past BO size)", nullptr), false;
   }
-  // flush any dirty CPU cachelines (kernel-zeroed fresh hipMalloc pages) before non-coherent NPU DMA
+  // pre-fault lazy VM_PFNMAP PTEs, then flush any dirty CPU cachelines before non-coherent NPU DMA
+  touch_imported(m.bo, m.off, bytes);
   if (bytes) m.bo.sync(XCL_BO_SYNC_BO_TO_DEVICE, (size_t) bytes, (size_t) m.off);
   m.bytes = bytes;
   return true;
@@ -205,7 +225,8 @@ extern "C" bool npu_device(Npu* n, void* dev, uint64_t bytes, char err[OSMOS_ERR
       (void) hsa_amd_portable_close_dmabuf(o.fd);
       return say(err, "GPU memory's dma-buf export (offset past BO size)", nullptr), false;
     }
-    // flush any dirty CPU cachelines (e.g. kernel-zeroed fresh hipMalloc pages) before non-coherent NPU DMA
+    // pre-fault lazy VM_PFNMAP PTEs, then flush any dirty CPU cachelines before non-coherent NPU DMA
+    touch_imported(o.bo, o.off, bytes);
     if (bytes) o.bo.sync(XCL_BO_SYNC_BO_TO_DEVICE, (size_t) bytes, (size_t) o.off);
     n->devs.push_back(std::move(o));
   } catch (const std::exception& e) {
@@ -317,7 +338,7 @@ extern "C" bool npu_submit(Npu* n, NpuKind kind, uint32_t qtype, uint32_t parts,
     n->inflight_t0 = t0;
   } catch (const std::exception& e) {
     end_runs(n, 0);
-    return say(err, "a launch", e.what()), false;
+    return say_launch(err, e.what()), false;
   }
   return true;
 }

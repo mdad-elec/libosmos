@@ -24,7 +24,7 @@ Linux only lets the GPU use part of your memory by default. This raises the limi
 echo 'options ttm pages_limit=29637704' | sudo tee /etc/modprobe.d/ttm.conf
 ```
 
-> Avoid ROCm 7.2 / HIP 7.2 (triggers false `f16` range overflows). Keep the machine raised in open air; sustained runs on a warm desk can throttle the GPU to ~925 MHz instead of ~2.6 GHz.
+> Avoid ROCm 7.2 / HIP 7.2 (triggers false `f16` range overflows). On Linux 7.4, upstream `amdxdna` fails NPU dma-buf launches with `-EFAULT` before kernel commit `e32e83a6c5ec` ([#188](https://github.com/mrsirg97-rgb/libosmos/issues/188)); upgrade your kernel or omit `"npu"` from `osmos.json`. Keep the machine raised in open air; sustained runs on a warm desk can throttle the GPU to ~925 MHz instead of ~2.6 GHz.
 
 Then clone the repo and let the doctor look your machine over. It checks ROCm, the memory limit, `O_DIRECT`, the power profile, and disk:
 

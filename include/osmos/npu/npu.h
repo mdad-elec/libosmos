@@ -8,7 +8,9 @@
 #include "osmos/err.h"
 #include "osmos/mem/ledger.h"
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 
 typedef enum NpuKind
@@ -90,5 +92,17 @@ bool npu_run(Npu *n, NpuKind kind, uint32_t qtype, uint32_t parts, const void *c
              uint64_t w_bytes, void *const *c0, void *const *c1, char err[OSMOS_ERR]);
 
 NpuStats npu_stats(const Npu *n);
+
+/* actionable hint appended to an XRT launch error, or "" when none applies.
+   Linux 7.4 (df4d5352063a, fixed in e32e83a6c5ec) marks imported VM_PFNMAP dma-buf mappings invalid at mmap(), causing
+   DRM_IOCTL_AMDXDNA_EXEC_CMD to fail with -EFAULT (-14 / Bad address). */
+static inline const char *npu_launch_hint(const char *why)
+{
+  if (!why)
+    return "";
+  if (strstr(why, "AMDXDNA_EXEC_CMD") && (strstr(why, "err=-14") || strstr(why, "Bad address")))
+    return " (Linux 7.4 amdxdna dma-buf bug; needs kernel commit e32e83a6c5ec or remove \"npu\" from osmos.json)";
+  return "";
+}
 
 #endif

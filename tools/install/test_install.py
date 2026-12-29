@@ -2727,6 +2727,22 @@ class Doctor(unittest.TestCase):
         self.assertEqual(doctor.rocm_version(h), "7.2.1")
         self.assertIsNone(doctor.rocm_version(os.path.join(root, "none")))
 
+    def test_npu_kernel_7_4_note(self):
+        root = tempfile.mkdtemp()
+        hdr = self.file(root, "xrt_kernel.h", "// stub\n")
+        args = dict(devices=["/dev/accel/accel0"], libs=["/usr/lib/libxrt_coreutil.so.2"], header=hdr)
+        for rel in ("7.2.7+rex-amd64", "7.5.0", "7.40.0", "6.14.0"):
+            level, why = doctor.npu(release=rel, **args)
+            self.assertEqual(level, doctor.OK, (rel, why))
+        for rel in ("7.4", "7.4.0", "7.4.0-rc1", "7.4.3-generic", "7.4-custom"):
+            level, why = doctor.npu(release=rel, **args)
+            self.assertEqual(level, doctor.NOTE, (rel, why))
+            self.assertIn("e32e83a6c5ec", why)
+            self.assertIn("osmos.json", why)
+        level, why = doctor.npu(release="7.4.0", devices=[], libs=[], header=hdr)
+        self.assertEqual(level, doctor.NOTE)
+        self.assertIn("no NPU", why)
+
 
 class Rig(unittest.TestCase):
     CFG = {"pack": "osmos-evo-1214", "model": "/m/osmos-evo-1214/M-00001-of-00005.gguf", "max_context": 1048576}
