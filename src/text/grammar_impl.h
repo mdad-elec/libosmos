@@ -181,7 +181,6 @@ typedef struct GramCacheSlot
 typedef struct GramDfa
 {
   uint64_t ir_uid;
-  uint64_t ir_hash;
   size_t bytes;
   GramStackSet **states;
   int32_t (*next)[256]; /* a state's successor by byte, or GRAM_DFA_* */

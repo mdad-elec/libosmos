@@ -192,6 +192,11 @@ static uint8_t build_node(TrieBuild *tb, uint32_t node_idx, uint32_t lo, uint32_
   }
   if (t_end > lo)
   {
+    if (t_end - lo > UINT16_MAX)
+    {
+      tb->oom = true;
+      return 0;
+    }
     const uint32_t toff = push_terms(tb, lo, t_end);
     if (tb->oom)
       return 0;
@@ -205,18 +210,14 @@ static uint8_t build_node(TrieBuild *tb, uint32_t node_idx, uint32_t lo, uint32_
     return sub_flags;
   }
 
-  /* Count distinct first bytes at d2 */
-  uint32_t ranges_lo[256], ranges_hi[256];
+  /* Count distinct first bytes at d2 (no per-frame 2 KiB stack arrays) */
   uint32_t n_ch = 0;
-  uint32_t p = t_end;
-  while (p < hi)
+  for (uint32_t p = t_end; p < hi;)
   {
     const uint8_t b = tb->pool[tb->items[p].off + d2];
-    const uint32_t start = p++;
+    p++;
     while (p < hi && tb->pool[tb->items[p].off + d2] == b)
       p++;
-    ranges_lo[n_ch] = start;
-    ranges_hi[n_ch] = p;
     n_ch++;
   }
 
@@ -226,9 +227,14 @@ static uint8_t build_node(TrieBuild *tb, uint32_t node_idx, uint32_t lo, uint32_
   tb->nodes[node_idx].child_off = (uint32_t)child_base;
   tb->nodes[node_idx].n_children = (uint16_t)n_ch;
 
-  for (uint32_t c = 0; c < n_ch; c++)
+  uint32_t c = 0;
+  for (uint32_t p = t_end; p < hi; c++)
   {
-    sub_flags |= build_node(tb, (uint32_t)child_base + c, ranges_lo[c], ranges_hi[c], d2, tree_depth + 1u, false);
+    const uint8_t b = tb->pool[tb->items[p].off + d2];
+    const uint32_t start = p++;
+    while (p < hi && tb->pool[tb->items[p].off + d2] == b)
+      p++;
+    sub_flags |= build_node(tb, (uint32_t)child_base + c, start, p, d2, tree_depth + 1u, false);
     if (tb->oom)
       return 0;
   }

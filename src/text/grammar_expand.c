@@ -713,8 +713,13 @@ void gram_ss_first_bytes(const GrammarIr *ir, const GramStackSet *ss, GramByteCl
           gram_text_bytes(&utf8_all, (uint8_t)(top.sub >> 8), &other);
         else if (e.kind == GRAM_SPAN)
           gram_text_bytes(&ir->classes[ir->spans[e.a].cls], (uint8_t)(top.sub >> 8), &other);
+        else if (e.kind == GRAM_TOK || e.kind == GRAM_UNTIL_TOK)
+        {
+          fast = 0;
+          break;
+        }
       }
-      if (fast_bytes_overlap(fast, &other))
+      if (fast && fast_bytes_overlap(fast, &other))
         fast = 0;
     }
   }
@@ -776,7 +781,7 @@ static bool span_takes_plain(const GrammarIr *ir, const GramSpan *sp, GramFrame 
 
 bool gram_ss_plain_room(const GrammarIr *ir, const GramStackSet *ss, uint32_t *room)
 {
-  uint32_t most = 0, total_stacks = 0;
+  uint32_t most = 0, n_spans = 0;
   GramStackSet one = {0}, after = {0};
   bool ok = !ss->overflowed;
   for (uint32_t s = 0; ok && s < ss->n_stacks; s++)
@@ -785,30 +790,60 @@ bool gram_ss_plain_room(const GrammarIr *ir, const GramStackSet *ss, uint32_t *r
     const uint32_t depth = ss->off[s + 1u] - ss->off[s];
     const GramFrame top = f[depth - 1u];
     const GramElem e = ir->elems[ir->alts[top.alt].elem_off + top.elem];
-    GramByteClass first;
-    bool until = false;
     if (e.kind == GRAM_SPAN && span_takes_plain(ir, &ir->spans[e.a], top))
     {
       const GramSpan *sp = &ir->spans[e.a];
       const uint32_t left = sp->max == GRAM_SPAN_UNBOUNDED ? UINT32_MAX : sp->max - top.count;
       most = left > most ? left : most;
-      WorkStack ws = {.depth = (uint16_t)depth};
-      memcpy(ws.f, f, depth * sizeof *f);
-      ws.f[depth - 1u].elem++, ws.f[depth - 1u].count = 0;
-      gram_ss_clear(&after);
-      ok = expand_into(ir, &ws, 1, &after) && !after.overflowed && (after.n_stacks > 0 || after.can_stop);
-      total_stacks += 1u + after.n_stacks;
-      if (total_stacks > GRAM_MAX_STACKS)
-        ok = false;
-      gram_ss_first_bytes(ir, &after, &first, &until, NULL);
+      n_spans++;
     }
+    else if (e.kind == GRAM_TOK || e.kind == GRAM_UNTIL_TOK)
+      ok = false;
     else
     {
+      GramByteClass first;
+      bool until = false;
       gram_ss_clear(&one);
       ok = ss_add_unique(&one, f, depth);
       gram_ss_first_bytes(ir, &one, &first, &until, NULL);
+      ok = ok && !until && !plain_first(&first);
     }
-    ok = ok && !until && !plain_first(&first);
+  }
+  if (ok && n_spans > 0)
+  {
+    WorkStack single_ws;
+    WorkStack *ws = n_spans == 1u ? &single_ws : malloc(n_spans * sizeof *ws);
+    if (!ws)
+      ok = false;
+    else
+    {
+      uint32_t wi = 0;
+      for (uint32_t s = 0; s < ss->n_stacks; s++)
+      {
+        const GramFrame *f = ss->frames + ss->off[s];
+        const uint32_t depth = ss->off[s + 1u] - ss->off[s];
+        const GramFrame top = f[depth - 1u];
+        const GramElem e = ir->elems[ir->alts[top.alt].elem_off + top.elem];
+        if (e.kind != GRAM_SPAN || !span_takes_plain(ir, &ir->spans[e.a], top))
+          continue;
+        ws[wi].depth = (uint16_t)depth;
+        memcpy(ws[wi].f, f, depth * sizeof *f);
+        ws[wi].f[depth - 1u].elem++, ws[wi].f[depth - 1u].count = 0;
+        wi++;
+      }
+      gram_ss_clear(&after);
+      ok = expand_into(ir, ws, wi, &after) && !after.overflowed && (after.n_stacks > 0 || after.can_stop) &&
+           n_spans + after.n_stacks <= GRAM_MAX_STACKS;
+      if (ok)
+      {
+        GramByteClass first;
+        bool until = false;
+        gram_ss_first_bytes(ir, &after, &first, &until, NULL);
+        ok = !until && !plain_first(&first);
+      }
+      if (ws != &single_ws)
+        free(ws);
+    }
   }
   gram_ss_free(&one), gram_ss_free(&after);
   *room = most;

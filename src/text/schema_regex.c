@@ -222,12 +222,26 @@ int32_t schema_compile_pattern(SchemaCtx *ctx, const char *pat, size_t len, bool
     schema_rx_free(ast);
     if ((!start || !stop) && any < 0)
     {
-      any = raw_mode ? gram_build_rule(b) : schema_prim(ctx, PRIM_CHARS);
       if (raw_mode)
       {
+        any = gram_build_rule(b);
         const GramByteClass all = gram_text_any();
         GRAM_ALT(b, any, gram_elem_utf8_star(gram_build_add_class(b, &all)));
       }
+      else if (schema_has_str_restrict(ctx))
+      {
+        /* Emit a local rule > caller's `first` so gram_build_writes sees the unanchored wildcard bytes */
+        any = gram_build_rule(b);
+        const GramByteClass chars = schema_jstr_class_for(ctx);
+        const GramSpan sp = {.cls = (uint32_t)gram_build_add_class(b, &chars),
+                             .forbid = ctx->str_forbid_len ? gram_build_add_forbid(b, ctx->str_forbid, ctx->str_forbid_len)
+                                                           : -1,
+                             .min = 0,
+                             .max = GRAM_SPAN_UNBOUNDED};
+        GRAM_ALT(b, any, gram_elem_span(gram_build_add_span(b, &sp)));
+      }
+      else
+        any = schema_prim(ctx, PRIM_CHARS);
     }
     gram_build_alt(b, root);
     if (!start)

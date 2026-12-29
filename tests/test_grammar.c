@@ -824,6 +824,167 @@ static void test_hardening_edges(void)
     assert(grammar_state_accept_bytes(st, "b", 1) && grammar_state_can_stop(st));
     grammar_state_destroy(st), grammar_ir_destroy(ir);
   }
+
+  /* 12. Wire IR decode refuses overlapping rules[].alt_off and alts[].elem_off */
+  {
+    b = gram_build_create();
+    const int32_t r0 = gram_build_rule(b), r1 = gram_build_rule(b);
+    GRAM_ALT(b, r0, gram_build_text(b, "a"));
+    GRAM_ALT(b, r1, gram_build_text(b, "b"));
+    assert(gram_build_set_mode(b, GRAM_MODE_CFG, r0) && gram_build_add_stop(b, 0));
+    ir = gram_build_finish(b, err);
+    gram_build_destroy(b);
+    assert(ir);
+    size_t raw_len = 0;
+    uint8_t *raw = grammar_ir_encode(ir, &raw_len, err);
+    grammar_ir_destroy(ir);
+    assert(raw && raw_len > 88);
+    /* Header(52) + stops(4) = 56: rules[0](56..63), rules[1](64..71), alts[0](72..79), alts[1](80..87) */
+    assert(raw[64] == 1 && raw[68] == 1 && raw[80] == 1 && raw[84] == 1);
+    raw[64] = 0; /* overlap rules[1].alt_off with rules[0] */
+    assert(grammar_ir_decode(raw, raw_len, 16, err) == NULL && err[0]);
+    raw[64] = 1;
+    raw[80] = 0; /* overlap alts[1].elem_off with alts[0] */
+    assert(grammar_ir_decode(raw, raw_len, 16, err) == NULL && err[0]);
+    raw[80] = 1;
+    ir = grammar_ir_decode(raw, raw_len, 16, err);
+    assert(ir != NULL);
+    grammar_ir_destroy(ir), free(raw);
+  }
+
+  /* 13. GRAM_TOK + byte sibling merge overflow AND GRAM_UNTIL_TOK + byte sibling merge overflow fail closed */
+  {
+    const char *mp[] = {"<eos>", "a", "<end>", "z"};
+    const uint16_t ml[] = {5, 1, 5, 1};
+    const uint8_t ms[] = {1, 0, 1, 0};
+    vt = vocab_trie_create_raw(4, mp, ml, ms, err);
+    assert(vt);
+
+    /* 13a: GRAM_TOK(1) alongside byte "a" -> 256-way fan overflows GRAM_MAX_STACKS on token 1 ("a") */
+    b = gram_build_create();
+    const int32_t root = gram_build_rule(b), fan = gram_build_rule(b);
+    for (uint32_t i = 0; i < GRAM_MAX_STACKS; i++)
+    {
+      const int32_t leaf = gram_build_rule(b);
+      GRAM_ALT(b, leaf, gram_build_text(b, "z"));
+      GRAM_ALT(b, fan, gram_elem_rule(leaf));
+    }
+    GRAM_ALT(b, root, gram_elem_tok(1), gram_build_text(b, "z"));
+    GRAM_ALT(b, root, gram_build_text(b, "a"), gram_elem_rule(fan));
+    assert(gram_build_set_mode(b, GRAM_MODE_CFG, root) && gram_build_add_stop(b, 0));
+    ir = gram_build_finish(b, err);
+    gram_build_destroy(b);
+    assert(ir);
+    st = grammar_state_create(ir, err);
+    assert(st);
+    assert(!grammar_state_allows_token(st, vt, 1));
+    assert(!grammar_state_accept(st, vt, 1));
+    uint32_t om[1] = {0}, on = 0;
+    assert(!grammar_state_mask(st, vt, 4, om, NULL, &on, NULL));
+    grammar_state_destroy(st), grammar_ir_destroy(ir);
+
+    /* 13b: GRAM_UNTIL_TOK(2) alongside byte "a" -> 256-way fan overflows GRAM_MAX_STACKS on token 1 ("a") */
+    b = gram_build_create();
+    const int32_t root2 = gram_build_rule(b), fan2 = gram_build_rule(b);
+    for (uint32_t i = 0; i < GRAM_MAX_STACKS; i++)
+    {
+      const int32_t leaf = gram_build_rule(b);
+      GRAM_ALT(b, leaf, gram_build_text(b, "z"));
+      GRAM_ALT(b, fan2, gram_elem_rule(leaf));
+    }
+    GRAM_ALT(b, root2, gram_elem_until_tok(2), gram_build_text(b, "z"));
+    GRAM_ALT(b, root2, gram_build_text(b, "a"), gram_elem_rule(fan2));
+    assert(gram_build_set_mode(b, GRAM_MODE_CFG, root2) && gram_build_add_stop(b, 0));
+    ir = gram_build_finish(b, err);
+    gram_build_destroy(b);
+    assert(ir);
+    st = grammar_state_create(ir, err);
+    assert(st);
+    assert(!grammar_state_allows_token(st, vt, 1));
+    assert(!grammar_state_accept(st, vt, 1));
+    assert(!grammar_state_mask(st, vt, 4, om, NULL, &on, NULL));
+    grammar_state_destroy(st), grammar_ir_destroy(ir), vocab_trie_destroy(vt);
+  }
+
+  /* 14. GRAM_UNTIL_TOK + can_stop + stop_token also in ban_tokens[] keeps stop_token allowed (mask == oracle) */
+  {
+    const char *up[] = {"<eos>", "<end>", "<bad>", "ok"};
+    const uint16_t ul[] = {5, 5, 5, 2};
+    const uint8_t us[] = {1, 1, 1, 0};
+    vt = vocab_trie_create_raw(4, up, ul, us, err);
+    assert(vt);
+    b = gram_build_create();
+    const int32_t r = gram_build_rule(b);
+    GRAM_ALT(b, r, gram_elem_until_tok(1), gram_build_text(b, "ok"));
+    assert(gram_build_add_alt(b, r, NULL, 0));
+    assert(gram_build_set_mode(b, GRAM_MODE_CFG, r));
+    assert(gram_build_add_stop(b, 0) && gram_build_add_ban(b, 0) && gram_build_add_ban(b, 2));
+    ir = gram_build_finish(b, err);
+    gram_build_destroy(b);
+    assert(ir);
+    st = grammar_state_create(ir, err);
+    assert(st);
+    assert(grammar_state_can_stop(st) && grammar_state_allows_token(st, vt, 0) && !grammar_state_allows_token(st, vt, 2));
+    assert_mask_matches_oracle(st, vt, 4, NULL);
+    grammar_state_destroy(st), grammar_ir_destroy(ir), vocab_trie_destroy(vt);
+  }
+
+  /* 15. Two simultaneous GRAM_SPAN exits whose combined stack expansion overflows GRAM_MAX_STACKS fail closed */
+  {
+    const char *sp[] = {"<eos>", "a", "z"};
+    const uint16_t sl[] = {5, 1, 1};
+    const uint8_t ss[] = {1, 0, 0};
+    vt = vocab_trie_create_raw(3, sp, sl, ss, err);
+    assert(vt);
+    b = gram_build_create();
+    const int32_t root = gram_build_rule(b), f1 = gram_build_rule(b), f2 = gram_build_rule(b);
+    const GramByteClass all = gram_text_any();
+    const int32_t cls_all = gram_build_add_class(b, &all);
+    for (uint32_t i = 0; i < 150; i++)
+    {
+      const int32_t l1 = gram_build_rule(b), l2 = gram_build_rule(b);
+      GRAM_ALT(b, l1, gram_build_text(b, "z"));
+      GRAM_ALT(b, l2, gram_build_text(b, "z"));
+      GRAM_ALT(b, f1, gram_elem_rule(l1));
+      GRAM_ALT(b, f2, gram_elem_rule(l2));
+    }
+    const GramSpan sp_def = {.cls = (uint32_t)cls_all, .forbid = -1, .min = 1, .max = 1};
+    const GramElem sp1 = gram_elem_span(gram_build_add_span(b, &sp_def));
+    const GramElem sp2 = gram_elem_span(gram_build_add_span(b, &sp_def));
+    GRAM_ALT(b, root, sp1, gram_elem_rule(f1));
+    GRAM_ALT(b, root, sp2, gram_elem_rule(f2));
+    assert(gram_build_set_mode(b, GRAM_MODE_CFG, root) && gram_build_add_stop(b, 0));
+    ir = gram_build_finish(b, err);
+    gram_build_destroy(b);
+    assert(ir);
+    st = grammar_state_create(ir, err);
+    assert(st);
+    assert(!grammar_state_allows_token(st, vt, 1));
+    uint32_t sm[1] = {0}, sn = 0;
+    assert(!grammar_state_mask(st, vt, 3, sm, NULL, &sn, NULL));
+    grammar_state_destroy(st), grammar_ir_destroy(ir), vocab_trie_destroy(vt);
+  }
+
+  /* 16. GRAM_TRIG_AFTER_SEQ rejects root depth > GRAM_MAX_DEPTH upfront at grammar_state_create */
+  {
+    b = gram_build_create();
+    int32_t prev = gram_build_rule(b);
+    GRAM_ALT(b, prev, gram_build_text(b, "a"));
+    for (uint32_t d = 0; d < GRAM_MAX_DEPTH + 2u; d++)
+    {
+      const int32_t cur = gram_build_rule(b);
+      GRAM_ALT(b, cur, gram_elem_rule(prev), gram_build_text(b, "x"));
+      prev = cur;
+    }
+    const int32_t trig[1] = {1};
+    assert(gram_build_set_mode(b, GRAM_MODE_CFG, prev) && gram_build_add_stop(b, 0));
+    assert(gram_build_set_trigger(b, GRAM_TRIG_AFTER_SEQ, trig, 1, true));
+    ir = gram_build_finish(b, err);
+    gram_build_destroy(b);
+    assert(ir);
+    assert(grammar_state_create(ir, err) == NULL && err[0]);
+    grammar_ir_destroy(ir);
+  }
 }
 
 int main(void)

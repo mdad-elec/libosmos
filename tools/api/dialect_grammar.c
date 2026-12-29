@@ -89,7 +89,7 @@ static bool tool_name_ok(FamilyKind fam, const char *s, size_t n)
         return false;
       break;
     case FAM_M5:
-      if (c == '[')
+      if (c == '[' || c == '<')
         return false;
       break;
     case FAM_MUSE:
@@ -97,6 +97,17 @@ static bool tool_name_ok(FamilyKind fam, const char *s, size_t n)
         return false;
       break;
     }
+  }
+  if (fam == FAM_DS4)
+  {
+    size_t colons = 0;
+    for (size_t i = 0; i + 1u < n; i++)
+      if (s[i] == ':' && s[i + 1u] == ':')
+      {
+        if (i == 0 || i + 2u == n || ++colons > 1u)
+          return false;
+        i++;
+      }
   }
   if (fam == FAM_MUSE)
   {
@@ -138,6 +149,14 @@ static bool add_tool(ToolList *tl, FamilyKind fam, const Json *fn, const Json *n
   return true;
 }
 
+static const Json *tool_strict_field(const Json *fn, const Json *outer)
+{
+  const Json *sv = json_get(fn, "strict");
+  if (!sv || sv->type == JSON_NULL)
+    sv = json_get(outer, "strict");
+  return sv;
+}
+
 static bool extract_tools(const Json *tools, FamilyKind fam, ToolList *out, char err[OSMOS_ERR])
 {
   bool ok = true;
@@ -153,12 +172,12 @@ static bool extract_tools(const Json *tools, FamilyKind fam, ToolList *out, char
       const Json *ns = json_get(t, "name"), *sub = json_get(t, "tools");
       for (size_t k = 0; ok && ns && ns->type == JSON_STRING && sub && sub->type == JSON_ARRAY && k < sub->n; k++)
       {
-        const Json *fn = chat_fn_obj(sub->item[k]), *strict = json_get(fn, "strict");
-        ok = add_tool(out, fam, fn, ns, ".", strict ? strict : json_get(sub->item[k], "strict"), err);
+        const Json *fn = chat_fn_obj(sub->item[k]);
+        ok = add_tool(out, fam, fn, ns, ".", tool_strict_field(fn, sub->item[k]), err);
       }
       continue;
     }
-    const Json *fn = chat_fn_obj(t), *ns = NULL, *strict = json_get(fn, "strict");
+    const Json *fn = chat_fn_obj(t), *ns = NULL;
     if (fam == FAM_DS4)
     {
       ns = json_get(t, "namespace");
@@ -169,7 +188,7 @@ static bool extract_tools(const Json *tools, FamilyKind fam, ToolList *out, char
     }
     const char *name = json_str(fn, "name");
     const bool named = ns && ns->type == JSON_STRING && ns->len && name && !strstr(name, "::");
-    ok = add_tool(out, fam, fn, named ? ns : NULL, "::", strict ? strict : json_get(t, "strict"), err);
+    ok = add_tool(out, fam, fn, named ? ns : NULL, "::", tool_strict_field(fn, t), err);
   }
   if (!ok)
     tool_list_free(out);
@@ -213,9 +232,7 @@ static bool any_strict_tool(const Json *tools)
       continue;
     }
     const Json *fn = chat_fn_obj(t);
-    const Json *sv = json_get(fn, "strict");
-    if (!sv)
-      sv = json_get(t, "strict");
+    const Json *sv = tool_strict_field(fn, t);
     if (sv && sv->type == JSON_TRUE)
       return true;
   }

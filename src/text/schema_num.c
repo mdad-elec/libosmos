@@ -85,7 +85,7 @@ static bool read_num_ex(SchemaCtx *ctx, const char *kw, const Json *j, bool inte
     }
     return true;
   }
-  if (!isfinite(j->f) || (integer && fabs(j->f) > 9007199254740992.0))
+  if (!isfinite(j->f) || (integer && fabs(j->f) >= 9007199254740992.0))
   {
     if (report_err)
       schema_fail(ctx, "schema: '%s' is out of the supported range", kw);
@@ -114,6 +114,18 @@ bool schema_cmp_num(SchemaCtx *ctx, const char *kw, const Json *a, const Json *b
     return false;
   *out = cmp_bound(&ba, &bb);
   return true;
+}
+
+bool schema_num_equal(const Json *a, const Json *b)
+{
+  Bound ba = {0}, bb = {0};
+  if (read_num_ex(NULL, "", a, false, false, &ba) && read_num_ex(NULL, "", b, false, false, &bb))
+    return cmp_bound(&ba, &bb) == 0;
+  if (a->type == JSON_INT && b->type == JSON_INT)
+    return strcmp(a->s, b->s) == 0;
+  const double da = a->type == JSON_INT ? strtod(a->s, NULL) : a->f;
+  const double db = b->type == JSON_INT ? strtod(b->s, NULL) : b->f;
+  return da == db;
 }
 
 /* schema's end on one side (side 1: lower, -1: upper), the tighter of kw and its exclusive form */

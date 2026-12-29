@@ -6,9 +6,9 @@ Resolves [#186](https://github.com/mrsirg97-rgb/libosmos/issues/186) (thanks to 
 
 ### What changes when you upgrade
 
-Chat without tools, and tools under `tool_choice: "auto"` with no `strict`, build no grammar: they run as in 0.38.6. Most of the rest was an HTTP 400 there (forced calls, `response_format` outside DeepSeek and Muse, structured outputs on `/v1/messages`). These requests were accepted before and now behave differently:
+Chat without tools, and tools under `tool_choice: "auto"` with no `strict`, build no grammar: they run as in 0.38.7. Most of the rest was an HTTP 400 there (forced calls, `response_format` outside DeepSeek and Muse, structured outputs on `/v1/messages`). These requests were accepted before and now behave differently:
 
-| Request | 0.38.6 | 0.39.0 |
+| Request | 0.38.7 | 0.39.0 |
 |---|---|---|
 | A tool with `strict: true` | the flag was ignored | its schema is enforced; one that can't be held is a 400 naming why |
 | `parallel_tool_calls: false`, Anthropic `disable_parallel_tool_use: true` | accepted, not enforced | at most one call |
@@ -55,7 +55,7 @@ Some clients set `strict: true` on their own. If one starts to get a 400, the me
 ### Verification
 
 - **Host C, ASan/UBSan/LSan & TSan (`make tests`, `make asan`, `make tsan`):** All host unit & safety tests pass with `-Wall -Wextra -Werror`, zero leaks, zero UB, and zero data races — including new `test_grammar`, `test_schema_grammar`, `test_dialect_grammar` (all 9 model families through their real parsers), expanded `test_gen`, `test_serve_safety` (including `GRAMMAR` protocol, draft-trim, and `VocabSource` tests), and `test_api_safety`.
-- **GPU & API Integration Suites (Strix Halo `gfx1151`):** `bin/gpu/test_argmax_gpu`, `bin/gpu/test_sample_mask_gpu` (added to `CUDA_TESTS` in `cuda.mk`), and `make api-test` (295 run, 28 skipped for shards not installed) all pass.
+- **GPU & API Integration Suites (Strix Halo `gfx1151`):** `bin/gpu/test_argmax_gpu`, `bin/gpu/test_sample_mask_gpu` (added to `CUDA_TESTS` in `cuda.mk`), and `make api-test` (296 run, 28 skipped for shards not installed) all pass.
 - **Live Strix Halo GPU E2E (`bin/osmos-api` + `bin/osmos-serve`):** Verified across **Hy4.1-Flash-INT4** (DFly2.1 + plain: `osmos.capabilities`, `tool_choice=required`/`none`/named `strict: true`, `parallel_tool_calls=false`, KV prefix reuse `283/284` across `auto → none`, `json_object` & `json_schema` greedy + sampled + `reasoning_budget_tokens`, `S=4` 4/4 bit-exact match to `S=1`, Anthropic `/v1/messages` `output_config.format` + `strict` tool, fail-closed 400 on `not`, **0-ULP `plain == DFly2.1`**), **Muse-Glimmer-1.5-30B-INT4** (**0-ULP `plain == DFlash2`**), **Qwen4-35B-A3B-Q4_K_M** (**0-ULP `plain == MTP`**), and **NemoChonk-Nano-95B** (**0-ULP `plain == MTP`** on both `reasoning_effort: none` and `reasoning_effort: low + reasoning_budget_tokens: 32`).
 
 ## [0.38.7]: Muse-Glimmer-1.5 Decode Pass on Strix Halo (Plain `+4%` at 2K, `+8%` at 61K, 0-ULP)

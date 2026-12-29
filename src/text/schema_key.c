@@ -147,6 +147,13 @@ static int cmp_key(const void *a, const void *b)
 int32_t schema_key_except(SchemaCtx *ctx, SchemaKey *keys, size_t n, const GramByteClass *cls)
 {
   KeyCtx k = {.ctx = ctx, .cls = *cls};
+  if (ctx->str_forbid_len > 0)
+  {
+    /* Exclude str_forbid[0] from additional keys so trie prefixes / add_other_bytes cannot split str_forbid across
+       rest_rule's KMP state reset */
+    const unsigned fb0 = (uint8_t)ctx->str_forbid[0];
+    gram_class_clr(&k.cls, fb0 < 0x80u ? fb0 : GRAM_CLASS_NON_ASCII);
+  }
   for (int i = 0; i < KEY_STATES; i++)
     k.rest[i] = -1;
   if (n)

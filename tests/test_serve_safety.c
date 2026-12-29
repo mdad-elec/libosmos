@@ -2671,6 +2671,88 @@ static void test_grammar_protocol(void)
     free(o), free(b64_dead);
   }
 
+  /* 7) Constrained spec=1 == spec=0 parity on (a) post-EOS draft clamp and (b) accepted draft leading to dead state */
+  {
+    /* 7a: drafter proposes [3, 4, 5, 6, 1(EOS), 2] -> clamp stops before EOS (1) so no post-EOS row runs */
+    char in_eos[1024];
+    snprintf(in_eos, sizeof in_eos, "GRAMMAR rid=1 %s\nGEN 16 rid=1 spec=1 grammar=1 2,3\n", b64_imm);
+    Osmos e_eos = {.kv_pages = 8,
+                   .kv_page_tokens = 512,
+                   .vocab = 11,
+                   .block = 6,
+                   .next_tok = 7,
+                   .draft_cnt = 6,
+                   .draft_toks = {3, 4, 5, 6, 1, 2}};
+    int rc = -1;
+    char *o = run_session(&e_eos, 1, true, in_eos, strlen(in_eos), 1, 0, &rc);
+    int32_t got[16];
+    int ng = 0;
+    extract_toks(o, 1, got, &ng, 16);
+    const int32_t want[] = {2, 3, 4, 5, 6, 1};
+    assert(rc == 0 && strstr(o, "ERR ") == NULL && ng == 6 && memcmp(got, want, sizeof want) == 0);
+    assert(e_eos.max_batch_n == 5); /* anchor(2) + 4 drafts(3,4,5,6); EOS(1) and post-EOS(2) clamped out! */
+    free(o);
+
+    /* 7b: grammar ONLY accepts "{\"no\"!" -> prefill emits 2("{"), row 0 accepts 10("\"no\""), row 1 is dead (0 allowed)!
+           spec=1 MUST emit BOTH 2 and 10 before ERR, matching spec=0 bit-for-bit! */
+    GrammarBuilder *b = gram_build_create();
+    const int32_t r = gram_build_rule(b);
+    GRAM_ALT(b, r, gram_build_text(b, "{\"no\"!"));
+    assert(gram_build_set_mode(b, GRAM_MODE_CFG, r) && gram_build_add_stop(b, 1));
+    char derr[OSMOS_ERR] = "";
+    GrammarIr *dir = gram_build_finish(b, derr);
+    gram_build_destroy(b);
+    assert(dir);
+    char *b64_only_dead = grammar_ir_encode_b64(dir, NULL, derr);
+    grammar_ir_destroy(dir);
+    assert(b64_only_dead);
+
+    char in_d0[1024], in_d1[1024];
+    snprintf(in_d0, sizeof in_d0, "GRAMMAR rid=1 %s\nGEN 16 rid=1 spec=0 grammar=1 2,3\n", b64_only_dead);
+    snprintf(in_d1, sizeof in_d1, "GRAMMAR rid=1 %s\nGEN 16 rid=1 spec=1 grammar=1 2,3\n", b64_only_dead);
+    Osmos e_d0 = {.kv_pages = 8, .kv_page_tokens = 512, .vocab = 11, .block = 2, .next_tok = 7};
+    Osmos e_d1 = {.kv_pages = 8, .kv_page_tokens = 512, .vocab = 11, .block = 2, .next_tok = 7, .draft_cnt = 1,
+                  .draft_toks = {10}};
+    int rc0 = -1, rc1 = -1;
+    char *o0 = run_session(&e_d0, 1, true, in_d0, strlen(in_d0), 0, 1, &rc0);
+    char *o1 = run_session(&e_d1, 1, true, in_d1, strlen(in_d1), 0, 1, &rc1);
+    int32_t g0[16], g1[16];
+    int n0 = 0, n1 = 0;
+    extract_toks(o0, 1, g0, &n0, 16);
+    extract_toks(o1, 1, g1, &n1, 16);
+    const int32_t want_dead[] = {2, 10};
+    assert(rc0 == 0 && rc1 == 0 && strstr(o0, "ERR 1 ") != NULL && strstr(o1, "ERR 1 ") != NULL);
+    assert(n0 == 2 && n1 == 2 && memcmp(g0, want_dead, sizeof want_dead) == 0 &&
+           memcmp(g1, want_dead, sizeof want_dead) == 0);
+    free(o0), free(o1), free(b64_only_dead);
+  }
+
+  /* 8) Constrained spec=1 + --draft-widths: grammar clamp runs BEFORE draft_width_budget (never steps up tile for
+        disallowed drafts) */
+  {
+    char in_w[1024];
+    snprintf(in_w, sizeof in_w, "GRAMMAR rid=1 %s\nGEN 16 rid=1 spec=1 grammar=1 2,3\n", b64_imm);
+    /* Drafter proposes [3(valid), 7(BAD), 7, 7]; grammar clamp trims cap from 4 -> 1 before draft_width_budget,
+       keeping batch width at 2 (anchor + 1 valid draft) */
+    Osmos e_w = {.kv_pages = 8,
+                 .kv_page_tokens = 512,
+                 .vocab = 11,
+                 .block = 4,
+                 .next_tok = 7,
+                 .draft_cnt = 4,
+                 .draft_toks = {3, 7, 7, 7},
+                 .draft_widths = {.n = 1, .w = {{2, 100}}, .step = 2, .step_us = 100}};
+    int rc = -1;
+    char *o = run_session(&e_w, 1, true, in_w, strlen(in_w), 1, 0, &rc);
+    int32_t got[16];
+    int ng = 0;
+    extract_toks(o, 1, got, &ng, 16);
+    const int32_t want[] = {2, 3, 4, 5, 6, 1};
+    assert(rc == 0 && strstr(o, "ERR ") == NULL && ng == 6 && memcmp(got, want, sizeof want) == 0);
+    assert(e_w.max_batch_n == 2);
+    free(o);
+  }
+
   g_session_vocab_load = NULL;
   free(b64_imm), free(b64_trig);
   printf("  grammar protocol (framing, STOP drop, NUL rid, spec draft trim, 0-ULP spec parity, THINK_FORCE trigger) ok\n");

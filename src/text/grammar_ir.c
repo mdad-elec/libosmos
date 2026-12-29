@@ -318,18 +318,26 @@ bool grammar_ir_validate(const GrammarIr *ir, int32_t vocab, char err[OSMOS_ERR]
   if (ir->n_rules == 0 || ir->root_rule >= ir->n_rules)
     return osmos_fail(err, "grammar: invalid root rule %u (n_rules=%u)", ir->root_rule, ir->n_rules), false;
 
+  uint32_t alt_cursor = 0;
   for (uint32_t r = 0; r < ir->n_rules; r++)
   {
     const GramRule *ru = &ir->rules[r];
-    if (ru->n_alts == 0 || ru->alt_off > ir->n_alts || ru->n_alts > ir->n_alts - ru->alt_off)
+    if (ru->n_alts == 0 || ru->alt_off != alt_cursor || ru->n_alts > ir->n_alts - alt_cursor)
       return osmos_fail(err, "grammar: invalid rule %u alternatives", r), false;
+    alt_cursor += ru->n_alts;
   }
+  if (alt_cursor != ir->n_alts)
+    return osmos_fail(err, "grammar: unreferenced alternatives in IR"), false;
+  uint32_t elem_cursor = 0;
   for (uint32_t a = 0; a < ir->n_alts; a++)
   {
     const GramAlt *al = &ir->alts[a];
-    if (al->elem_off > ir->n_elems || al->n_elems > ir->n_elems - al->elem_off || al->n_elems > 65535u)
+    if (al->elem_off != elem_cursor || al->n_elems > ir->n_elems - elem_cursor || al->n_elems > 65535u)
       return osmos_fail(err, "grammar: invalid alt %u elements", a), false;
+    elem_cursor += al->n_elems;
   }
+  if (elem_cursor != ir->n_elems)
+    return osmos_fail(err, "grammar: unreferenced elements in IR"), false;
   for (uint32_t i = 0; i < ir->n_elems; i++)
   {
     const GramElem e = ir->elems[i];

@@ -517,16 +517,47 @@ static void call_edges(const Family *f, const Dialect *d, const Tokenizer *tok)
     grammar_ir_destroy(ir), json_free(tools);
   }
 
-  /* Invalid tool name with '<' refused on all tag/XML/Inkling/Muse families; invalid rf_schema refused under TC_REQUIRED */
+  /* Invalid tool name with '<' refused on ALL families (including Mistral 5); DS4 '::' rules; outer strict with inner null */
   {
     const char *bad_t_s = "[{\"type\":\"function\",\"function\":{\"name\":\"bad<name\",\"parameters\":{\"type\":\"object\"}}}]";
     Json *bad_t = json_parse(bad_t_s, strlen(bad_t_s), err);
     assert(bad_t);
     const DialectConstraint dc_t = {.tool_choice = TC_REQUIRED, .tools = bad_t, .prompt_opened_think = f->opened};
     ir = dialect_grammar_build(d, tok, &dc_t, err);
-    if (strcmp(f->name, "mistral5"))
-      expect(f, "tool name with '<' refused", ir == NULL, err);
+    expect(f, "tool name with '<' refused", ir == NULL, err);
     grammar_ir_destroy(ir), json_free(bad_t);
+
+    if (!strcmp(f->name, "ds4"))
+    {
+      static const char *const BAD_DS[] = {"::f", "f::", "a::b::c"};
+      for (int bi = 0; bi < N_OF(BAD_DS); bi++)
+      {
+        char tj[256];
+        snprintf(tj, sizeof tj, "[{\"type\":\"function\",\"function\":{\"name\":\"%s\",\"parameters\":{\"type\":\"object\"}}}]",
+                 BAD_DS[bi]);
+        Json *bt = json_parse(tj, strlen(tj), err);
+        assert(bt);
+        const DialectConstraint dcb = {.tool_choice = TC_REQUIRED, .tools = bt, .prompt_opened_think = f->opened};
+        ir = dialect_grammar_build(d, tok, &dcb, err);
+        expect(f, "ds4 invalid '::' tool name refused", ir == NULL, BAD_DS[bi]);
+        grammar_ir_destroy(ir), json_free(bt);
+      }
+    }
+
+    const char *null_inner_s =
+        "[{\"type\":\"function\",\"strict\":true,\"function\":{\"name\":\"f\",\"strict\":null,"
+        "\"parameters\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"integer\"}},"
+        "\"required\":[\"x\"],\"additionalProperties\":false}}}]";
+    Json *ni = json_parse(null_inner_s, strlen(null_inner_s), err);
+    assert(ni);
+    const DialectConstraint dc_ni = {.tool_choice = TC_AUTO, .tools = ni, .prompt_opened_think = f->opened};
+    expect(f, "outer strict:true honored when function.strict is null", dialect_constraint_active(&dc_ni), null_inner_s);
+    ir = dialect_grammar_build(d, tok, &dc_ni, err);
+    assert(ir);
+    Out bad_ni = {0};
+    put_s(&bad_ni, f->head), put_s(&bad_ni, f->open), put_arg(&bad_ni, f, "notanint", true), put_s(&bad_ni, f->close);
+    expect(f, "outer strict with inner null rejects non-int", !takes(tok, ir, bad_ni.p), bad_ni.p);
+    grammar_ir_destroy(ir), json_free(ni);
 
     tools = tools_of(STR_X);
     const char *bad_rf_s = "{\"not\":{\"type\":\"string\"}}";

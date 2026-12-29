@@ -72,14 +72,17 @@ bool schema_json_dump_restricted(const SchemaCtx *ctx, JsonBuf *out, const char 
   const bool bad_amp = ctx->str_no_amp && memchr(out->p, '&', out->n) != NULL;
   if (!bad_forbid && !bad_amp)
     return true;
-  /* Re-emit escaping '<', ']', '&' as \u00XX so the JSON value is identical while never matching XML/CDATA/entity */
+  /* Re-emit escaping forbidden first byte and '&' as \u00XX inside the string interior so the JSON value is identical
+     while never matching XML/CDATA/entity */
   JsonBuf esc = {0};
   for (size_t i = 0; i < out->n; i++)
   {
     const char ch = out->p[i];
-    if (ch == '&' && ctx->str_no_amp)
+    const bool inside = i > 0 && i + 1u < out->n;
+    if (inside && ch == '&' && ctx->str_no_amp)
       json_puts(&esc, "\\u0026");
-    else if (ctx->str_forbid_len && ch == ctx->str_forbid[0] && (ch == '<' || ch == ']'))
+    else if (inside && bad_forbid && ctx->str_forbid_len && ch == ctx->str_forbid[0] && (unsigned char)ch < 0x80u &&
+             ch != '"' && ch != '\\')
     {
       char u[8];
       snprintf(u, sizeof u, "\\u%04x", (unsigned)(unsigned char)ch);

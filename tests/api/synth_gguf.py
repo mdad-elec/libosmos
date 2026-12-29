@@ -209,7 +209,10 @@ def ensure_ds4_whole(dirpath):
 def ensure_ds4_shard1(dirpath):
     p = os.path.join(dirpath, "synth-ds4-00001-of-00002.gguf")
     if not os.path.exists(p):
-        write_synth_gguf(p, "deepseek41", "deepseek-v3", DS4_SPECIALS, file_type=7)
+        write_synth_gguf(
+            p, "deepseek41", "deepseek-v3", DS4_SPECIALS, file_type=7,
+            extra_kvs=[("split.no", GGUF_UINT32, 0), ("split.count", GGUF_UINT32, 2)],
+        )
     return p
 
 

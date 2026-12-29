@@ -196,10 +196,40 @@ static void add_json_schema(ParamCtx *p, const Json *schema)
     add_to(p, &p->json, false, gram_elem_rule(r));
     return;
   }
-  const int32_t r_bare = compile_json_restricted(p, schema, f->forbid, f->forbid_len, true);
-  const int32_t r_cdata = compile_json_restricted(p, schema, CDATA_CLOSE, strlen(CDATA_CLOSE), false);
-  add_to(p, &p->json, false, gram_elem_rule(r_bare));
-  add_to(p, &p->json, true, gram_elem_rule(r_cdata));
+  /* On CDATA dialects (MC5), bare forbids '&' + f->forbid while CDATA forbids ']]>'. Probe on a scratch builder so a
+     schema valid in only one framing (e.g. format:"uri" in CDATA or pattern:"^a]]>b$" bare) doesn't poison p->s->b */
+  bool bare_ok = false, cdata_ok = false;
+  char bare_err[OSMOS_ERR] = "", cdata_err[OSMOS_ERR] = "";
+  for (int mode = 0; mode < 2; mode++)
+  {
+    GrammarBuilder *probe = gram_build_create();
+    if (!probe)
+    {
+      schema_fail(p->s, "schema: out of memory");
+      return;
+    }
+    SchemaCtx sub;
+    schema_ctx_init(&sub, probe, p->s->root);
+    sub.str_forbid = mode ? CDATA_CLOSE : f->forbid;
+    sub.str_forbid_len = mode ? strlen(CDATA_CLOSE) : f->forbid_len;
+    sub.str_no_amp = (mode == 0);
+    (void)schema_compile_node(&sub, schema);
+    const bool ok = schema_ctx_end(&sub, 0, mode ? cdata_err : bare_err) == 0;
+    gram_build_destroy(probe);
+    if (mode == 0)
+      bare_ok = ok;
+    else
+      cdata_ok = ok;
+  }
+  if (!bare_ok && !cdata_ok)
+  {
+    schema_fail(p->s, "%s", cdata_err[0] ? cdata_err : bare_err);
+    return;
+  }
+  if (bare_ok)
+    add_to(p, &p->json, false, gram_elem_rule(compile_json_restricted(p, schema, f->forbid, f->forbid_len, true)));
+  if (cdata_ok)
+    add_to(p, &p->json, true, gram_elem_rule(compile_json_restricted(p, schema, CDATA_CLOSE, strlen(CDATA_CLOSE), false)));
 }
 
 /* whether const / enum leaves a value of the types in mask that also satisfies sibling constraints */
@@ -242,6 +272,7 @@ static void add_param(ParamCtx *p, const Json *schema, uint32_t depth)
 
   const Json *any = json_get(flat, "anyOf"), *one = json_get(flat, "oneOf"), *alts = any ? any : one;
   const char *kw = any ? "anyOf" : "oneOf";
+  const Json *cv = json_get(flat, "const"), *en = json_get(flat, "enum");
   if (any && one)
     schema_fail(s, "schema: combining both 'anyOf' and 'oneOf' in one schema is not supported");
   if (alts && (alts->type != JSON_ARRAY || !alts->n))
@@ -249,10 +280,9 @@ static void add_param(ParamCtx *p, const Json *schema, uint32_t depth)
     schema_fail(s, "schema: '%s' must be a non-empty array", kw);
     return;
   }
-  const Json *en = json_get(flat, "enum");
   if (en && (en->type != JSON_ARRAY || !en->n))
     schema_fail(s, "schema: 'enum' must be a non-empty array");
-  if (alts)
+  if (alts && !cv && !en)
   {
     const Json *base = schema_keep(s, schema_without(s, flat, kw));
     const Json **eff = calloc(alts->n, sizeof *eff);
@@ -275,7 +305,6 @@ static void add_param(ParamCtx *p, const Json *schema, uint32_t depth)
   uint32_t mask = 0;
   if (!gram_build_ok(s->b) || !schema_type_mask(s, flat, &mask))
     return;
-  const Json *cv = json_get(flat, "const");
   if (cv && en)
   {
     bool in_enum = false;

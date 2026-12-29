@@ -27,12 +27,14 @@ GrammarState *grammar_state_create(const GrammarIr *ir, char err[OSMOS_ERR])
   if (!st)
     return osmos_fail(err, "grammar: out of memory"), NULL;
   st->ir = ir;
-  if (!grammar_state_reset(st))
+  if (!grammar_state_reset(st) ||
+      (!st->triggered && ir->mode == GRAM_MODE_CFG && (!gram_ss_init_root(ir, &st->scratch) || st->scratch.overflowed)))
   {
-    const bool ovf = st->cur.overflowed;
+    const bool ovf = st->cur.overflowed || st->scratch.overflowed;
     grammar_state_destroy(st);
     return osmos_fail(err, "%s", ovf ? "grammar: stack limit exceeded" : "grammar: out of memory"), NULL;
   }
+  gram_ss_clear(&st->scratch);
   return st;
 }
 

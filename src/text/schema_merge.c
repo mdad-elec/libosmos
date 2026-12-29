@@ -122,54 +122,59 @@ const Json *schema_resolve_ref(SchemaCtx *ctx, const char *ref)
     return schema_fail(ctx, "schema: external $ref '%s' is not supported", ref ? ref : ""), NULL;
   if (ref[1] == '\0')
     return ctx->root;
-  if (ref[1] != '/')
+
+  /* Step 1 (RFC 6901 §6): percent-decode the full URI fragment before splitting on '/' */
+  char dec[1024];
+  size_t dlen = 0;
+  for (const char *q = ref + 1; *q; q++)
+  {
+    if (dlen + 1u >= sizeof dec)
+      return schema_fail(ctx, "schema: $ref pointer too long"), NULL;
+    if (*q == '%')
+    {
+      const int h0 = q[1] ? ref_hex(q[1]) : -1;
+      const int h1 = h0 >= 0 && q[2] ? ref_hex(q[2]) : -1;
+      if (h0 < 0 || h1 < 0)
+        return schema_fail(ctx, "schema: invalid percent-escape in $ref '%s'", ref), NULL;
+      const unsigned char byte = (unsigned char)((h0 << 4) | h1);
+      if (byte == 0)
+        return schema_fail(ctx, "schema: embedded NUL in $ref"), NULL;
+      dec[dlen++] = (char)byte;
+      q += 2u;
+    }
+    else
+      dec[dlen++] = *q;
+  }
+  dec[dlen] = '\0';
+  if (dec[0] != '/')
     return schema_fail(ctx, "schema: invalid JSON Pointer $ref '%s'", ref), NULL;
 
+  /* Step 2: split decoded JSON Pointer on '/' and unescape ~1 / ~0 per segment */
   const Json *cur = ctx->root;
-  const char *p = ref + 2;
+  const char *p = dec + 1;
   while (cur)
   {
     const char *slash = strchr(p, '/');
     const size_t raw_len = slash ? (size_t)(slash - p) : strlen(p);
-    /* Step 1: RFC 6901 §6 URI fragment percent-decoding into dec[], then Step 2: ~1 / ~0 unescaping */
-    char dec[256], seg[256];
-    size_t dlen = 0, slen = 0;
+    char seg[256];
+    size_t slen = 0;
     for (size_t i = 0; i < raw_len; i++)
-    {
-      if (dlen + 1u >= sizeof dec)
-        return schema_fail(ctx, "schema: $ref segment too long"), NULL;
-      if (p[i] == '%')
-      {
-        const int h0 = i + 1u < raw_len ? ref_hex(p[i + 1u]) : -1;
-        const int h1 = i + 2u < raw_len ? ref_hex(p[i + 2u]) : -1;
-        if (h0 < 0 || h1 < 0)
-          return schema_fail(ctx, "schema: invalid percent-escape in $ref '%s'", ref), NULL;
-        const unsigned char byte = (unsigned char)((h0 << 4) | h1);
-        if (byte == 0)
-          return schema_fail(ctx, "schema: embedded NUL in $ref"), NULL;
-        dec[dlen++] = (char)byte;
-        i += 2u;
-      }
-      else
-        dec[dlen++] = p[i];
-    }
-    for (size_t i = 0; i < dlen; i++)
     {
       if (slen + 1u >= sizeof seg)
         return schema_fail(ctx, "schema: $ref segment too long"), NULL;
-      if (dec[i] == '~')
+      if (p[i] == '~')
       {
-        if (i + 1u >= dlen)
+        if (i + 1u >= raw_len)
           return schema_fail(ctx, "schema: trailing '~' in $ref '%s'", ref), NULL;
-        if (dec[i + 1u] == '1')
+        if (p[i + 1u] == '1')
           seg[slen++] = '/', i++;
-        else if (dec[i + 1u] == '0')
+        else if (p[i + 1u] == '0')
           seg[slen++] = '~', i++;
         else
           return schema_fail(ctx, "schema: invalid escape in $ref '%s'", ref), NULL;
       }
       else
-        seg[slen++] = dec[i];
+        seg[slen++] = p[i];
     }
     seg[slen] = '\0';
 
@@ -260,13 +265,7 @@ bool schema_json_equal(const Json *a, const Json *b)
   if (!a || !b)
     return a == b;
   if ((a->type == JSON_INT || a->type == JSON_FLOAT) && (b->type == JSON_INT || b->type == JSON_FLOAT))
-  {
-    const double da = a->type == JSON_INT ? strtod(a->s, NULL) : a->f;
-    const double db = b->type == JSON_INT ? strtod(b->s, NULL) : b->f;
-    if (a->type == JSON_INT && b->type == JSON_INT)
-      return strcmp(a->s, b->s) == 0;
-    return da == db;
-  }
+    return schema_num_equal(a, b);
   if (a->type != b->type)
     return false;
   switch (a->type)
@@ -372,14 +371,13 @@ Json *schema_json_clone(const Json *j)
   return c;
 }
 
-bool schema_json_obj_set(Json *obj, const char *key, Json *val)
+bool schema_json_obj_set_len(Json *obj, const char *key, size_t kl, Json *val)
 {
   if (!obj || !val)
     return json_free(val), false;
-  const size_t kl = strlen(key);
   for (size_t i = 0; i < obj->n; i++)
   {
-    if (obj->klen[i] == kl && memcmp(obj->key[i], key, kl) == 0)
+    if (obj->klen[i] == kl && (kl == 0 || memcmp(obj->key[i], key, kl) == 0))
     {
       json_free(obj->item[i]);
       obj->item[i] = val;
@@ -404,12 +402,19 @@ bool schema_json_obj_set(Json *obj, const char *key, Json *val)
   char *kc = malloc(kl + 1u);
   if (!kc)
     return json_free(val), false;
-  memcpy(kc, key, kl + 1u);
+  if (kl)
+    memcpy(kc, key, kl);
+  kc[kl] = '\0';
   obj->key[obj->n] = kc;
   obj->klen[obj->n] = kl;
   obj->item[obj->n] = val;
   obj->n = n;
   return true;
+}
+
+bool schema_json_obj_set(Json *obj, const char *key, Json *val)
+{
+  return schema_json_obj_set_len(obj, key, strlen(key), val);
 }
 
 static bool json_arr_push(Json *arr, Json *val)
@@ -513,7 +518,7 @@ static Json *merge_properties(SchemaCtx *ctx, const Json *a, const Json *b, uint
   {
     const Json *old = json_get_len(out, b->key[i], b->klen[i]);
     Json *sub = old ? schema_merge_two(ctx, old, b->item[i], depth) : schema_json_clone(b->item[i]);
-    if (!schema_json_obj_set(out, b->key[i], sub))
+    if (!schema_json_obj_set_len(out, b->key[i], b->klen[i], sub))
       return json_free(out), NULL;
   }
   return out;
@@ -681,6 +686,14 @@ static bool scope_branch_arr(SchemaCtx *ctx, const Json *owner, Json *peer, uint
     json_free(pf->item[i]);
     pf->item[i] = merged;
   }
+  if (!strcmp(pf_key, "items"))
+  {
+    /* Normalize Draft-7 tuple 'items' to 'prefixItems' so owner's schema 'items' merges cleanly for indices >= pf->n */
+    Json *pf_copy = schema_json_clone(pf);
+    if (!pf_copy || !schema_json_obj_set(peer, "prefixItems", pf_copy))
+      return schema_fail(ctx, "schema: out of memory"), false;
+    json_obj_del(peer, "items", 5);
+  }
   return true;
 }
 
@@ -703,8 +716,9 @@ Json *schema_merge_two(SchemaCtx *ctx, const Json *a_raw, const Json *b_raw, uin
   for (size_t i = 0; ok && i < b->n; i++)
   {
     const Json *old = json_get_len(a, b->key[i], b->klen[i]);
-    ok = schema_json_obj_set(a, b->key[i], old ? merge_keyword(ctx, b->key[i], old, b->item[i], depth + 1u)
-                                               : schema_json_clone(b->item[i]));
+    ok = schema_json_obj_set_len(a, b->key[i], b->klen[i],
+                                 old ? merge_keyword(ctx, b->key[i], old, b->item[i], depth + 1u)
+                                     : schema_json_clone(b->item[i]));
   }
   json_free(b);
   if (ok)
@@ -744,22 +758,26 @@ static bool effective_mask(SchemaCtx *ctx, const Json *s, uint32_t *out)
     return *out = 0, true;
   if (s->type == JSON_TRUE)
     return *out = TY_ALL, true;
-  uint32_t m = TY_ALL;
-  if (!schema_type_mask(ctx, s, &m))
-    return false;
   const Json *cv = json_get(s, "const"), *en = json_get(s, "enum");
-  if (cv)
+  uint32_t m = TY_ALL;
+  if (cv || en)
   {
-    const uint32_t vb = value_type_bit(cv);
-    m &= (vb == TY_INTEGER && (m & TY_NUMBER)) ? TY_INTEGER : vb;
+    /* const/enum without explicit 'type' permits any type (matching schema_grammar.c:add_node) */
+    const Json *jt = json_get(s, "type");
+    if (jt && !schema_parse_type_mask(ctx, jt, &m))
+      return false;
   }
+  else if (!schema_type_mask(ctx, s, &m))
+    return false;
+  if (m & TY_NUMBER)
+    m |= TY_INTEGER;
+  if (cv)
+    m &= value_type_bit(cv);
   else if (en && en->type == JSON_ARRAY)
   {
     uint32_t em = 0;
     for (size_t i = 0; i < en->n; i++)
       em |= value_type_bit(en->item[i]);
-    if (em & TY_INTEGER)
-      em |= (m & TY_NUMBER);
     m &= em;
   }
   *out = m;
@@ -794,21 +812,35 @@ static bool schemas_disjoint(SchemaCtx *ctx, const Json *a_raw, const Json *b_ra
   if (a->type == JSON_TRUE || b->type == JSON_TRUE)
     return false;
 
-  /* Unwrap nested anyOf / oneOf */
-  const Json *aa = json_get(a, "anyOf") ? json_get(a, "anyOf") : json_get(a, "oneOf");
+  /* Unwrap nested anyOf / oneOf WITH outer siblings merged into each sub-branch (matches add_node semantics) */
+  const char *akw = json_get(a, "anyOf") ? "anyOf" : json_get(a, "oneOf") ? "oneOf" : NULL;
+  const Json *aa = akw ? json_get(a, akw) : NULL;
   if (aa && aa->type == JSON_ARRAY && aa->n > 0)
   {
+    const Json *base = schema_keep(ctx, schema_without(ctx, a, akw));
+    if (!base)
+      return false;
     for (size_t i = 0; i < aa->n; i++)
-      if (!schemas_disjoint(ctx, aa->item[i], b, depth + 1u))
+    {
+      const Json *sub = base->n ? schema_keep(ctx, schema_merge_two(ctx, base, aa->item[i], 0)) : aa->item[i];
+      if (!sub || !schemas_disjoint(ctx, sub, b, depth + 1u))
         return false;
+    }
     return true;
   }
-  const Json *ba = json_get(b, "anyOf") ? json_get(b, "anyOf") : json_get(b, "oneOf");
+  const char *bkw = json_get(b, "anyOf") ? "anyOf" : json_get(b, "oneOf") ? "oneOf" : NULL;
+  const Json *ba = bkw ? json_get(b, bkw) : NULL;
   if (ba && ba->type == JSON_ARRAY && ba->n > 0)
   {
+    const Json *base = schema_keep(ctx, schema_without(ctx, b, bkw));
+    if (!base)
+      return false;
     for (size_t i = 0; i < ba->n; i++)
-      if (!schemas_disjoint(ctx, a, ba->item[i], depth + 1u))
+    {
+      const Json *sub = base->n ? schema_keep(ctx, schema_merge_two(ctx, base, ba->item[i], 0)) : ba->item[i];
+      if (!sub || !schemas_disjoint(ctx, a, sub, depth + 1u))
         return false;
+    }
     return true;
   }
 
@@ -1089,6 +1121,9 @@ static bool val_matches_rec(SchemaCtx *ctx, const Json *s_raw, const Json *v, bo
     const Json *pf = json_get(s, "prefixItems"), *it = json_get(s, "items");
     if (pf && pf->type != JSON_ARRAY)
       return schema_fail(ctx, "schema: 'prefixItems' must be an array"), false;
+    if (it && it->type != JSON_OBJECT && it->type != JSON_TRUE && it->type != JSON_FALSE &&
+        !(!pf && it->type == JSON_ARRAY))
+      return schema_fail(ctx, "schema: 'items' must be a schema or boolean"), false;
     const Json *places = pf ? pf : (it && it->type == JSON_ARRAY ? it : NULL);
     const Json *rest = (!pf && it && it->type == JSON_ARRAY) ? NULL : it;
     for (size_t i = 0; i < v->n; i++)

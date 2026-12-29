@@ -205,7 +205,8 @@ static void add_node(SchemaCtx *ctx, const Json *schema, int32_t r)
       add_node(ctx, merged, r);
     return;
   }
-  if (any || one)
+  const Json *cv = json_get(schema, "const"), *en = json_get(schema, "enum");
+  if ((any || one) && !cv && !en)
   {
     const Json *alts = any ? any : one;
     const char *kw = any ? "anyOf" : "oneOf";
@@ -237,7 +238,6 @@ static void add_node(SchemaCtx *ctx, const Json *schema, int32_t r)
   uint32_t mask = TY_ALL;
   if (!schema_type_mask(ctx, schema, &mask))
     return;
-  const Json *cv = json_get(schema, "const"), *en = json_get(schema, "enum");
   const uint32_t said = json_get(schema, "type") ? mask : TY_ALL;
   if (cv)
     add_const(ctx, r, schema, cv, en, said);

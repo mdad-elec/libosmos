@@ -113,9 +113,11 @@ typedef struct DfsCtx
 {
   const GrammarIr *ir;
   const VocabTrie *vt;
+  const GramStackSet *root_ss;
   GramDfa *dfa;
   int32_t limit_vocab;
   uint32_t *allow_mask;
+  uint32_t n_until;        /* active GRAM_UNTIL_TOK stacks in root_ss */
   uint8_t fast_skip_flags; /* 0 = no subtree skipping */
   GramStackSet *levels;    /* levels[d]: the own set at depth d */
   GramStackSet tmp;
@@ -185,8 +187,26 @@ static void dfs_walk_iter(DfsCtx *ctx, Cursor root_cur, DfsFrame *stk)
       alive = cursor_step(ctx, &at, eb[b], &ctx->levels[sp]);
     if (alive)
     {
+      const GramStackSet *ss = cursor_set(ctx, at);
       for (uint32_t i = 0; i < ch->term_n; i++)
-        set_bit(ctx->allow_mask, ctx->vt->term_toks[ch->term_off + i], ctx->limit_vocab);
+      {
+        const int32_t tid = ctx->vt->term_toks[ch->term_off + i];
+        if (ctx->n_until > 0 && ss->n_stacks + ctx->n_until > GRAM_MAX_STACKS)
+        {
+          if (!gram_ss_step_tok(ctx->ir, ctx->root_ss, tid, &ctx->tmp))
+          {
+            ctx->failed = true;
+            return;
+          }
+          if (ctx->tmp.overflowed || !gram_ss_merge(&ctx->tmp, ss) || ctx->tmp.overflowed)
+          {
+            clear_bit(ctx->allow_mask, tid, ctx->limit_vocab);
+            ctx->failed = true;
+            return;
+          }
+        }
+        set_bit(ctx->allow_mask, tid, ctx->limit_vocab);
+      }
       if (ch->n_children > 0)
         stk[sp++] = (DfsFrame){ch_idx, 0, at};
     }
@@ -195,7 +215,7 @@ static void dfs_walk_iter(DfsCtx *ctx, Cursor root_cur, DfsFrame *stk)
 
 /* the tokens the walk finds from set, added to allow_mask */
 static bool walk_vocab(const GrammarIr *ir, const VocabTrie *vt, const GramStackSet *set, GramDfa *dfa,
-                       int32_t limit_vocab, uint8_t skip_flags, uint32_t *allow_mask)
+                       int32_t limit_vocab, uint32_t n_until, uint8_t skip_flags, uint32_t *allow_mask)
 {
   GramDfa own_dfa = {0};
   if (!dfa)
@@ -211,8 +231,8 @@ static bool walk_vocab(const GrammarIr *ir, const VocabTrie *vt, const GramStack
   const uint32_t n_lv = vt->max_depth + 2u;
   GramStackSet *levels = calloc(n_lv, sizeof *levels);
   DfsFrame *stk = malloc(n_lv * sizeof *stk);
-  DfsCtx ctx = {.ir = ir, .vt = vt, .dfa = dfa, .limit_vocab = limit_vocab, .allow_mask = allow_mask,
-                .fast_skip_flags = skip_flags, .levels = levels, .failed = !levels || !stk};
+  DfsCtx ctx = {.ir = ir, .vt = vt, .root_ss = set, .dfa = dfa, .limit_vocab = limit_vocab, .allow_mask = allow_mask,
+                .n_until = n_until, .fast_skip_flags = skip_flags, .levels = levels, .failed = !levels || !stk};
   if (!ctx.failed)
     dfs_walk_iter(&ctx, root_cur, stk);
   for (uint32_t i = 0; levels && i < n_lv; i++)
@@ -348,10 +368,31 @@ static bool mask_is_trig_tok(const GrammarIr *ir, int32_t tok_id)
   return false;
 }
 
+static bool step_bytes_into(const GrammarIr *ir, const GramStackSet *in, const uint8_t *bytes, size_t len,
+                            GramStackSet *out)
+{
+  GramStackSet a = {0}, b = {0};
+  if (!gram_ss_copy(&a, in))
+    return false;
+  for (size_t i = 0; i < len; i++)
+  {
+    if (!gram_ss_step_byte(ir, &a, bytes[i], &b))
+      return gram_ss_free(&a), gram_ss_free(&b), false;
+    GramStackSet sw = a;
+    a = b, b = sw;
+    if (a.overflowed || (a.n_stacks == 0 && !a.can_stop))
+      break;
+  }
+  gram_ss_free(&b);
+  gram_ss_free(out);
+  *out = a;
+  return true;
+}
+
 static bool verify_direct_toks(const GrammarIr *ir, const GrammarState *st, const VocabTrie *vt, int32_t limit_vocab,
                                uint32_t *allow_mask, bool include_until)
 {
-  GramStackSet tmp = {0};
+  GramStackSet tmp = {0}, bout = {0};
   bool ok = true;
   for (uint32_t s = 0; ok && s < st->cur.n_stacks; s++)
   {
@@ -375,10 +416,27 @@ static bool verify_direct_toks(const GrammarIr *ir, const GrammarState *st, cons
       ok = false;
       break;
     }
-    if ((tmp.n_stacks > 0 || tmp.can_stop) && grammar_state_allows_token(st, vt, tid))
+    if (!vt->is_special[tid] && vt->piece_len[tid] > 0)
+    {
+      if (!step_bytes_into(ir, &st->cur, vt->piece_bytes + vt->piece_off[tid], vt->piece_len[tid], &bout))
+      {
+        ok = false;
+        break;
+      }
+      if (bout.overflowed ||
+          ((bout.n_stacks > 0 || bout.can_stop) && (!gram_ss_merge(&tmp, &bout) || tmp.overflowed)))
+      {
+        clear_bit(allow_mask, tid, limit_vocab);
+        ok = false;
+        break;
+      }
+    }
+    if (tmp.n_stacks > 0 || tmp.can_stop || (st->cur.can_stop && gram_ir_is_stop(ir, tid)))
       set_bit(allow_mask, tid, limit_vocab);
+    else
+      clear_bit(allow_mask, tid, limit_vocab);
   }
-  gram_ss_free(&tmp);
+  gram_ss_free(&tmp), gram_ss_free(&bout);
   return ok;
 }
 
@@ -481,20 +539,32 @@ bool grammar_state_mask(const GrammarState *st, const VocabTrie *vt, int32_t mas
 
     if (has_until_tok)
     {
+      uint32_t n_until = 0;
+      for (uint32_t s = 0; s < st->cur.n_stacks; s++)
+      {
+        const uint32_t off = st->cur.off[s];
+        const uint32_t depth = st->cur.off[s + 1u] - off;
+        const GramFrame top = st->cur.frames[off + depth - 1u];
+        if (ir->elems[ir->alts[top.alt].elem_off + top.elem].kind == GRAM_UNTIL_TOK)
+          n_until++;
+      }
       fill_valid_vocab(allow_mask, vt->vocab, mask_vocab);
       for (uint32_t i = 0; i < ir->n_bans; i++)
         clear_bit(allow_mask, ir->ban_tokens[i], limit_vocab);
-      if (!st->cur.can_stop)
+      if (st->cur.can_stop)
+        for (uint32_t i = 0; i < ir->n_stops; i++)
+          set_bit(allow_mask, ir->stop_tokens[i], limit_vocab);
+      else
         for (uint32_t i = 0; i < ir->n_stops; i++)
           clear_bit(allow_mask, ir->stop_tokens[i], limit_vocab);
-      if (!verify_direct_toks(ir, st, vt, limit_vocab, allow_mask, true))
-        return false;
-      /* If sibling byte stacks exist alongside GRAM_UNTIL_TOK, check cleared normal stop/ban tokens & byte overflows */
+      /* If sibling byte stacks exist alongside GRAM_UNTIL_TOK, check cleared normal stop/ban tokens & merge overflows */
       if ((first.bits[0] | first.bits[1] | first.bits[2] | first.bits[3]) != 0 && vt->n_nodes > 0)
       {
-        if (!walk_vocab(ir, vt, &st->cur, cache ? &cache->dfa : NULL, limit_vocab, 0, allow_mask))
+        if (!walk_vocab(ir, vt, &st->cur, cache ? &cache->dfa : NULL, limit_vocab, n_until, 0, allow_mask))
           return false;
       }
+      if (!verify_direct_toks(ir, st, vt, limit_vocab, allow_mask, true))
+        return false;
     }
     else
     {
@@ -524,7 +594,11 @@ bool grammar_state_mask(const GrammarState *st, const VocabTrie *vt, int32_t mas
           clear_bit(allow_mask, vt->by_chars[i], limit_vocab);
       }
 
-      /* Direct GRAM_TOK matches (verified against overflow) */
+      if ((first.bits[0] | first.bits[1] | first.bits[2] | first.bits[3]) != 0 && vt->n_nodes > 0 &&
+          !walk_vocab(ir, vt, &st->cur, cache ? &cache->dfa : NULL, limit_vocab, 0, skip_flags, allow_mask))
+        return false;
+
+      /* Direct GRAM_TOK matches (verified against token+byte merge overflow after walk_vocab) */
       if (!verify_direct_toks(ir, st, vt, limit_vocab, allow_mask, false))
         return false;
 
@@ -532,10 +606,6 @@ bool grammar_state_mask(const GrammarState *st, const VocabTrie *vt, int32_t mas
       if (st->cur.can_stop)
         for (uint32_t i = 0; i < ir->n_stops; i++)
           set_bit(allow_mask, ir->stop_tokens[i], limit_vocab);
-
-      if ((first.bits[0] | first.bits[1] | first.bits[2] | first.bits[3]) != 0 && vt->n_nodes > 0 &&
-          !walk_vocab(ir, vt, &st->cur, cache ? &cache->dfa : NULL, limit_vocab, skip_flags, allow_mask))
-        return false;
     }
   }
 

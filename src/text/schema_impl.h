@@ -119,6 +119,7 @@ bool schema_parse_nonneg_int(SchemaCtx *ctx, const Json *j, const char *kw, uint
 Json *schema_json_clone(const Json *j);
 Json *schema_json_type_of_mask(uint32_t mask); /* a "type" array */
 bool schema_json_obj_set(Json *obj, const char *key, Json *val);
+bool schema_json_obj_set_len(Json *obj, const char *key, size_t klen, Json *val);
 Json *schema_resolve_and_flatten(SchemaCtx *ctx, const Json *s, uint32_t depth);
 Json *schema_merge_two(SchemaCtx *ctx, const Json *a_raw, const Json *b_raw, uint32_t depth);
 bool schema_check_oneof_disjoint(SchemaCtx *ctx, const Json *const *branches, size_t n);
@@ -143,6 +144,7 @@ int32_t schema_compile_array(SchemaCtx *ctx, const Json *schema);
 
 int32_t schema_compile_number(SchemaCtx *ctx, const Json *schema, bool integer); /* schema_num.c */
 bool schema_cmp_num(SchemaCtx *ctx, const char *kw, const Json *a, const Json *b, int *out);
+bool schema_num_equal(const Json *a, const Json *b);
 
 /* schema_regex.c. raw_mode == false: matches JSON-escaped string content (WITHOUT surrounding quotes)
  * raw_mode == true:  matches raw unescaped UTF-8 string content */

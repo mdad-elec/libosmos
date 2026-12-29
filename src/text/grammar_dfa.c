@@ -48,19 +48,40 @@ static bool dfa_grow(GramDfa *d)
   return true;
 }
 
+static size_t dfa_table_bytes(uint32_t cap)
+{
+  return (size_t)cap * (sizeof(GramStackSet *) + sizeof(int32_t[256]) + 2u * sizeof(uint32_t));
+}
+
+static size_t ss_alloc_bytes(uint32_t n_frames)
+{
+  uint32_t cap = 64u;
+  while (cap < n_frames)
+    cap *= 2u;
+  return sizeof(GramStackSet) + (size_t)cap * sizeof(GramFrame);
+}
+
 int32_t gram_dfa_state(GramDfa *d, const GramStackSet *ss)
 {
-  if (d->n == d->cap && d->cap < DFA_MAX_STATES && !dfa_grow(d))
-    return GRAM_DFA_OOM;
-  uint32_t k = (uint32_t)(ss->hash & (d->n_slots - 1u));
-  for (; d->slots[k]; k = (k + 1u) & (d->n_slots - 1u))
-    if (gram_ss_equal(d->states[d->slots[k] - 1u], ss))
-      return (int32_t)d->slots[k] - 1;
+  if (d->n_slots)
+  {
+    uint32_t k = (uint32_t)(ss->hash & (d->n_slots - 1u));
+    for (; d->slots[k]; k = (k + 1u) & (d->n_slots - 1u))
+      if (gram_ss_equal(d->states[d->slots[k] - 1u], ss))
+        return (int32_t)d->slots[k] - 1;
+  }
   if (d->n == DFA_MAX_STATES)
     return GRAM_DFA_FULL;
-  const size_t sb = sizeof(GramStackSet) + (size_t)ss->off[ss->n_stacks] * sizeof(GramFrame) + sizeof(int32_t[256]);
-  if (sb > DFA_MAX_BYTES || d->bytes > DFA_MAX_BYTES - sb)
+  const uint32_t next_cap = d->n == d->cap ? (d->cap ? d->cap * 2u : DFA_INIT_STATES) : d->cap;
+  const size_t grow_b = d->n == d->cap ? dfa_table_bytes(next_cap) - dfa_table_bytes(d->cap) : 0u;
+  const size_t sb = ss_alloc_bytes(ss->off[ss->n_stacks]);
+  if (grow_b > DFA_MAX_BYTES || sb > DFA_MAX_BYTES - grow_b || d->bytes > DFA_MAX_BYTES - grow_b - sb)
     return GRAM_DFA_FULL;
+  if (d->n == d->cap && !dfa_grow(d))
+    return GRAM_DFA_OOM;
+  uint32_t k = (uint32_t)(ss->hash & (d->n_slots - 1u));
+  while (d->slots[k])
+    k = (k + 1u) & (d->n_slots - 1u);
   GramStackSet *s = calloc(1, sizeof *s);
   if (!s || !gram_ss_copy(s, ss))
     return free(s), GRAM_DFA_OOM;
@@ -68,7 +89,7 @@ int32_t gram_dfa_state(GramDfa *d, const GramStackSet *ss)
     d->next[d->n][b] = GRAM_DFA_UNKNOWN;
   d->states[d->n] = s;
   d->slots[k] = d->n + 1u;
-  d->bytes += sb;
+  d->bytes += grow_b + sb;
   return (int32_t)d->n++;
 }
 

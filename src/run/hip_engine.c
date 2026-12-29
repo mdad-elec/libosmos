@@ -663,7 +663,10 @@ bool osmos_greedy_masked(Osmos *e, uint32_t row0, uint32_t rows, const uint32_t 
   {
     const uint32_t nr = rows - off < e->mask_cap ? rows - off : e->mask_cap;
     if (!stage_masks(e, mask, mask_stride, off, nr, st))
+    {
+      (void)sample_wait(&k, st);
       return osmos_fail(err, "a GPU call failed (a masked greedy token)");
+    }
     if (!ops_argmax_masked(dev + (uint64_t)off * k.V, e->vocab, nr, k.V, e->dmask, words, e->dpick, e->arg_scr,
                            k.stream) ||
         hipMemcpyAsync(e->hpick, e->dpick, (size_t)nr * sizeof *ids, hipMemcpyDeviceToHost, st) != hipSuccess ||
@@ -729,7 +732,10 @@ bool osmos_sample_masked(Osmos *e, uint32_t row0, uint32_t rows, const OsmosSamp
     for (uint32_t i = 0; i < nr; i++)
       u[i] = ops_draw_uniform(seeds ? seeds[off + i] : s->seed, pos ? pos[off + i] : pos0 + off + i);
     if (!stage_masks(e, mask, mask_stride, off, nr, st))
+    {
+      (void)sample_wait(&k, st);
       return osmos_fail(err, "a GPU call failed (a masked sampled token)");
+    }
     if (!ops_sample_masked_batch(dev + (uint64_t)off * k.V, e->vocab, nr, k.V, s->temperature, s->top_p, s->top_k,
                                  s->min_p, u, e->dmask, words, e->dpick, e->samp_scr, k.stream) ||
         hipMemcpyAsync(e->hpick, e->dpick, (size_t)nr * sizeof *ids, hipMemcpyDeviceToHost, st) != hipSuccess ||

@@ -562,6 +562,113 @@ static void test_audit_hardening(void)
   assert(!compile("{\"$defs\":{\"x~\":{\"type\":\"integer\"}},\"$ref\":\"#/$defs/x~\"}", err) && err[0]);
   assert(!compile("{\"anyOf\":[{\"type\":\"integer\"}],\"$ref\":\"#/anyOf/01\"}", err) && err[0]);
   check("{\"$defs\":{\"a b\":{\"type\":\"integer\"}},\"$ref\":\"#/$defs/a%20b\"}", "42", true);
+
+  /* 9. oneOf effective_mask (number + int const, omitted type + enum) and nested anyOf soundness + discriminated union */
+  assert(!compile("{\"oneOf\":[{\"type\":\"number\",\"const\":1},{\"type\":\"number\"}]}", err) && strstr(err, "oneOf"));
+  assert(!compile("{\"oneOf\":[{\"minimum\":0,\"enum\":[\"none\",1]},{\"type\":\"string\"}]}", err) && strstr(err, "oneOf"));
+  assert(!compile("{\"oneOf\":[{\"minLength\":1,\"anyOf\":[{\"minimum\":5},{\"maximum\":-5}]},{\"type\":\"string\"}]}", err) &&
+         strstr(err, "oneOf"));
+  check("{\"oneOf\":[{\"type\":\"object\",\"properties\":{\"kind\":{\"const\":\"a\"},\"v\":{\"anyOf\":[{\"type\":\"integer\"},"
+        "{\"type\":\"string\"}]}},\"required\":[\"kind\",\"v\"]},{\"type\":\"object\",\"properties\":{\"kind\":{\"const\":\"b\"}},"
+        "\"required\":[\"kind\"]}]}",
+        "{\"kind\":\"a\",\"v\":\"hi\"}", true);
+  check("{\"oneOf\":[{\"type\":\"object\",\"properties\":{\"kind\":{\"const\":\"a\"},\"v\":{\"anyOf\":[{\"type\":\"integer\"},"
+        "{\"type\":\"string\"}]}},\"required\":[\"kind\",\"v\"]},{\"type\":\"object\",\"properties\":{\"kind\":{\"const\":\"b\"}},"
+        "\"required\":[\"kind\"]}]}",
+        "{\"kind\":\"c\"}", false);
+
+  /* 10. str_forbid across additionalProperties keys AND cached PRIM_CHARS + unanchored pattern */
+  {
+    const SchemaTextFmt xml = {.forbid = "</parameter>", .forbid_len = 12};
+    const SchemaTextFmt cdata = {.forbid = "</param>", .forbid_len = 8, .cdata = true};
+    const char *obj_s = "{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"}},\"additionalProperties\":true}";
+    Json *s = json_parse(obj_s, strlen(obj_s), err);
+    assert(s);
+    GrammarBuilder *b = gram_build_create();
+    SchemaParamRules out = {0};
+    assert(schema_compile_param_into(b, s, s, &xml, &out, err) && out.json >= 0);
+    assert(gram_build_set_mode(b, GRAM_MODE_CFG, out.json));
+    GrammarIr *ir = gram_build_finish(b, err);
+    assert(ir);
+    assert(takes(ir, "{\"code\":\"ok\",\"extra\":1}"));
+    assert(!takes(ir, "{\"code\":\"ok\",\"</parameter>\":1}"));
+    grammar_ir_destroy(ir), gram_build_destroy(b);
+
+    b = gram_build_create();
+    assert(schema_compile_param_into(b, s, s, &cdata, &out, err) && out.json >= 0);
+    assert(gram_build_set_mode(b, GRAM_MODE_CFG, out.json));
+    ir = gram_build_finish(b, err);
+    assert(ir);
+    assert(takes(ir, "<![CDATA[{\"code\":\"ok\",\"extra\":1}]]>"));
+    assert(!takes(ir, "<![CDATA[{\"code\":\"ok\",\"]]>\":1}]]>"));
+    grammar_ir_destroy(ir), gram_build_destroy(b), json_free(s);
+
+    /* Cached PRIM_CHARS from "x" must NOT hide unanchored "pattern":"foo" in "y" from XML close-tag refusal */
+    const char *pat_s =
+        "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"string\"},\"y\":{\"type\":\"string\",\"pattern\":\"foo\"}},"
+        "\"required\":[\"x\",\"y\"]}";
+    s = json_parse(pat_s, strlen(pat_s), err);
+    assert(s);
+    b = gram_build_create();
+    err[0] = '\0';
+    assert(!schema_compile_param_into(b, s, s, &xml, &out, err) && strstr(err, "forbidden"));
+    gram_build_destroy(b), json_free(s);
+  }
+
+  /* 11. MC5 CDATA add_json_schema framing probe succeeds when only one framing (CDATA or bare) compiles */
+  {
+    const SchemaTextFmt cdata = {.forbid = "</param>", .forbid_len = 8, .cdata = true};
+    const char *uri_s = "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\",\"format\":\"uri\"}},\"required\":[\"url\"]}";
+    Json *s = json_parse(uri_s, strlen(uri_s), err);
+    assert(s);
+    GrammarBuilder *b = gram_build_create();
+    SchemaParamRules out = {0};
+    assert(schema_compile_param_into(b, s, s, &cdata, &out, err) && out.json >= 0);
+    assert(gram_build_set_mode(b, GRAM_MODE_CFG, out.json));
+    GrammarIr *ir = gram_build_finish(b, err);
+    assert(ir);
+    assert(takes(ir, "<![CDATA[{\"url\":\"https://example.com/?a=1&b=2\"}]]>"));
+    assert(!takes(ir, "{\"url\":\"https://example.com/?a=1&b=2\"}"));
+    grammar_ir_destroy(ir), gram_build_destroy(b), json_free(s);
+
+    const char *cd_s = "{\"type\":\"object\",\"properties\":{\"s\":{\"type\":\"string\",\"pattern\":\"^a]]>b$\"}},\"required\":[\"s\"]}";
+    s = json_parse(cd_s, strlen(cd_s), err);
+    assert(s);
+    b = gram_build_create();
+    assert(schema_compile_param_into(b, s, s, &cdata, &out, err) && out.json >= 0);
+    assert(gram_build_set_mode(b, GRAM_MODE_CFG, out.json));
+    ir = gram_build_finish(b, err);
+    assert(ir);
+    assert(takes(ir, "{\"s\":\"a]]>b\"}"));
+    assert(!takes(ir, "<![CDATA[{\"s\":\"a]]>b\"}]]>"));
+    grammar_ir_destroy(ir), gram_build_destroy(b), json_free(s);
+  }
+
+  /* 12. allOf embedded NUL key does not overwrite sibling; Draft-7 tuple items + schema items; const/enum + oneOf/anyOf */
+  check("{\"allOf\":[{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"}}},"
+        "{\"properties\":{\"a\\u0000b\":{\"type\":\"string\"}}}]}",
+        "{\"a\":1}", true);
+  check("{\"allOf\":[{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"}}},"
+        "{\"properties\":{\"a\\u0000b\":{\"type\":\"string\"}}}]}",
+        "{\"a\":\"str\"}", false);
+  check("{\"allOf\":[{\"type\":\"array\",\"items\":[{\"type\":\"integer\"},{\"type\":\"string\"}]},"
+        "{\"items\":{\"minimum\":5}}]}",
+        "[6,\"hi\"]", true);
+  check("{\"allOf\":[{\"type\":\"array\",\"items\":[{\"type\":\"integer\"},{\"type\":\"string\"}]},"
+        "{\"items\":{\"minimum\":5}}]}",
+        "[3,\"hi\"]", false);
+  check("{\"const\":\"a\",\"oneOf\":[{\"type\":\"string\"},{\"type\":\"integer\"}]}", "\"a\"", true);
+  check("{\"const\":\"a\",\"oneOf\":[{\"type\":\"string\"},{\"type\":\"integer\"}]}", "\"b\"", false);
+  check("{\"enum\":[\"a\",1,true],\"anyOf\":[{\"type\":\"string\"},{\"type\":\"integer\"}]}", "\"a\"", true);
+  check("{\"enum\":[\"a\",1,true],\"anyOf\":[{\"type\":\"string\"},{\"type\":\"integer\"}]}", "1", true);
+  check("{\"enum\":[\"a\",1,true],\"anyOf\":[{\"type\":\"string\"},{\"type\":\"integer\"}]}", "true", false);
+
+  /* 13. RFC 6901 %2F percent-decoding before splitting; exact >2^53 integer vs float bounds & equality */
+  check("{\"$defs\":{\"x\":{\"type\":\"integer\"}},\"$ref\":\"#/$defs%2Fx\"}", "42", true);
+  assert(!compile("{\"$defs\":{\"a/b\":{\"type\":\"integer\"}},\"$ref\":\"#/$defs/a%2Fb\"}", err) && err[0]);
+  assert(!compile("{\"type\":\"integer\",\"minimum\":9007199254740993.0}", err) && err[0]);
+  assert(!compile("{\"const\":9007199254740993,\"enum\":[9007199254740992.0]}", err) && err[0]);
+  check("{\"const\":9007199254740992,\"enum\":[9007199254740992.0]}", "9007199254740992", true);
 }
 
 int main(void)
