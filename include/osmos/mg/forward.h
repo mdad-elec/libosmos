@@ -14,6 +14,7 @@
 #include "osmos/model/adapter.h"
 #include "osmos/model/dense_quant.h"
 #include "osmos/model/state_io.h"
+#include "osmos/run/draft.h"
 #include "osmos/run/probe.h"
 
 #define MG_MAX_BACK 16   /* rollback reach at least (DFlash-2 B=16: 15 drafts + 1 anchor); mg_seq_reach: the SWA ring's slack */
@@ -71,6 +72,8 @@ bool mg_forward_kv_full(const MgForward *f);
 bool mg_forward_w4a8(const MgForward *f);
 bool mg_forward_int4(const MgForward *f);
 uint64_t mg_identity(const MgForward *f);
+/* the verify steps' times as measured, n 0 where they were not (a discrete GPU, --int4, a matrix not FQ4) */
+DraftWidths mg_draft_widths(const MgForward *f);
 void mg_forward_dq_note(const MgForward *f, char *out, size_t cap);
 bool mg_calib_register(const MgForward *f, struct OsmosCalibTap *tap, char err[OSMOS_ERR]);
 void mg_forward_adapter_note(const MgForward *f, char *out, size_t cap);

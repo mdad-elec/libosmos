@@ -110,3 +110,17 @@ bool mg_df_make(MgForward *f, const Q4xDflash *df, const Q4xDflashGeometry *gw, 
   return df_common_bufs_init(&f->bufs, f->ledger, gw, f->max_tokens, f->max_ctx, f->df_ring, f->scratch,
                              f->scratch_bytes, &f->taps, &f->df_pin_overflow, &f->df_overflow, &f->df_ovf, &f->d, err);
 }
+
+DraftWidths mg_draft_widths(const MgForward *f)
+{
+  if (!f->df || f->int4 || !f->w4a8 || !f->all_ffn_fq4 || ledger_is_discrete(f->ledger))
+    return (DraftWidths){0};
+  /* Strix Halo, 2K of context (12K: 2-6% more, the same steps): 16 rows a token's time, 32 and 64 a tile of the matrix
+     kernels, then a tile of 32 more */
+  return (DraftWidths){.n = 3,
+                       .w = {{16, 69000}, {32, 80000}, {64, 120000}},
+                       .step = 32,
+                       .step_us = 53000,
+                       .base_us = 9000,
+                       .lane_us = 2000};
+}

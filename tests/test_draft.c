@@ -96,6 +96,41 @@ int main(void)
     check(draft_rank_alloc(0, NULL, NULL, NULL, 0, 5, NULL) == 0, "n 0");
   }
 
+  /* draft_width_budget: the drafts that give the most expected tokens for the round's time, by the family's steps */
+  {
+    const DraftWidths w = {.n = 3, .w = {{4, 100}, {8, 110}, {12, 200}}, .step = 4, .step_us = 90, .base_us = 10};
+    check(draft_width_us(&w, 1) == 100 && draft_width_us(&w, 4) == 100 && draft_width_us(&w, 5) == 110, "a step's time");
+    check(draft_width_us(&w, 12) == 200 && draft_width_us(&w, 13) == 290 && draft_width_us(&w, 16) == 290 &&
+              draft_width_us(&w, 17) == 380, "past the last");
+    enum { B = 8 };
+    int avail[2] = {8, 8}, cap[2] = {8, 8};
+    float conf[2 * B];
+    for (int i = 0; i < 2 * B; i++)
+      conf[i] = 0.95f;
+    check(draft_width_budget(&w, 2, 2, avail, cap, conf, B, 7) == 6, "one row past a step: back to it");
+    check(draft_width_budget(&w, 2, 2, avail, cap, conf, B, 5) == 5, "a step not filled: all of them");
+    check(draft_width_budget(&w, 2, 6, avail, cap, conf, B, 3) == 2, "rows of other lanes count");
+    for (int i = 0; i < 2 * B; i++)
+      conf[i] = 1.0f;
+    check(draft_width_budget(&w, 2, 2, avail, cap, conf, B, 16) == 6, "sure drafts: the best step, not the widest");
+    DraftWidths slow = w;
+    slow.base_us = 10000;
+    check(draft_width_budget(&slow, 2, 2, avail, cap, conf, B, 16) == 16, "a slow drafting pass: worth more drafts");
+    slow.base_us = 0, slow.lane_us = 5000;
+    check(draft_width_budget(&slow, 2, 2, avail, cap, conf, B, 16) == 16, "its lanes' share too");
+    const DraftWidths flat = {.n = 1, .w = {{4, 100}}, .step = 4, .step_us = 1};
+    check(draft_width_budget(&flat, 2, 2, avail, cap, conf, B, 16) == 16, "cheap steps: every sure draft");
+    for (int i = 0; i < 2 * B; i++)
+      conf[i] = 0.1f;
+    check(draft_width_budget(&w, 2, 2, avail, cap, conf, B, 16) == 2, "unlikely drafts: the cheapest step's rows");
+    conf[0] = conf[B] = 0.0f;
+    check(draft_width_budget(&w, 2, 2, avail, cap, conf, B, 7) == 0, "drafts that add nothing: none");
+    conf[0] = conf[B] = NAN;
+    check(draft_width_budget(&w, 2, 2, avail, cap, conf, B, 7) == 0, "NaN: none");
+    const DraftWidths none = {.step = 4};
+    check(draft_width_budget(&none, 2, 2, avail, cap, conf, B, 7) == 7, "a family without steps: as given");
+  }
+
   /* draft_lane_cum_min: S=1 untouched when whole or near-resident (>=0.50), raised to 0.45 under heavy NVMe
      streaming (<0.50); fail-safe on <=0 or NaN; whole vs streamed multi-lane floors and base floor respected */
   check(fabsf(draft_lane_cum_min(1, true, 1.0f, 0.1f) - 0.1f) < 1e-6f, "S=1 whole passthrough");

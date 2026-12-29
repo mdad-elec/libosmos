@@ -29,6 +29,12 @@ Two kernel changes for `muse-glimmer-1.5` on AMD Strix Halo (`gfx1151`). Every t
 - **Known cost:** four plain streams at 2K are 0.3% slower with the attention pipeline than without it (58.2 -> 58.0 tok/s): their window chunks outnumber the workgroups LDS holds at once. Four at 8K gain 0.4%.
 - **New tests:** `test_fq4_packed_gpu` (the packed layout against the wide one) and `test_mg_attn_one_gpu` (one token against the 16-token group, bit for bit, at step, burst, page, tier and ring edges past 128K keys), both checked with planted bugs.
 
+### Draft Rounds Sized to the Kernels' Steps (`include/osmos/run/{draft,engine}.h`, `src/mg/hip_mg_draft_make.c`, `tools/serve/round.c`)
+
+- **A round stops where the next draft costs more than it brings:** verify time is a staircase in rows (32 rows 80 ms, 33 rows 116, 64 rows 120, 65 rows 173), and at 4-8 streams 37-47% of full rounds ended just past a step. The server now takes the number of drafts with the most expected tokens for the round's time, from the drafter's confidences and a table measured once. It changes which guesses are checked, never an answer.
+- **Declared by the family (`OsmosStats.draft_widths`):** Muse on a unified AMD GPU with its FQ4 weights. CUDA, `--int4`, every other family, and `--draft-max` / `--draft-cum` work as before.
+- **24 chats (HumanEval and GSM8K, greedy, 200 tokens each), the table off -> on, every answer the same:** `S=1` 75.7 -> 75.6 tok/s, `S=2` 122.2 -> 122.3, `S=4` 153.3 -> **169.7** (`+11%`), `S=8` 184.3 -> **197.1** (`+7%`), `S=16` 183.3 -> **197.2** (`+8%`, one run each).
+
 ### DFlash2 Deep-Rollback Fix & Serving Observability (`include/osmos/q4x/dflash.h`, `tools/api/`, `tools/serve/cli.c`, `README.md`)
 
 - **DFlash2 cursor rewind (`df_cursor_rewind`):** rolling back past the drafter KV ring (e.g. `muse-glimmer-1.5` with `prefill_step` / `max_tokens >= 16384` rolling back a ~9K conversation to a shared system prompt) left `DfCursor.hi` pinned at the pre-rollback position, causing every later `df_cursor_seed` below `hi - ring` to clamp `lo == pos` (`0` drafter context tokens, permanently dropping acceptance to ~0 until a reload). `df_cursor_rewind` now resets `hi = pos` after clamping `lo` against `old_hi - ring` (matching `df_cursor_mark_restore`) and clears `seed_gen` when emptied.

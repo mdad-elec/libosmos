@@ -408,6 +408,8 @@ int main(int argc, char **argv)
     osmos_stats(sv.e, &kst);
     sv.resident_frac = kst.resident_frac;
     sv.draft_max_lanes = kst.draft_max_lanes;
+    if (!sv.draft_max && sv.draft_cum == 0.0f)
+      sv.draft_widths = kst.draft_widths;
     if (sv.draft_max_lanes && !sv.draft_max && sv.draft_cum == 0.0f)
       out("NOTE draft-skip: >%u active lanes (override with --draft-max or --draft-cum)\n", sv.draft_max_lanes);
     if (kst.keep)
