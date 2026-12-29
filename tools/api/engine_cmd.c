@@ -80,6 +80,60 @@ bool engine_image(Engine *e, Run *r, uint64_t hash, const char *path, unsigned g
   return ok;
 }
 
+bool engine_grammar(Engine *e, Run *r, const char *b64, size_t b64_len, bool *server_err, char err[OSMOS_ERR])
+{
+  if (server_err)
+    *server_err = false;
+  if (!b64 || !b64_len || memchr(b64, '\r', b64_len) || memchr(b64, '\n', b64_len))
+    return osmos_fail(err, "invalid grammar payload");
+  const size_t cap = b64_len + 64u;
+  char *msg = malloc(cap);
+  if (!msg)
+  {
+    if (server_err)
+      *server_err = true;
+    return osmos_fail(err, "out of memory");
+  }
+  const int pfx = snprintf(msg, cap, "GRAMMAR rid=%lld ", r->rid);
+  if (pfx <= 0 || (size_t)pfx + b64_len + 2u > cap)
+  {
+    free(msg);
+    if (server_err)
+      *server_err = true;
+    return osmos_fail(err, "GRAMMAR message buffer overflow");
+  }
+  memcpy(msg + pfx, b64, b64_len);
+  msg[(size_t)pfx + b64_len] = '\n';
+  const size_t w = (size_t)pfx + b64_len + 1u;
+  pthread_mutex_lock(&r->mu);
+  const unsigned before = r->grammars;
+  pthread_mutex_unlock(&r->mu);
+  const bool sent = engine_send_msg(e, msg, w, ENGINE_WRITE_MS, false);
+  free(msg);
+  if (!sent)
+  {
+    if (server_err)
+      *server_err = true;
+    engine_end(e, r, "error", "the engine's input closed (a grammar)");
+    return osmos_fail(err, "the engine's input closed");
+  }
+  pthread_mutex_lock(&r->mu);
+  while (r->grammars == before && !r->done)
+    pthread_cond_wait(&r->cv, &r->mu);
+  const bool ok = r->grammars > before;
+  if (!ok)
+  {
+    osmos_fail(err, "%s", r->err[0] ? r->err : "the engine refused the grammar");
+    if (server_err &&
+        (!strcmp(err, "the engine exited") || strstr(err, "out of memory") || !strncmp(err, "malformed ", 10) ||
+         strstr(err, "GRAMMAR: tokenizer") || strstr(err, "GRAMMAR: vocab trie") ||
+         strstr(err, "GRAMMAR: engine has no tokenizer") || strstr(err, "GRAMMAR: empty tokenizer")))
+      *server_err = true;
+  }
+  pthread_mutex_unlock(&r->mu);
+  return ok;
+}
+
 static bool append_key_ids(char *buf, size_t cap, size_t *w, const char *key, const int32_t *ids, uint8_t n)
 {
   if (!appendf(buf, cap, w, "%s=", key))
@@ -91,13 +145,13 @@ static bool append_key_ids(char *buf, size_t cap, size_t *w, const char *key, co
 }
 
 void engine_gen(Engine *e, Run *r, const int32_t *ids, size_t n, unsigned max_new, unsigned mark, bool no_cache,
-                const Sampling *s, const GenThink *think, const GenImg *img, size_t k)
+                const Sampling *s, const GenThink *think, bool has_grammar, const GenImg *img, size_t k)
 {
   pthread_mutex_lock(&r->mu);
   r->gen_sent = true;
   pthread_mutex_unlock(&r->mu);
   const size_t think_cap = think && think->budget ? 768 : 0;
-  const size_t cap = 256 + think_cap + 12 * n + 32 * k;
+  const size_t cap = 288 + think_cap + 12 * n + 32 * k;
   char *msg = malloc(cap);
   if (!msg)
     return engine_end(e, r, "error", "out of memory");
@@ -107,6 +161,8 @@ void engine_gen(Engine *e, Run *r, const int32_t *ids, size_t n, unsigned max_ne
     fmt_ok = appendf(msg, cap, &w, "mark=%u ", mark);
   if (fmt_ok && no_cache)
     fmt_ok = appendf(msg, cap, &w, "cache=0 ");
+  if (fmt_ok && has_grammar)
+    fmt_ok = appendf(msg, cap, &w, "grammar=1 ");
   if (fmt_ok && s && s->temperature > 0)
   {
     fmt_ok = appendf(msg, cap, &w, "temp=%.9g top_p=%.9g seed=%llu ", s->temperature, s->top_p, s->seed);
@@ -150,7 +206,7 @@ Run *engine_run(Engine *e, const int32_t *ids, size_t n, unsigned max_new, unsig
 {
   Run *r = engine_open(e, err);
   if (r)
-    engine_gen(e, r, ids, n, max_new, mark, no_cache, s, think, NULL, 0);
+    engine_gen(e, r, ids, n, max_new, mark, no_cache, s, think, false, NULL, 0);
   return r;
 }
 

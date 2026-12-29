@@ -133,3 +133,11 @@ void emit_img(const Multi *m, bool has_rid, long long rid, const char *hash, con
   else
     out("IMG %s %u %u %u\n", hash, im->t, im->h, im->w);
 }
+
+void emit_grammar(const Multi *m, bool has_rid, long long rid)
+{
+  if (m->framed && has_rid)
+    out("GRAMMAR %lld OK\n", rid);
+  else
+    out("GRAMMAR OK\n");
+}

@@ -91,8 +91,9 @@ typedef struct Run
   char via[16]; /* prompt reuse source from PP (held, rollback, prompt-point, user-point, slot, none) */
   double prompt_ms, decode_ms;
   uint64_t draft_proposed, draft_accepted;
-  unsigned imgs; /* IMG answers received for this run */
+  unsigned imgs;     /* IMG answers received for this run */
   unsigned img_grid[3];
+  unsigned grammars; /* GRAMMAR OK answers received for this run */
   struct Run *next;
 } Run;
 
@@ -161,8 +162,9 @@ Run *engine_run(Engine *e, const int32_t *ids, size_t n, unsigned max_new, unsig
 Run *engine_open(Engine *e, char err[OSMOS_ERR]);
 bool engine_image(Engine *e, Run *r, uint64_t hash, const char *path, unsigned grid[3], bool *server_err,
                   char err[OSMOS_ERR]);
+bool engine_grammar(Engine *e, Run *r, const char *b64, size_t b64_len, bool *server_err, char err[OSMOS_ERR]);
 void engine_gen(Engine *e, Run *r, const int32_t *ids, size_t n, unsigned max_new, unsigned mark, bool no_cache,
-                const Sampling *s, const GenThink *think, const GenImg *img, size_t k);
+                const Sampling *s, const GenThink *think, bool has_grammar, const GenImg *img, size_t k);
 bool engine_stop(Engine *e, Run *r);
 void engine_release(Engine *e, Run *r);
 bool engine_ready(Engine *e, unsigned *max_ctx);

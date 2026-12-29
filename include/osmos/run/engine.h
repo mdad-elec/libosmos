@@ -260,6 +260,13 @@ bool osmos_sample_rows(Osmos *e, uint32_t row0, uint32_t rows, const OsmosSampli
                        const uint64_t *pos, int32_t *ids, char err[OSMOS_ERR]);
 bool osmos_sample_except(Osmos *e, uint32_t row, const OsmosSampling *s, uint64_t position, const int32_t *except,
                          uint32_t n, int32_t *id, char err[OSMOS_ERR]);
+/* Masked greedy pick and masked deterministic sampling (host bitmasks mask[row * mask_stride], mask_stride >= (vocab+31)/32;
+   mask == NULL => unmasked). 0-ULP identical to osmos_greedy / osmos_sample_rows / osmos_sample_except. */
+bool osmos_greedy_masked(Osmos *e, uint32_t row0, uint32_t rows, const uint32_t *mask, uint32_t mask_stride,
+                         int32_t *ids, char err[OSMOS_ERR]);
+bool osmos_sample_masked(Osmos *e, uint32_t row0, uint32_t rows, const OsmosSampling *s, const uint64_t *seeds,
+                         const uint64_t *pos, uint64_t pos0, const uint32_t *mask, uint32_t mask_stride, int32_t *ids,
+                         char err[OSMOS_ERR]);
 
 OsmosSeq *oseq_create(Osmos *e, char err[OSMOS_ERR]);
 void oseq_destroy(OsmosSeq *s);

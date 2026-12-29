@@ -258,6 +258,8 @@ bool ops_draft_cat(float *cat, const float *xc, uint32_t xc_stride, uint32_t d, 
 uint64_t ops_argmax_scratch(uint32_t rows);
 uint64_t ops_argmax_margin_scratch(uint32_t rows);
 bool ops_argmax(const float *x, uint32_t n, uint32_t rows, uint32_t stride, int32_t *out, void *scratch, void *stream);
+bool ops_argmax_masked(const float *x, uint32_t n, uint32_t rows, uint32_t stride, const uint32_t *mask,
+                       uint32_t mask_stride, int32_t *out, void *scratch, void *stream);
 bool ops_argmax_add_margin(const float *x, uint32_t x_stride, const float *a, uint32_t a_stride, uint32_t n,
                            uint32_t rows, int32_t *out, float *margin, void *scratch, void *stream);
 float ops_draw_uniform(uint64_t seed, uint64_t position);
@@ -266,6 +268,9 @@ bool ops_sample(const float *x, uint32_t n, float temperature, float top_p, uint
                 int32_t *out, void *stream);
 bool ops_sample_batch(const float *x, uint32_t n, uint32_t rows, uint32_t stride, float temperature, float top_p,
                       uint32_t top_k, float min_p, const float *u, int32_t *out, void *scratch, void *stream);
+bool ops_sample_masked_batch(const float *x, uint32_t n, uint32_t rows, uint32_t stride, float temperature, float top_p,
+                             uint32_t top_k, float min_p, const float *u, const uint32_t *mask, uint32_t mask_stride,
+                             int32_t *out, void *scratch, void *stream);
 bool ops_wait(const uint32_t *flag, uint32_t value, void *stream);
 bool ops_copy_rows(float *dst, const float *src, const int32_t *idx, uint32_t n, uint32_t len, void *stream);
 /* Project out `rank` (1..8) orthonormal directions u[rank][cols] from n rows of y (row stride >= cols):

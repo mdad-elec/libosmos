@@ -205,6 +205,30 @@ int main(void)
     printf("  think_*: budget/open/close/force/ban/multi/force2 parsed & %zu malformed refused ok\n",
            sizeof bad_think / sizeof *bad_think);
   }
+  /* grammar= key, grammar_parse, and gen_line_rid("GRAMMAR ...") */
+  {
+    assert(parses("GEN 16 rid=4 grammar=1 1,2,3", &g, why) && g.has_grammar);
+    assert(parses("GEN 16 rid=4 grammar=0 1,2,3", &g, why) && !g.has_grammar);
+    assert(!parses("GEN 16 rid=4 grammar=2 1,2,3", &g, why) && g.has_rid && g.rid == 4);
+    assert(!parses("GEN 16 rid=4 grammar=1 grammar=0 1,2,3", &g, why));
+    gen_free(&g);
+
+    GrammarCmd gc;
+    char g1[] = "GRAMMAR rid=42 QUJDRA==";
+    assert(grammar_parse(g1, &gc, why, sizeof why) && gc.has_rid && gc.rid == 42 && gc.b64_len == 8 &&
+           !strcmp(gc.b64, "QUJDRA=="));
+    char g2[] = "GRAMMAR QUJDRA==";
+    assert(grammar_parse(g2, &gc, why, sizeof why) && !gc.has_rid && gc.rid == -1 && gc.b64_len == 8);
+    char gbad1[] = "GRAMMAR rid=9";
+    assert(!grammar_parse(gbad1, &gc, why, sizeof why) && gc.has_rid && gc.rid == 9);
+    char gbad2[] = "GRAMMAR rid=10 QUJD extra";
+    assert(!grammar_parse(gbad2, &gc, why, sizeof why) && gc.has_rid && gc.rid == 10);
+    char gbad3[] = "GRAMMAR rid=bad QUJD";
+    assert(!grammar_parse(gbad3, &gc, why, sizeof why) && !gc.has_rid);
+    static const char gram_nul[] = "GRAMMAR rid=88 QUJD\0junk";
+    assert(gen_line_rid(gram_nul, sizeof gram_nul - 1, &rid) && rid == 88);
+    printf("  grammar=: GEN key, grammar_parse, and GRAMMAR line rid scan ok\n");
+  }
   printf("[test_gen] ok\n");
   return 0;
 }

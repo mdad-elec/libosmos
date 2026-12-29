@@ -261,8 +261,7 @@ static bool translate_system(const Json *sys, Json **msg_out, size_t *rem, bool 
   return true;
 }
 
-static bool translate_tools(const Json *tools, bool drop_tools, Json **out, size_t *rem, bool *budget_hit,
-                            char err[OSMOS_ERR])
+static bool translate_tools(const Json *tools, Json **out, size_t *rem, bool *budget_hit, char err[OSMOS_ERR])
 {
   *out = NULL;
   if (!tools || tools->type == JSON_NULL)
@@ -288,11 +287,14 @@ static bool translate_tools(const Json *tools, bool drop_tools, Json **out, size
     const Json *desc = json_get(t, "description");
     if (desc && desc->type != JSON_NULL && (desc->type != JSON_STRING || json_has_nul(desc)))
       return osmos_fail(err, "tools[%zu]: description must be a string", i);
+    const Json *st = json_get(t, "strict");
+    if (st && st->type != JSON_NULL && st->type != JSON_TRUE && st->type != JSON_FALSE)
+      return osmos_fail(err, "tools[%zu]: strict must be true or false", i);
     if (!schema || schema->type != JSON_OBJECT)
       return osmos_fail(err, "tools[%zu]: input_schema must be a JSON object", i);
     kept++;
   }
-  if (drop_tools || !kept)
+  if (!kept)
     return true;
   Json *arr = json_new_container(JSON_ARRAY, kept, rem, budget_hit);
   if (!arr)
@@ -306,14 +308,18 @@ static bool translate_tools(const Json *tools, bool drop_tools, Json **out, size
       continue;
     const Json *nm = json_get(t, "name");
     const Json *desc = json_get(t, "description");
+    const Json *st = json_get(t, "strict");
     const bool has_desc = desc && desc->type == JSON_STRING;
-    Json *fn = json_new_container(JSON_OBJECT, 2 + (has_desc ? 1 : 0), rem, budget_hit);
+    const bool is_strict = st && st->type == JSON_TRUE;
+    Json *fn = json_new_container(JSON_OBJECT, 2 + (has_desc ? 1 : 0) + (is_strict ? 1 : 0), rem, budget_hit);
     Json *wrap = fn ? json_new_container(JSON_OBJECT, 2, rem, budget_hit) : NULL;
     bool ok = wrap && json_obj_put(fn, "name", 4, json_new_string(nm->s, nm->len, rem, budget_hit), rem, budget_hit);
     if (ok && has_desc)
       ok = json_obj_put(fn, "description", 11, json_new_string(desc->s, desc->len, rem, budget_hit), rem, budget_hit);
     if (ok)
       ok = json_obj_put(fn, "parameters", 10, json_clone_within(schema, rem, budget_hit), rem, budget_hit);
+    if (ok && is_strict)
+      ok = json_obj_put(fn, "strict", 6, new_bool(true, rem, budget_hit), rem, budget_hit);
     if (ok)
       ok = json_obj_put(wrap, "type", 4, json_new_string("function", 8, rem, budget_hit), rem, budget_hit) &&
            obj_take(wrap, "function", 8, &fn, rem, budget_hit);
@@ -652,34 +658,74 @@ bool anthropic_request_read_with(const Json *body, const Dialect *d, bool fill_o
   const Json *cp = json_get(body, "cache_prompt");
   if (cp && cp->type != JSON_NULL && cp->type != JSON_TRUE && cp->type != JSON_FALSE)
     return osmos_fail(err, "cache_prompt: true or false");
-  /* tool_choice */
-  bool drop_tools = false;
+  /* tool_choice: auto, none (tools stay in prompt for 100% KV reuse), any (required), tool (named) */
+  ToolChoiceKind tc_kind = TC_AUTO;
+  const Json *tc_name = NULL;
+  bool disable_parallel = false;
   const Json *tc = json_get(body, "tool_choice");
   if (tc && tc->type != JSON_NULL)
   {
     if (tc->type != JSON_OBJECT)
       return osmos_fail(err, "tool_choice: must be an object");
+    for (size_t i = 0; i < tc->n; i++)
+      if (!json_eq(tc->key[i], tc->klen[i], "type") && !json_eq(tc->key[i], tc->klen[i], "name") &&
+          !json_eq(tc->key[i], tc->klen[i], "disable_parallel_tool_use"))
+        return osmos_fail(err, "tool_choice.%.64s: unsupported key", tc->key[i]);
     const Json *tct = json_get(tc, "type");
     if (!tct || tct->type != JSON_STRING || json_has_nul(tct))
-      return osmos_fail(err, "tool_choice.type: auto or none");
+      return osmos_fail(err, "tool_choice.type: auto, none, any, or tool");
     if (json_eq(tct->s, tct->len, "none"))
-      drop_tools = true;
-    else if (!json_eq(tct->s, tct->len, "auto"))
-      return osmos_fail(err, "tool_choice: auto or none only (forced tool choice is not built)");
+      tc_kind = TC_NONE;
+    else if (json_eq(tct->s, tct->len, "auto"))
+      tc_kind = TC_AUTO;
+    else if (json_eq(tct->s, tct->len, "any"))
+      tc_kind = TC_REQUIRED;
+    else if (json_eq(tct->s, tct->len, "tool"))
+    {
+      tc_name = json_get(tc, "name");
+      if (!tc_name || tc_name->type != JSON_STRING || !tc_name->len || json_has_nul(tc_name))
+        return osmos_fail(err, "tool_choice.name: a non-empty string is required when type is 'tool'");
+      tc_kind = TC_NAMED;
+    }
+    else
+      return osmos_fail(err, "tool_choice.type: auto, none, any, or tool");
+    if (tc_kind != TC_NAMED && json_get(tc, "name") && json_get(tc, "name")->type != JSON_NULL)
+      return osmos_fail(err, "tool_choice.name is only valid when type is 'tool'");
     const Json *dptu = json_get(tc, "disable_parallel_tool_use");
     if (dptu && dptu->type != JSON_NULL && dptu->type != JSON_TRUE && dptu->type != JSON_FALSE)
       return osmos_fail(err, "tool_choice.disable_parallel_tool_use: true or false");
+    if (dptu && dptu->type != JSON_NULL && tc_kind == TC_NONE)
+      return osmos_fail(err, "tool_choice.disable_parallel_tool_use cannot be set when type is 'none'");
+    if (dptu && dptu->type == JSON_TRUE)
+      disable_parallel = true;
   }
-  /* output_config.effort */
+  /* output_config: effort & format (json_schema) */
   const char *effort_in = NULL;
+  const Json *fmt_schema = NULL;
   const Json *oc = json_get(body, "output_config");
   if (oc && oc->type != JSON_NULL)
   {
     if (oc->type != JSON_OBJECT)
       return osmos_fail(err, "output_config: must be an object");
+    for (size_t i = 0; i < oc->n; i++)
+      if (!json_eq(oc->key[i], oc->klen[i], "format") && !json_eq(oc->key[i], oc->klen[i], "effort"))
+        return osmos_fail(err, "output_config.%.64s: unsupported key", oc->key[i]);
     const Json *fmt = json_get(oc, "format");
     if (fmt && fmt->type != JSON_NULL)
-      return osmos_fail(err, "output_config.format: structured outputs are not supported on /v1/messages");
+    {
+      if (fmt->type != JSON_OBJECT)
+        return osmos_fail(err, "output_config.format: must be an object");
+      for (size_t i = 0; i < fmt->n; i++)
+        if (!json_eq(fmt->key[i], fmt->klen[i], "type") && !json_eq(fmt->key[i], fmt->klen[i], "schema"))
+          return osmos_fail(err, "output_config.format.%.64s: unsupported key", fmt->key[i]);
+      const Json *ft = json_get(fmt, "type");
+      if (!ft || ft->type != JSON_STRING || json_has_nul(ft) || !json_eq(ft->s, ft->len, "json_schema"))
+        return osmos_fail(err, "output_config.format.type: json_schema only");
+      const Json *sc = json_get(fmt, "schema");
+      if (!sc || sc->type != JSON_OBJECT)
+        return osmos_fail(err, "output_config.format: json_schema needs its schema (an object)");
+      fmt_schema = sc;
+    }
     const Json *ef = json_get(oc, "effort");
     if (ef && ef->type != JSON_NULL)
     {
@@ -789,16 +835,45 @@ bool anthropic_request_read_with(const Json *body, const Dialect *d, bool fill_o
   free(mlist);
 
   Json *oai_tools = NULL;
-  if (!translate_tools(json_get(body, "tools"), drop_tools, &oai_tools, &rem, &budget_hit, err))
+  if (!translate_tools(json_get(body, "tools"), &oai_tools, &rem, &budget_hit, err))
     return json_free(oai_msgs), false;
 
   /* Assemble normalized OpenAI-shape body for request_read_with */
-  Json *oai = json_new_container(JSON_OBJECT, 12, &rem, &budget_hit);
+  Json *oai = json_new_container(JSON_OBJECT, 15, &rem, &budget_hit);
   bool ok = oai && json_obj_put(oai, "model", 5, json_new_string(model->s, model->len, &rem, &budget_hit), &rem,
                                 &budget_hit) &&
             obj_take(oai, "messages", 8, &oai_msgs, &rem, &budget_hit);
   if (ok && oai_tools)
     ok = obj_take(oai, "tools", 5, &oai_tools, &rem, &budget_hit);
+  if (ok && tc_kind == TC_NONE)
+    ok = json_obj_put(oai, "tool_choice", 11, json_new_string("none", 4, &rem, &budget_hit), &rem, &budget_hit);
+  else if (ok && tc_kind == TC_REQUIRED)
+    ok = json_obj_put(oai, "tool_choice", 11, json_new_string("required", 8, &rem, &budget_hit), &rem, &budget_hit);
+  else if (ok && tc_kind == TC_NAMED)
+  {
+    Json *fn = json_new_container(JSON_OBJECT, 1, &rem, &budget_hit);
+    Json *tco = fn ? json_new_container(JSON_OBJECT, 2, &rem, &budget_hit) : NULL;
+    bool tok = tco && json_obj_put(fn, "name", 4, json_new_string(tc_name->s, tc_name->len, &rem, &budget_hit), &rem,
+                                   &budget_hit) &&
+               json_obj_put(tco, "type", 4, json_new_string("function", 8, &rem, &budget_hit), &rem, &budget_hit) &&
+               obj_take(tco, "function", 8, &fn, &rem, &budget_hit);
+    ok = tok && obj_take(oai, "tool_choice", 11, &tco, &rem, &budget_hit);
+    json_free(fn), json_free(tco);
+  }
+  if (ok && disable_parallel)
+    ok = json_obj_put(oai, "parallel_tool_calls", 19, new_bool(false, &rem, &budget_hit), &rem, &budget_hit);
+  if (ok && fmt_schema)
+  {
+    Json *js = json_new_container(JSON_OBJECT, 3, &rem, &budget_hit);
+    Json *rf = js ? json_new_container(JSON_OBJECT, 2, &rem, &budget_hit) : NULL;
+    bool rok = rf && json_obj_put(js, "name", 4, json_new_string("output", 6, &rem, &budget_hit), &rem, &budget_hit) &&
+               json_obj_put(js, "strict", 6, new_bool(true, &rem, &budget_hit), &rem, &budget_hit) &&
+               json_obj_put(js, "schema", 6, json_clone_within(fmt_schema, &rem, &budget_hit), &rem, &budget_hit) &&
+               json_obj_put(rf, "type", 4, json_new_string("json_schema", 11, &rem, &budget_hit), &rem, &budget_hit) &&
+               obj_take(rf, "json_schema", 11, &js, &rem, &budget_hit);
+    ok = rok && obj_take(oai, "response_format", 15, &rf, &rem, &budget_hit);
+    json_free(js), json_free(rf);
+  }
   if (ok && max_tokens > 0)
     ok = json_obj_put(oai, "max_tokens", 10, new_u64(max_tokens, &rem, &budget_hit), &rem, &budget_hit);
   if (ok && st && st->type != JSON_NULL)

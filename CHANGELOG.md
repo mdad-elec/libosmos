@@ -1,5 +1,63 @@
 # Changelog
 
+## [0.39.0]: Constrained Decoding (`tool_choice` & `response_format`) Across All 9 Model Families + `/v1/models` Capability Discovery
+
+Resolves [#186](https://github.com/mrsirg97-rgb/libosmos/issues/186) (thanks to `@contrapuntal` for reporting the `tool_choice` / `response_format` gaps and capability-discovery need, and `@SirGettinSick` for auditing the API gates and proposing the `/v1/models` `osmos.capabilities` shape) cleanly, generally, and deterministically across **all 9 supported model families** (`hy_v4_flash`, `qwen4exp` Qwen3.8/Qwen4, `lfm3`, `deepseek41`, `minicpm5_moe`, `mistral5`, `inkling2`/`inkling2_loop`, `muse-glimmer`) on both OpenAI `/v1/chat/completions` and Anthropic `/v1/messages`, with **0-byte / 0-ms overhead on unconstrained runs** and **100% 0-ULP bit-exact parity** (`plain == drafted`, `S=1 == S=4`) under speculative decoding (DFly2.1, DFlash2, inline MTP, DSpark).
+
+### What changes when you upgrade
+
+Chat without tools, and tools under `tool_choice: "auto"` with no `strict`, build no grammar: they run as in 0.38.7. Most of the rest was an HTTP 400 there (forced calls, `response_format` outside DeepSeek and Muse, structured outputs on `/v1/messages`). These requests were accepted before and now behave differently:
+
+| Request | 0.38.7 | 0.39.0 |
+|---|---|---|
+| A tool with `strict: true` | the flag was ignored | its schema is enforced; one that can't be held is a 400 naming why |
+| `parallel_tool_calls: false`, Anthropic `disable_parallel_tool_use: true` | accepted, not enforced | at most one call |
+| `response_format` on DeepSeek and Muse | only told to the model in its prompt | enforced; one that can't be held is a 400 with `strict: true`, else JSON of the schema's type |
+| Anthropic `tool_choice: none` | the tools were left out of the prompt | they stay in it, and a call is blocked |
+
+Some clients set `strict: true` on their own. If one starts to get a 400, the message names the keyword (`multipleOf`, for one): take it out of the tool's schema, or send the tool without `strict`.
+
+### Byte-Level CFG Engine & Fail-Closed JSON Schema Compiler (`include/osmos/text/{grammar.h,schema_grammar.h}`, `src/text/{grammar*.c,grammar_impl.h,schema_*.c,schema*_impl.h}`)
+
+- **Zero-dependency byte-level CFG engine (`src/text/grammar{,_expand,_text,_dfa,_lits,_ir,_codec,_trie,_mask}.c`):**
+  - Canonical tail-call-optimized stack-set engine (`GRAM_MAX_STACKS`, `GRAM_MAX_DEPTH`) with exact RFC 3629 UTF-8 byte automaton, KMP `GRAM_FORBID_STAR` substring exclusion, `GRAM_UNTIL_TOK`, trigger-wait (`GRAM_TRIG_AFTER_SEQ`) for prompt-opened thinking blocks, and `GRAM_MODE_BAN` for O(1) token/prefix banning.
+  - Compressed Radix (Patricia) `VocabTrie` built lazily on the first constrained request, paired with precomputed exact fast-accept bitsets (`bs_all_utf8`, `bs_no_lt`, `bs_json_str`), trie-pruned DFS, and an exact-verified direct-mapped `GramMaskCache`.
+  - Deterministic little-endian binary & strict RFC 4648 base64 codec (`grammar_ir_encode_b64` / `grammar_ir_decode_b64`) with bounded header/size validation and left-recursion rejection.
+- **Fail-closed JSON Schema → CFG compiler (`src/text/schema_{grammar,prim,merge,struct,object,key,param,num,regex,regex_parse}.c`):**
+  - Supports `object` (canonical declared property order with `O(N)` 2-state suffix chain, `required`, `additionalProperties` bool/schema), `array` (`items`, Draft 2020-12 `prefixItems`, Draft-07 tuple `items`, `minItems`, `maxItems`), `string` (`minLength`, `maxLength`, regular-language `pattern`, standard `format`: `date`, `time`, `date-time`, `uuid`, `email`, `ipv4`, `uri`, `hostname`), exact decimal `integer` and floating-point `number` ranges (`minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`), `boolean`, `null`, type arrays, `const`, `enum`, `anyOf`, `oneOf`, `allOf` intersection/merging, and local RFC 6901 `$ref` (`$defs`/`definitions`, including recursive schemas).
+  - Ignores descriptive metadata (`title`, `description`, `default`, `examples`, `$schema`, `$id`, `$comment`, `deprecated`, `readOnly`, `writeOnly`) and fails closed with HTTP 400 naming any unsupported keyword (`not`, `if`/`then`/`else`, lookaround/backref regex, external `$ref`, etc.).
+
+- **Lengths are counted, not spelled out (`GRAM_SPAN`, `src/text/grammar_text.c`):** `minLength` / `maxLength` keep a count in the parser's state (up to 65,534 characters) and most of the vocabulary is decided by each token's character count. On Qwen4's vocabulary a cold mask in a `maxLength: 200` string takes `0.14 ms`; live on Strix Halo (Qwen4, drafted) such a schema runs at `85.9 tok/s` beside `83.8` without the limit, and a neighbouring stream is not held up.
+- **Whitespace ends:** at most 64 characters of it between two parts of a JSON answer. Where only the end was left, a small model wrote tabs to its token limit.
+- **What can't be held is refused, or said:** with `strict: true` a schema the grammar can't hold is an HTTP 400 that names why. Without it, DeepSeek and Muse (whose prompts say the schema) answer JSON of the schema's type and `osmos-api` logs the reason; the other families never show the model the schema, so there it is a 400 too.
+- **A named tool may be called several times** in one answer (three cities, three calls). OpenAI's guide says exactly one: send `parallel_tool_calls: false` for that.
+- **A cap reached is a refusal:** a schema with more than 256 choices open at one point, or more rules or bytes than a grammar holds, is an HTTP 400 that says so. Enum values and tool names share their prefixes, so 1,000 values or 128 strict tools of 6 parameters fit on every family.
+- **A declared property's value cannot come in as an additional one:** `additionalProperties` takes any key but the declared names.
+
+### Per-Dialect Grammar Builders, OpenAI & Anthropic Wiring & `/v1/models` Capabilities (`tools/api/{dialect_grammar*.{c,h},request.{c,h},anthropic_req.c,models.c,chat.c,engine_cmd.c,engine_reader.c,api.h}`)
+
+- **All 9 model families (`tools/api/dialect_grammar{,_calls,_params}.c`):**
+  - Tags are encoded by the model's own tokenizer, special tokens as special tokens: the calls a grammar takes are the ones the template writes. A strict tool's parameter name that a dialect cannot write (edge spaces, `>` or a quote, by family) is an HTTP 400.
+  - Compiles `tool_choice` (`"auto"`, `"none"`, `"required"`, named `{"type": "function", "function": {"name": "..."}}`), `parallel_tool_calls: false` / Anthropic `disable_parallel_tool_use: true`, `strict: true` tool parameter schemas (including XML-arg raw-string vs JSON parameter classification for Hy4, Qwen/LFM3, DeepSeek DSML `string="true|false"`, MiniCPM5, and Muse ATEM), `response_format` (`json_object`, `json_schema`), and combined `tools` + `response_format` (`auto` union, `required`/named forced call, `none` JSON-only).
+  - **Prompt purity & KV prefix cache reuse:** Leaves native prompt rendering untouched for `response_format` on non-`has_format` dialects (while `deepseek41` and `muse-glimmer` retain native schema blocks alongside grammar enforcement); keeps `tools` in the prompt under `tool_choice: "none"` and bans tool-call openers via `GRAM_MODE_BAN` (or CFG on Muse, Mistral 5, and Inkling 2) so KV prefixes stay 100% cache-reusable across `auto → none` turns (and `tool_choice: "none"` with empty `tools` is a 0-overhead no-op).
+  - **Thinking phase integration:** Prompt-opened dialects (`hy_v4_flash`, `qwen4exp`, `lfm3`, `deepseek41`, `minicpm5_moe`) wait on `GRAM_TRIG_AFTER_SEQ(think_end)` while banning parser-refused special tokens via `ban_tokens[]` (`O(1)` bit clear, zero trie walk); `mistral5` and `inkling2` wrap optional thinking blocks in the CFG (enforcing `ban_tokens[]` during `GRAM_UNTIL_TOK`) and omit them when `CHAT_PLAIN` (`forbid_thinking`) so `reasoning_effort: "none"` cannot slip into thinking under structured constraints.
+  - **Anthropic `/v1/messages` structured outputs (`tools/api/anthropic_req.c`):** Added `output_config.format` (`type: "json_schema"`, `schema`) translation into canonical `response_format`, plus `tools[].strict` and full `tool_choice` (`auto`/`none`/`any`/`tool`, `disable_parallel_tool_use`) forwarding.
+  - **`GET /v1/models` `osmos.capabilities` (`tools/api/models.c`):** Exposes server- and dialect-derived `structured_outputs`, `json_object`, `json_schema`, `tool_calling`, `tool_choice` (`["none", "auto", "required", "function"]`), `parallel_tool_calls`, `strict_tools`, `reasoning`, `reasoning_budget`, `vision`, and `anthropic_messages`.
+
+### GPU Bitmask Sampling & Dialect-Agnostic `osmos-serve` Protocol (`kernels/ops_sample.hip`, `include/osmos/gpu/ops.h`, `include/osmos/run/engine.h`, `src/run/hip_engine.c`, `src/serve/gen.c`, `tools/serve/{serve.h,grammars.c,proto.c,main.c,multi.{h,c},kv_sched.c,prefill.c,round.c}`, `cuda.mk`)
+
+- **GPU allow-bitmask sampling (`kernels/ops_sample.hip`, `src/run/hip_engine.c`):**
+  - Added `ops_argmax_masked` and `ops_sample_masked_batch` (`allow_mask` bitset, 1 bit/token, CUDA-portable `sm_120` + HIP `gfx1151`), masking disallowed logits to `-INFINITY` inside the existing 2-pass argmax/softmax reductions so tie-breaking, NaN handling, and `splitmix64` sampling stay bit-exact.
+  - Screened-head safe (`kept_need(..., INFINITY)` bypasses the unconstrained argmax screen whenever a row carries an allow-mask); mask staging buffers are allocated lazily via the GPU ledger only on constrained turns (`0` bytes on unconstrained sessions).
+- **Dialect-agnostic `GRAMMAR` wire protocol (`src/serve/gen.c`, `tools/serve/grammars.c`, `tools/serve/{proto,multi,kv_sched,prefill,round}.c`):**
+  - Added `GRAMMAR [rid=<r>] <base64>\n` paired with `GEN ... grammar=1 ...` (supporting concurrent multiplexed `rid`s and clean Tier-3 preemption cleanup in `kv_sched.c`), lazy `VocabSource` `VocabTrie` initialization on first constrained request, `--answer-after` EOS mask folding, `THINK_FORCE` trigger interaction, and speculative draft trimming before `osmos_batch` verification so rejected-draft rescores and accepted-draft commits preserve exact `plain == drafted` parity.
+
+### Verification
+
+- **Host C, ASan/UBSan/LSan & TSan (`make tests`, `make asan`, `make tsan`):** All host unit & safety tests pass with `-Wall -Wextra -Werror`, zero leaks, zero UB, and zero data races — including new `test_grammar`, `test_schema_grammar`, `test_dialect_grammar` (all 9 model families through their real parsers), expanded `test_gen`, `test_serve_safety` (including `GRAMMAR` protocol, draft-trim, and `VocabSource` tests), and `test_api_safety`.
+- **GPU & API Integration Suites (Strix Halo `gfx1151`):** `bin/gpu/test_argmax_gpu`, `bin/gpu/test_sample_mask_gpu` (added to `CUDA_TESTS` in `cuda.mk`), and `make api-test` (296 run, 28 skipped for shards not installed) all pass.
+- **Live Strix Halo GPU E2E (`bin/osmos-api` + `bin/osmos-serve`):** Verified across **Hy4.1-Flash-INT4** (DFly2.1 + plain: `osmos.capabilities`, `tool_choice=required`/`none`/named `strict: true`, `parallel_tool_calls=false`, KV prefix reuse `283/284` across `auto → none`, `json_object` & `json_schema` greedy + sampled + `reasoning_budget_tokens`, `S=4` 4/4 bit-exact match to `S=1`, Anthropic `/v1/messages` `output_config.format` + `strict` tool, fail-closed 400 on `not`, **0-ULP `plain == DFly2.1`**), **Muse-Glimmer-1.5-30B-INT4** (**0-ULP `plain == DFlash2`**), **Qwen4-35B-A3B-Q4_K_M** (**0-ULP `plain == MTP`**), and **NemoChonk-Nano-95B** (**0-ULP `plain == MTP`** on both `reasoning_effort: none` and `reasoning_effort: low + reasoning_budget_tokens: 32`).
+
 ## [0.38.7]: Muse-Glimmer-1.5 Decode Pass on Strix Halo (Plain `+4%` at 2K, `+8%` at 61K, 0-ULP)
 
 Two kernel changes for `muse-glimmer-1.5` on AMD Strix Halo (`gfx1151`). Every token hash is `v0.38.5`'s, plain and drafted. CUDA keeps its FQ4 layout and its attention kernels.

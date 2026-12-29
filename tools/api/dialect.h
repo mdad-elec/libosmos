@@ -65,7 +65,7 @@ typedef struct Dialect
   bool (*msg_order)(const Json *messages, size_t *order, char err[OSMOS_ERR]); /* NULL: original message order */
   bool preserves;    /* its template's preserve_thinking default: osmos.json's preserve_thinking unset, this */
   bool has_preserve; /* true when the template supports chat_template_kwargs.preserve_thinking */
-  bool has_format;   /* true when the template supports response_format (DeepSeek only; others refuse non-text once) */
+  bool has_format;   /* true when the template says response_format's schema to the model */
   const char *image_pad; /* its image placeholder token's text, or NULL: no images */
   const char *off_effort; /* dialect-specific off effort alias besides "none" ("off", "no_think", or NULL) */
   const HchatTokens *hy4; /* per-instance Hy4 template tokens (owned by DialectStore; NULL for static dialects) */

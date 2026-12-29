@@ -858,9 +858,16 @@ class Api(Served, unittest.TestCase):
             self.assertEqual(r.status, 200, extra)
             r.read()
         self.reply("ok</think>fine" + EOS)
-        r = self.post({"messages": [{"role": "user", "content": "x"}], "tools": TOOLS, "tool_choice": "none"})
-        self.assertEqual(r.status, 400)  # with tools: still not built
+        r = self.post({"messages": [{"role": "user", "content": "x"}], "tools": TOOLS, "tool_choice": "auto"})
+        self.assertEqual(r.status, 200)
         r.read()
+        auto_ids = self.last_gen()[-1]
+        self.reply("ok</think>fine" + EOS)
+        r = self.post({"messages": [{"role": "user", "content": "x"}], "tools": TOOLS, "tool_choice": "none"})
+        self.assertEqual(r.status, 200)  # 0.39.0: tools stay in prompt (KV cache) + grammar bans tool openers
+        r.read()
+        self.assertEqual(self.last_gen()[-1], auto_ids)
+        self.assertIn("grammar=1", self.last_gen())
 
     def test_6a3_expect_continue(self):  # 0.11.2: curl's Expect (past 1 KB) answered - it waited for a 100 never sent
         self.ready()
@@ -996,6 +1003,19 @@ def whole(model):
 
 
 MODEL_WHOLE = MODEL if whole(MODEL) else synth_gguf.ensure_ds4_whole(_SYNTH_DIR)
+DEFAULT_CAPS = {
+    "structured_outputs": True,
+    "json_object": True,
+    "json_schema": True,
+    "tool_calling": True,
+    "tool_choice": ["none", "auto", "required", "function"],
+    "parallel_tool_calls": True,
+    "strict_tools": True,
+    "reasoning": True,
+    "reasoning_budget": True,
+    "vision": False,
+    "anthropic_messages": True,
+}
 
 
 @unittest.skipUnless(whole(MODEL_WHOLE), "not every DeepSeek shard")
@@ -1011,7 +1031,8 @@ class Models(Served, unittest.TestCase):
         self.assertEqual(loading["quantization"], weights)
         self.assertEqual(loading["osmos"], {"ready": False, "pack": "ud-iq1_m", "bpw": wbpw, "file_type": 7,
                                             "engram": {"quantization": engram, "bpw": ebpw},
-                                            "parallel": 1, "temperature": 0, "top_p": 1, "top_k": 0, "min_p": 0})
+                                            "parallel": 1, "temperature": 0, "top_p": 1, "top_k": 0, "min_p": 0,
+                                            "capabilities": DEFAULT_CAPS})
         self.assertTrue(engram)  # the table apart (this file's IQ4_NL; the installed pack's relinked MXFP8)
         self.ready()
         ready = json.loads(self.get("/v1/models")[1])["data"][0]
@@ -1086,7 +1107,8 @@ class ModelsOverlay(unittest.TestCase):
         self.assertIsNone(code, p if isinstance(p, str) else "")
         got, err = unreported(p, port)
         self.assertEqual(got["osmos"], {"ready": False, "pack": "patched",
-                                        "parallel": 1, "temperature": 0, "top_p": 1, "top_k": 0, "min_p": 0})
+                                        "parallel": 1, "temperature": 0, "top_p": 1, "top_k": 0, "min_p": 0,
+                                        "capabilities": DEFAULT_CAPS})
         self.assertIn("blk.999.not_a_tensor.weight: an overlay tensor the model does not have", err)
 
 
@@ -1121,7 +1143,8 @@ class ModelsFirstShard(unittest.TestCase):
             got, err = unreported(p, port)
             self.assertEqual((got["id"], got["osmos"]),
                              ("osmos-partial", {"ready": False, "pack": "partial",
-                                                "parallel": 1, "temperature": 0, "top_p": 1, "top_k": 0, "min_p": 0}))
+                                                "parallel": 1, "temperature": 0, "top_p": 1, "top_k": 0, "min_p": 0,
+                                                "capabilities": DEFAULT_CAPS}))
             self.assertIn("osmos-api: no quantization report", err)
             self.assertIn("-00002-of-", err)  # the missing shard named
 
@@ -2056,7 +2079,7 @@ class QwenApi(Served, unittest.TestCase):
                                {"type": "image_url", "image_url": {"url": "x"}}]}]}, "image"),
                            ({"messages": [{"role": "user", "content": "x"}, call]}, "arguments"),
                            ({"messages": [{"role": "user", "content": "x"}],
-                             "response_format": {"type": "json_object"}}, "response_format")]:
+                             "response_format": {"type": "yaml"}}, "response_format")]:
             r = self.post(body)
             self.assertEqual(r.status, 400, body)
             self.assertIn(word, json.loads(r.read())["error"]["message"])
@@ -2515,7 +2538,7 @@ class Qwen4Api(Served, unittest.TestCase):
              "conflict"),
             ({"messages": msgs, "reasoning_effort": "off", "chat_template_kwargs": {"enable_thinking": True}},
              "conflict"),
-            ({"messages": msgs, "response_format": {"type": "json_object"}}, "response_format"),
+            ({"messages": msgs, "response_format": {"type": "yaml"}}, "response_format"),
         ]:
             r = self.post(body)
             self.assertEqual(r.status, 400, body)
@@ -2776,7 +2799,7 @@ class InklingApi(Served, unittest.TestCase):
                                {"type": "image_url", "image_url": {"url": "x"}}]}]}, "image"),
                            ({"messages": [{"role": "critic", "content": "x"}]}, "role"),
                            ({"messages": [{"role": "user", "content": "x"}],
-                             "response_format": {"type": "json_object"}}, "response_format")]:
+                             "response_format": {"type": "yaml"}}, "response_format")]:
             r = self.post(body)
             self.assertEqual(r.status, 400, body)
             self.assertIn(word, json.loads(r.read())["error"]["message"])
@@ -3830,7 +3853,7 @@ class IgnoreFieldsAny(Served, unittest.TestCase):
     def test_1_known_ones_keep_their_refusals(self):
         self.ready()
         for extra in ({"stop": ["\n"]}, {"n": 2}, {"presence_penalty": 1.5}, {"logprobs": True},
-                      {"tools": TOOLS, "tool_choice": "required"}):
+                      {"tool_choice": "required"}):
             r = self.post({"messages": self.ask, **extra})
             self.assertEqual(r.status, 400, extra)
             r.read()
@@ -4128,8 +4151,66 @@ class Audit0271Qwen38(Served, unittest.TestCase):
         self.assertNotIn(ids("SECRET_THOUGHT_Q38", QWEN), self.last_gen()[-1])
 
 
+class LooseSchema:
+    """a response_format the grammar can't hold, not strict: valid JSON where the prompt says the schema, else a 400"""
+    SCHEMA = {"type": "object", "properties": {"n": {"type": "integer"}}, "not": {"required": ["zzunheld"]}}
+
+    def loose(self, strict, schema=None, **kw):
+        js = {"name": "a", "schema": schema or self.SCHEMA}
+        if strict is not None:
+            js["strict"] = strict
+        return self.post({"messages": [{"role": "user", "content": "x"}],
+                          "response_format": {"type": "json_schema", "json_schema": js}, **kw})
+
+    def wire(self):
+        return [l.split()[-1] for l in self.log() if l.startswith("GRAMMAR rid=")][-1]
+
+    # builds under GRAM_MAX_ELEMS (65536) and GRAM_MAX_RULES (8192) but exceeds GRAM_MAX_IR_BYTES (768 KiB) at encode
+    WIRE_CAP = {"type": "object", "required": ["a", "b", "c", "d"], "additionalProperties": False, "properties": {
+        k: {"type": "string", "pattern": "^" + (k + "{128}") * 124 + "$"} for k in "abcd"
+    }}
+
+    def falls_back(self, said):
+        self.ready()
+        for strict in (None, False):
+            self.reply(said)
+            r = self.loose(strict)
+            self.assertEqual(r.status, 200, r.read())
+            r.read()
+            self.assertIn("grammar=1", self.last_gen())
+            self.assertIn(ids("zzunheld", self.model), self.last_gen()[-1])
+            got = self.wire()
+            self.reply(said)
+            r = self.loose(strict, {"type": "object"})
+            self.assertEqual(r.status, 200, r.read())
+            r.read()
+            self.assertEqual(got, self.wire())
+        r = self.loose(True)
+        self.assertEqual(r.status, 400)
+        self.assertIn("not", r.read().decode())
+        # wire-cap overflow in grammar_ir_encode_b64: non-strict falls back to JSON of schema.type, strict refuses 400
+        self.reply(said)
+        r = self.loose(False, self.WIRE_CAP)
+        self.assertEqual(r.status, 200, r.read())
+        r.read()
+        got_arr = self.wire()
+        self.reply(said)
+        r = self.loose(False, {"type": "object"})
+        self.assertEqual(r.status, 200, r.read())
+        r.read()
+        self.assertEqual(got_arr, self.wire())
+        r = self.loose(True, self.WIRE_CAP)
+        self.assertEqual(r.status, 400)
+        self.assertIn("bytes (at most", r.read().decode())
+        # a strict tool is a promise of its own
+        r = self.loose(False, tools=[{"type": "function", "function": {
+            "name": "f", "strict": True, "parameters": {"type": "object", "not": {}}}}])
+        self.assertEqual(r.status, 400)
+        r.read()
+
+
 @unittest.skipUnless(os.path.exists(MODEL), "no DeepSeek first shard")
-class Audit0271DeepSeek(Served, unittest.TestCase):
+class Audit0271DeepSeek(LooseSchema, Served, unittest.TestCase):
     """0.27.1 (A6, A7): DeepSeek null reasoning_content fallback & enable_thinking/effort validation"""
     model = MODEL
 
@@ -4148,6 +4229,9 @@ class Audit0271DeepSeek(Served, unittest.TestCase):
         self.assertEqual(r.status, 200)
         r.read()
         self.assertIn(ids("DS_STEP_ONE", MODEL), self.last_gen()[-1])
+
+    def test_loose_schema(self):
+        self.falls_back('hm</think>{"n": 1}' + EOS)
 
 
 @unittest.skipUnless(os.path.exists(HY4), "no Hy4 first shard")
@@ -4760,7 +4844,7 @@ READ_TWICE = [
 
 
 @unittest.skipUnless(os.path.exists(MUSE), "no Muse-Glimmer-1.5 GGUF on this machine")
-class MuseGlimmerApi(Served, unittest.TestCase):
+class MuseGlimmerApi(LooseSchema, Served, unittest.TestCase):
     """Meta Muse-Glimmer-1.5 ATEM Harmony dialect end-to-end through osmos-api (streaming, ATEM tools, response_format)"""
     model = MUSE
 
@@ -4847,6 +4931,9 @@ class MuseGlimmerApi(Served, unittest.TestCase):
             r = self.post(body)
             self.assertEqual(r.status, 400, bad)
             r.read()
+
+    def test_2b_loose_schema(self):
+        self.falls_back(' to=self<|message|>ok<|eom|><|start|>assistant to=user<|message|>{"n": 1}<|eot|>')
 
     # test_6c for Muse: a special token's text in any client string (content, a part, a split across two parts, the
     # reasoning, a call's name and arguments, a tool's output, a tool's description and schema) is text - served, the
@@ -6213,6 +6300,156 @@ class AnthropicVisionApi(Served, unittest.TestCase):
         self.assertEqual(st, 200, raw)
         self.assertEqual(json.loads(raw)["content"][0]["text"], "It is a 32x32 square.")
         self.assertTrue(any(l.startswith("IMG ") for l in self.log()))
+
+
+class ConstrainedApi(Served, unittest.TestCase):
+    """0.39.0: Grammar-constrained tool_choice, response_format, Anthropic output_config.format, and /v1/models capabilities."""
+    model = QWEN
+
+    def post_path(self, path, body):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        hdrs = {"Content-Type": "application/json"}
+        if path.startswith("/v1/messages"):
+            hdrs["anthropic-version"] = "2023-06-01"
+        c.request("POST", path, body=json.dumps(body), headers=hdrs)
+        r = c.getresponse()
+        data = r.read()
+        c.close()
+        return r.status, data
+
+    def test_0_models_capabilities(self):
+        self.ready()
+        st, raw = self.get("/v1/models")
+        self.assertEqual(st, 200)
+        caps = json.loads(raw)["data"][0]["osmos"]["capabilities"]
+        self.assertEqual(caps, {
+            "structured_outputs": True,
+            "json_object": True,
+            "json_schema": True,
+            "tool_calling": True,
+            "tool_choice": ["none", "auto", "required", "function"],
+            "parallel_tool_calls": True,
+            "strict_tools": True,
+            "reasoning": True,
+            "reasoning_budget": True,
+            "vision": False,
+            "anthropic_messages": True,
+        })
+
+    def test_1_openai_prompt_purity_and_grammar_wire(self):
+        self.ready()
+        msg = [{"role": "user", "content": "hi"}]
+        self.reply("ok</think>hello" + IM_END)
+        r = self.post({"messages": msg})
+        self.assertEqual(r.status, 200, r.read())
+        plain_ids = self.last_gen()[-1]
+        self.assertNotIn("grammar=1", self.last_gen())
+
+        # response_format on non-has_format dialect (Qwen): prompt 100% untouched + GRAMMAR + grammar=1
+        for rf in (
+            {"type": "json_object"},
+            {"type": "json_schema", "json_schema": {
+                "name": "ans", "strict": True,
+                "schema": {"type": "object", "properties": {"score": {"type": "number", "minimum": 0.0, "maximum": 1.0}},
+                           "required": ["score"], "additionalProperties": False},
+            }},
+        ):
+            self.reply('ok</think>{"score": 0.5}' + IM_END)
+            r = self.post({"messages": msg, "response_format": rf})
+            self.assertEqual(r.status, 200, r.read())
+            self.assertEqual(self.last_gen()[-1], plain_ids, rf)
+            self.assertIn("grammar=1", self.last_gen(), rf)
+            self.assertTrue(any(l.startswith("GRAMMAR rid=") for l in self.log()))
+
+        # tool_choice: auto vs none vs required vs named -> identical prompt IDs (100% KV prefix cache reuse!)
+        self.reply("ok</think>hi" + IM_END)
+        r = self.post({"messages": msg, "tools": TOOLS, "tool_choice": "auto"})
+        self.assertEqual(r.status, 200, r.read())
+        auto_ids = self.last_gen()[-1]
+        self.assertNotIn("grammar=1", self.last_gen())
+
+        for extra in (
+            {"tool_choice": "none"},
+            {"tool_choice": "required"},
+            {"tool_choice": "required", "parallel_tool_calls": False},
+            {"tool_choice": {"type": "function", "function": {"name": "get_weather"}}},
+        ):
+            self.reply("ok</think>hi" + IM_END)
+            r = self.post({"messages": msg, "tools": TOOLS, **extra})
+            self.assertEqual(r.status, 200, r.read())
+            self.assertEqual(self.last_gen()[-1], auto_ids, extra)
+            self.assertIn("grammar=1", self.last_gen(), extra)
+
+    def test_2_fail_closed_unsupported_schema_and_bad_tool_choice(self):
+        self.ready()
+        msg = [{"role": "user", "content": "hi"}]
+        for body, needle in [
+            ({"messages": msg, "response_format": {"type": "json_schema", "json_schema": {
+                "name": "bad", "schema": {"not": {"type": "string"}}}}}, "not"),
+            ({"messages": msg, "response_format": {"type": "json_schema", "json_schema": {
+                "name": "bad", "schema": {"type": "string", "pattern": "(?=foo)bar"}}}}, "look"),
+            # not strict: this family's prompt never says the schema, so there is nothing to fall back on
+            ({"messages": msg, "response_format": {"type": "json_schema", "json_schema": {
+                "name": "bad", "strict": False, "schema": {"not": {"type": "string"}}}}}, "not"),
+            ({"messages": msg, "tool_choice": "required"}, "tools"),
+            ({"messages": msg, "tools": TOOLS, "tool_choice": {"type": "function", "function": {"name": "nope"}}},
+             "nope"),
+            # more than a grammar holds: the request's fault, in either of the two places it is found
+            ({"messages": msg, "response_format": {"type": "json_schema", "json_schema": {
+                "name": "big", "schema": {"type": "object", "additionalProperties": False, "properties": {
+                    "p%d" % i: {"type": "integer"} for i in range(300)}}}}}, "choices open"),
+            ({"messages": msg, "response_format": {"type": "json_schema", "json_schema": {
+                "name": "big", "schema": {"enum": ["%d" % i * 9 for i in range(20000)]}}}}, "too large"),
+        ]:
+            r = self.post(body)
+            self.assertEqual(r.status, 400, str(body)[:300])
+            self.assertIn(needle, r.read().decode().lower(), str(body)[:300])
+
+    def test_3_anthropic_constraints_and_output_config_format(self):
+        self.ready()
+        anth_tools = [{"name": "get_weather", "description": "weather", "strict": True,
+                       "input_schema": {"type": "object", "properties": {"city": {"type": "string"}},
+                                        "required": ["city"], "additionalProperties": False}}]
+        self.reply("hi" + IM_END)
+        st, raw = self.post_path("/v1/messages", {
+            "model": "claude-sonnet-4-6", "max_tokens": 32, "tools": anth_tools,
+            "tool_choice": {"type": "auto"}, "messages": [{"role": "user", "content": "hi"}],
+        })
+        self.assertEqual(st, 200, raw)
+        auto_ids = self.last_gen()[-1]
+        self.assertIn("grammar=1", self.last_gen())  # strict: true tool enforces schema under auto!
+
+        for tc in ({"type": "none"}, {"type": "any", "disable_parallel_tool_use": True},
+                   {"type": "tool", "name": "get_weather"}):
+            self.reply("hi" + IM_END)
+            st, raw = self.post_path("/v1/messages", {
+                "model": "claude-sonnet-4-6", "max_tokens": 32, "tools": anth_tools,
+                "tool_choice": tc, "messages": [{"role": "user", "content": "hi"}],
+            })
+            self.assertEqual(st, 200, raw)
+            self.assertEqual(self.last_gen()[-1], auto_ids, tc)
+            self.assertIn("grammar=1", self.last_gen(), tc)
+
+        self.reply('{"ok": true}' + IM_END)
+        st, raw = self.post_path("/v1/messages", {
+            "model": "claude-sonnet-4-6", "max_tokens": 32,
+            "output_config": {"format": {"type": "json_schema", "schema": {
+                "type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]}}},
+            "messages": [{"role": "user", "content": "hi"}],
+        })
+        self.assertEqual(st, 200, raw)
+        self.assertIn("grammar=1", self.last_gen())
+        self.assertEqual(json.loads(json.loads(raw)["content"][0]["text"]), {"ok": True})
+
+        # /v1/messages/count_tokens enforces the same wire-cap check as /v1/messages
+        for path in ("/v1/messages/count_tokens", "/v1/messages"):
+            st, raw = self.post_path(path, {
+                "model": "claude-sonnet-4-6", "max_tokens": 32,
+                "output_config": {"format": {"type": "json_schema", "schema": LooseSchema.WIRE_CAP}},
+                "messages": [{"role": "user", "content": "hi"}],
+            })
+            self.assertEqual(st, 400, (path, raw))
+            self.assertIn("bytes (at most", raw.decode(), path)
 
 
 if __name__ == "__main__":

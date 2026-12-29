@@ -17,7 +17,7 @@ static void turn(void *scope);
 
 static size_t gen_mem_bytes(const Gen *g)
 {
-  size_t b = (size_t)g->n * sizeof *g->ids + (size_t)g->n_img * sizeof *g->img;
+  size_t b = (size_t)g->n * sizeof *g->ids + (size_t)g->n_img * sizeof *g->img + g->grammar_bytes;
   for (uint32_t i = 0; i < g->n_img; i++)
   {
     bool dup = false;
@@ -111,6 +111,7 @@ void multi_fatal(Multi *m, const char *why)
     out("FATAL %s\n", why && *why ? why : "fatal engine error");
   }
   images_drop_all(&m->sv->img);
+  grammars_drop_all(&m->sv->gram);
   stdin_reader_signal_stop(&m->reader);
   engine_stop(m->evt);
 }
@@ -144,6 +145,8 @@ void lane_finish_q(Multi *m, Lane *ln, const char *why)
   const double prompt_ms = ln->st == ANSWERING ? ln->t1 - ln->t0 : now_ms() - ln->t0;
   const double decode_ms = ln->st == ANSWERING ? now_ms() - ln->t1 : 0.0;
   emit_done_q(m, ln->g.rid, ln->produced, ln->g.n, prompt_ms, decode_ms, why, ln->accepted, ln->drafted, ln->reused);
+  grammar_state_destroy(ln->gram_st), ln->gram_st = NULL;
+  grammar_state_destroy(ln->gram_tmp), ln->gram_tmp = NULL;
   gen_free(&ln->g);
   ln->st = IDLE;
 }
@@ -157,6 +160,8 @@ void lane_finish(Multi *m, Lane *ln, const char *why)
 void lane_fail(Multi *m, Lane *ln)
 {
   emit_err(m, true, ln->g.rid, ln->c->err);
+  grammar_state_destroy(ln->gram_st), ln->gram_st = NULL;
+  grammar_state_destroy(ln->gram_tmp), ln->gram_tmp = NULL;
   gen_free(&ln->g);
   ln->st = IDLE, ln->used = 0;
   char fwhy[OSMOS_ERR] = "";
@@ -217,6 +222,12 @@ void lane_think_on_emit(Lane *ln, int32_t tok)
 
 bool multi_emit_forced(Multi *m, Lane *ln)
 {
+  if (ln->gram_st && !grammar_state_accept(ln->gram_st, m->sv->gram.vt, ln->t))
+  {
+    osmos_fail(ln->c->err, "grammar: forced or sampled token rejected by grammar state");
+    lane_fail(m, ln);
+    return false;
+  }
   emit_tok_q(m, ln, ln->t), ln->produced++;
   if (server_eos(m->sv, ln->t))
     return lane_finish_q(m, ln, "stop"), false;
@@ -285,10 +296,49 @@ static void admit(Multi *m, const LaneMatch *lm, Gen *g, double saved_t0)
   ln->think_st = g->think_budget > 0 ? (g->n_think_open > 0 ? THINK_WAIT : THINK_IN) : THINK_OFF;
   ln->think_count = 0, ln->think_match = 0, ln->think_force_pos = 0;
   ln->think_forced_once = false, ln->think_use_force2 = false;
+  grammar_state_destroy(ln->gram_st), ln->gram_st = NULL;
+  grammar_state_destroy(ln->gram_tmp), ln->gram_tmp = NULL;
   const double now = now_ms();
   ln->t0 = saved_t0 > 0.0 ? saved_t0 : now;
   ln->t1 = now, ln->used = ++m->clock;
   ln->limit = g->max_new > 0 ? g->max_new : (long long)m->sv->max_ctx - g->n;
+  if (ln->g.grammar_ir)
+  {
+    const int32_t mv = serve_grammar_mask_vocab(m->sv);
+    const uint32_t mw = mv > 0 ? ((uint32_t)mv + 31u) / 32u : 0;
+    if (!m->sv->gram.vt || mv <= 0)
+    {
+      osmos_fail(ln->c->err, "grammar: tokenizer vocabulary unavailable");
+      lane_fail(m, ln);
+      return;
+    }
+    if (!ln->gram_cache && !(ln->gram_cache = gram_mask_cache_create(mv, SERVE_GRAM_CACHE_SLOTS)))
+    {
+      osmos_fail(ln->c->err, "out of memory (grammar mask cache)");
+      lane_fail(m, ln);
+      return;
+    }
+    if (ln->gram_mask_words < mw)
+    {
+      uint32_t *nb = realloc(ln->gram_mask, (size_t)(OSMOS_MAX_BLOCK + 1u) * mw * sizeof *nb);
+      if (!nb)
+      {
+        osmos_fail(ln->c->err, "out of memory (grammar mask buffer)");
+        lane_fail(m, ln);
+        return;
+      }
+      ln->gram_mask = nb;
+      ln->gram_mask_words = mw;
+    }
+    if (!(ln->gram_st = grammar_state_create(ln->g.grammar_ir, ln->c->err)) ||
+        !(ln->gram_tmp = grammar_state_create(ln->g.grammar_ir, ln->c->err)))
+    {
+      if (!ln->c->err[0])
+        osmos_fail(ln->c->err, "out of memory (grammar state)");
+      lane_fail(m, ln);
+      return;
+    }
+  }
   const bool no_cache = m->sv->no_cache_prompt || g->no_cache;
   if (no_cache)
   {
@@ -482,7 +532,10 @@ static void cmd_gen_parsed(Multi *m, Gen *g)
   {
     emit_err(m, g->has_rid, g->rid, bad);
     if (!dup_rid && (!m->framed || g->has_rid))
+    {
       images_drop(&m->sv->img, m->framed ? g->rid : -1);
+      grammars_drop(&m->sv->gram, m->framed ? g->rid : -1);
+    }
     gen_free(g);
     return;
   }
@@ -490,9 +543,21 @@ static void cmd_gen_parsed(Multi *m, Gen *g)
       (!images_take(&m->sv->img, m->framed ? g->rid : -1, g, ierr) || !gen_keys(g, ierr, sizeof ierr)))
   {
     emit_err(m, g->has_rid, g->rid, ierr);
+    grammars_drop(&m->sv->gram, m->framed ? g->rid : -1);
     gen_free(g);
     return;
   }
+  if (g->has_grammar)
+  {
+    if (!grammars_take(&m->sv->gram, m->framed ? g->rid : -1, g, ierr))
+    {
+      emit_err(m, g->has_rid, g->rid, ierr);
+      gen_free(g);
+      return;
+    }
+  }
+  else if (m->sv->gram.n)
+    grammars_drop(&m->sv->gram, m->framed ? g->rid : -1);
   g->spec = server_spec(m->sv, g);
   /* Always enqueue into m->wait here so PRIO_LINE never blocks active decode on synchronous Slots/GPU I/O;
      turn() paces admission into IDLE lanes interleaved with decode rounds. */
@@ -526,6 +591,25 @@ static void cmd_img(Multi *m, char *line)
     emit_img(m, ic.has_rid, ic.rid, ic.hash_hex, &im);
 }
 
+static void cmd_grammar(Multi *m, char *line)
+{
+  GrammarCmd gc;
+  char why[256] = "", err[OSMOS_ERR] = "";
+  const bool parsed = grammar_parse(line, &gc, why, sizeof why);
+  const char *bad = !parsed ? why
+                    : m->framed != gc.has_rid
+                        ? (m->framed ? "this engine runs several conversations: GRAMMAR needs rid=<id>"
+                                     : "GRAMMAR's rid= is a --parallel engine's")
+                    : m->framed && (lane_of(m, gc.rid) || waiting_rid(m, gc.rid)) ? "a rid already running"
+                                                                                  : NULL;
+  if (!bad && !grammars_give(&m->sv->gram, m->sv->vocab, m->framed ? gc.rid : -1, gc.b64, gc.b64_len, err))
+    bad = err;
+  if (bad)
+    emit_err(m, gc.has_rid, gc.rid, bad);
+  else
+    emit_grammar(m, gc.has_rid, gc.rid);
+}
+
 void multi_on_line(void *scope)
 {
   LineEv *ev = scope;
@@ -543,6 +627,7 @@ void multi_on_line(void *scope)
       gen_free(&gen);
     stop_lanes(m, true, 0, true);
     images_drop_all(&m->sv->img);
+    grammars_drop_all(&m->sv->gram);
     stdin_reader_signal_stop(&m->reader);
     engine_stop(m->evt);
     free(line);
@@ -554,30 +639,35 @@ void multi_on_line(void *scope)
   {
     emit_err(m, has_rid, rid, line ? line : "command error");
     if ((!m->framed || has_rid) && (!m->framed || (!lane_of(m, rid) && !waiting_rid(m, rid))))
+    {
       images_drop(&m->sv->img, m->framed ? rid : -1);
+      grammars_drop(&m->sv->gram, m->framed ? rid : -1);
+    }
   }
   else if (!strcmp(line, "STOP"))
-    stop_lanes(m, true, 0, true), images_drop_all(&m->sv->img);
+    stop_lanes(m, true, 0, true), images_drop_all(&m->sv->img), grammars_drop_all(&m->sv->gram);
   else if (!strncmp(line, "STOP ", 5))
   {
     long long srid = 0;
     if (!m->framed)
       emit_err(m, false, 0, "STOP takes no arguments in unframed mode");
     else if (gen_rid(line + 5, &srid))
-      stop_lanes(m, false, srid, true), images_drop(&m->sv->img, srid);
+      stop_lanes(m, false, srid, true), images_drop(&m->sv->img, srid), grammars_drop(&m->sv->gram, srid);
     else
       emit_err(m, false, 0, "STOP's rid not a whole number");
   }
   else if (!strncmp(line, "IMG ", 4))
     cmd_img(m, line);
+  else if (!strncmp(line, "GRAMMAR ", 8))
+    cmd_grammar(m, line);
   else if (*line)
   {
-    char safe[33], msg[96];
+    char safe[33], msg[128];
     size_t k = 0;
     for (; k < 32 && line[k]; k++)
       safe[k] = (unsigned char)line[k] >= 0x20 && (unsigned char)line[k] < 0x7f ? line[k] : '?';
     safe[k] = '\0';
-    snprintf(msg, sizeof msg, "unsupported command '%s' (GEN, IMG, STOP and QUIT)", safe);
+    snprintf(msg, sizeof msg, "unsupported command '%s' (GEN, IMG, GRAMMAR, STOP and QUIT)", safe);
     emit_err(m, false, 0, msg);
   }
   free(line);
@@ -596,6 +686,7 @@ static void turn(void *scope)
   {
     stop_lanes(m, true, 0, true);
     images_drop_all(&m->sv->img);
+    grammars_drop_all(&m->sv->gram);
     stdin_reader_signal_stop(&m->reader);
     engine_stop(m->evt);
     return;
@@ -669,6 +760,10 @@ int serve_multi_fd(Server *sv, Conv *lanes, int n, bool framed, int in_fd, bool 
   sv->img.cap_max = ((uint32_t)n + SERVE_IMG_EXTRA_LANES) * GEN_IMAGES_MAX;
   if (!sv->img.bytes_max)
     sv->img.bytes_max = SERVE_IMG_BYTES_MAX;
+  if (!sv->gram.cap_max)
+    sv->gram.cap_max = (uint32_t)n + 128u;
+  if (!sv->gram.bytes_max)
+    sv->gram.bytes_max = SERVE_GRAM_BYTES_MAX;
   /* start reader BEFORE advertising READY so startup failure never emits a bogus READY */
   if (!stdin_reader_start(&m))
   {
@@ -686,8 +781,13 @@ int serve_multi_fd(Server *sv, Conv *lanes, int n, bool framed, int in_fd, bool 
   {
     if (!m.fatal && m.lane[i].st == READING && !conv_cancel_read(m.lane[i].c, sv))
       (void)conv_restart(m.lane[i].c, sv);
+    grammar_state_destroy(m.lane[i].gram_st);
+    grammar_state_destroy(m.lane[i].gram_tmp);
+    gram_mask_cache_destroy(m.lane[i].gram_cache);
+    free(m.lane[i].gram_mask);
     gen_free(&m.lane[i].g);
   }
+  grammars_drop_all(&sv->gram);
   for (int k = 0; k < m.nwait; k++)
     gen_free(multi_wait_at(&m, k));
   engine_destroy(m.evt);

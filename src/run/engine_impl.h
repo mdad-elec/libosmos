@@ -244,6 +244,10 @@ struct Osmos
   int32_t *dpick; /* device: [OSMOS_SAMPLE_MAX] drawn tokens */
   int32_t *hpick; /* pinned host: [OSMOS_SAMPLE_MAX] drawn tokens */
   void *samp_scr; /* device: ops_sample_scratch(OSMOS_SAMPLE_MAX) */
+  uint32_t *dmask; /* lazy device bitmasks [mask_cap * mask_words] (0 bytes until first masked call) */
+  uint32_t *hmask; /* lazy pinned host staging bitmasks [mask_cap * mask_words] */
+  uint32_t mask_cap;
+  void *arg_scr;   /* lazy device ops_argmax_scratch(OSMOS_SAMPLE_MAX) */
   OsmosLedger *ledger; /* the engine's memory, one count (osmos/mem/ledger.h): its own, every family's build borrowing it */
   uint64_t ram_kept; /* the system's RAM a build leaves free: OsmosOptions' fill, else FIT_RAM_FREE */
   bool apart;        /* reads apart: its family's, or its build's (OsmosFamily's apart) */

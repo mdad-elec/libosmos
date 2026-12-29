@@ -53,7 +53,7 @@ typedef struct
 
 /* a file: `kv_extra` (already encoded kv entries) after the split / alignment ones, then the tensors, then their data
    (byte i of the data section is (i * 7 + 3) & 255) */
-static Buf model(const Spec *t, int n, uint32_t align, int split_no, int split_count, const Buf *kv_extra,
+__attribute__((unused)) static Buf model(const Spec *t, int n, uint32_t align, int split_no, int split_count, const Buf *kv_extra,
                  uint64_t n_kv_extra)
 {
   Buf w = {0};
@@ -104,7 +104,7 @@ static Buf model(const Spec *t, int n, uint32_t align, int split_no, int split_c
 
 static char dir[] = "/tmp/osmos_gguf_XXXXXX";
 
-static const char *write_file(const char *name, const Buf *w)
+__attribute__((unused)) static const char *write_file(const char *name, const Buf *w)
 {
   static char path[512];
   snprintf(path, sizeof path, "%s/%s", dir, name);

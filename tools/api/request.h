@@ -48,6 +48,21 @@ struct Dialect;
 struct ApiIgnore;
 struct ApiIgnoreLog;
 
+typedef enum ToolChoiceKind
+{
+  TC_AUTO = 0,     /* default: text answer or tool calls */
+  TC_NONE = 1,     /* forbid tool calls (tools stay in prompt for 100% KV prefix cache) */
+  TC_REQUIRED = 2, /* force >= 1 valid declared tool call (exact 1 if disable_parallel_tools) */
+  TC_NAMED = 3,    /* force tool call to exact declared tool `tool_choice_name` */
+} ToolChoiceKind;
+
+typedef enum RespFormatKind
+{
+  RF_NONE = 0,        /* free text (or response_format.type == "text") */
+  RF_JSON_OBJECT = 1, /* response_format.type == "json_object" */
+  RF_JSON_SCHEMA = 2, /* response_format.type == "json_schema" or Anthropic output_config.format */
+} RespFormatKind;
+
 /* a chat request as the model family's template takes it (request.c, then the dialect's reader) */
 typedef struct Request
 {
@@ -67,6 +82,12 @@ typedef struct Request
   bool preserve_set;      /* true when osmos.json explicitly set preserve_thinking (honored by Hy4 too) */
   Json *effort_value;     /* Inkling's reasoning effort as asked - a name or a number (owned; NULL: template default) */
   Json *response_format;  /* Muse-Glimmer's response_format schema wrapper (owned; NULL: none) */
+  ToolChoiceKind tool_choice;  /* TC_AUTO / TC_NONE / TC_REQUIRED / TC_NAMED */
+  char *tool_choice_name;      /* owned tool name when tool_choice == TC_NAMED (NULL otherwise) */
+  bool disable_parallel_tools; /* OpenAI parallel_tool_calls: false / Anthropic disable_parallel_tool_use: true */
+  RespFormatKind rf_kind;      /* RF_NONE / RF_JSON_OBJECT / RF_JSON_SCHEMA (grammar-enforced on all 9 families) */
+  bool rf_strict;              /* json_schema.strict: the schema is held or the request refused */
+  Json *rf_schema;             /* owned JSON Schema object when rf_kind == RF_JSON_SCHEMA (NULL otherwise) */
   unsigned max_tokens;    /* 0: as many as the context leaves */
   unsigned reasoning_budget_tokens; /* hard cap on reasoning tokens before forcing close (0: unlimited) */
   double temperature, top_p, min_p; /* as asked, else the pack's (temperature 0 greedy; min_p 0 off) */
