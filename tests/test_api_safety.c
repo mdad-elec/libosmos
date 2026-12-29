@@ -2963,12 +2963,12 @@ static void test_0387_prefill_step_and_draft_metrics(void)
   fclose(f);
   CHECK(config_read(path, &c, err) && c.max_tokens == 8192u);
 
-  /* draft_widths: off unless true, then osmos-serve's --draft-widths; a bool or refused */
+  /* draft_widths: off unless true (with a drafter), then osmos-serve's --draft-widths; a bool or refused */
   for (int on = -1; on <= 1; on++)
   {
     f = fopen(path, "w");
     CHECK(f != NULL);
-    fprintf(f, "{\"pack\":\"p\",\"model\":\"/m.gguf\",\"max_context\":4096%s}",
+    fprintf(f, "{\"pack\":\"p\",\"model\":\"/m.gguf\",\"drafter\":\"/df.gguf\",\"max_context\":4096%s}",
             on < 0 ? "" : on ? ",\"draft_widths\":true" : ",\"draft_widths\":false");
     fclose(f);
     CHECK(config_read(path, &c, err) && config_argv(&c, "/bin/true", 1, -1, NULL, argv, err));
@@ -2977,12 +2977,19 @@ static void test_0387_prefill_step_and_draft_metrics(void)
       saw = saw || !strcmp(argv[i], "--draft-widths");
     CHECK(saw == (on == 1));
   }
-  f = fopen(path, "w");
-  CHECK(f != NULL);
-  fputs("{\"pack\":\"p\",\"model\":\"/m.gguf\",\"max_context\":4096,\"draft_widths\":1}", f);
-  fclose(f);
-  osmos_clear(err);
-  CHECK(!config_read(path, &c, err) && strstr(err, "draft_widths") != NULL);
+  const char *bad_dw[] = {
+      "{\"pack\":\"p\",\"model\":\"/m.gguf\",\"max_context\":4096,\"draft_widths\":1}",
+      "{\"pack\":\"p\",\"model\":\"/m.gguf\",\"max_context\":4096,\"draft_widths\":true}",
+  };
+  for (size_t i = 0; i < sizeof bad_dw / sizeof *bad_dw; i++)
+  {
+    f = fopen(path, "w");
+    CHECK(f != NULL);
+    fputs(bad_dw[i], f);
+    fclose(f);
+    osmos_clear(err);
+    CHECK(!config_read(path, &c, err) && strstr(err, "draft_widths") != NULL);
+  }
 
   /* 2. prefill_step and max_tokens together fail closed, and invalid prefill_step values are refused */
   const char *bad_cfgs[] = {
@@ -3030,6 +3037,9 @@ static void test_0387_prefill_step_and_draft_metrics(void)
       "        4) printf 'DONE 4 1 10 5.0 10.0 stop -1 10 0 0 0\\n' ;; "
       "        5) printf 'DONE 5 1 10 5.0 10.0 stop 12 10 0 0 0\\n' ;; "
       "        6) printf 'DONE 6 1 10 5.0 10.0 stop bad 10 0 0 0\\n' ;; "
+      "        7) printf 'DONE 7 1 10 5.0 10.0 stop 99999999999999999999 99999999999999999999 0 0 0\\n' ;; "
+      "        8) printf 'DONE 8 1 10 5.0 10.0 stop_overflow_01 15 45 0 0 0\\n' ;; "
+      "        9) printf 'DONE 9 1 10 5.0 10.0 stop +1 10 0 0 0\\n' ;; "
       "      esac ;; "
       "  esac; "
       "done",
@@ -3042,7 +3052,7 @@ static void test_0387_prefill_step_and_draft_metrics(void)
 
   const int32_t prompt_ids[2] = {1, 2};
   const Sampling samp = {0.0, 1.0, 0.0, 0, 0};
-  for (int k = 1; k <= 6; k++)
+  for (int k = 1; k <= 9; k++)
   {
     Run *r = engine_run(&a.engine, prompt_ids, 2, 16, 0, false, &samp, NULL, err);
     CHECK(r != NULL);
@@ -3063,7 +3073,7 @@ static void test_0387_prefill_step_and_draft_metrics(void)
   CHECK(snap.metrics.draft_accepted == 15u);
   CHECK(snap.metrics.draft_proposed == 75u);
   CHECK(snap.metrics.requests[METRIC_STOP] == 3u);
-  CHECK(snap.metrics.requests[METRIC_ERROR] == 3u);
+  CHECK(snap.metrics.requests[METRIC_ERROR] == 6u);
 
   int sv[2];
   CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);

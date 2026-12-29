@@ -593,7 +593,7 @@ static void test_cli(void)
   char *ok7[] = {"osmos-serve", "--model", "/tmp/m.gguf", "--prefill-step=16k"};
   assert(serve_cli_parse((int)(sizeof ok7 / sizeof *ok7), ok7, &a, err) && a.max_tokens == 16384);
   assert(!a.draft_widths);
-  char *ok8[] = {"osmos-serve", "--model", "/tmp/m.gguf", "--draft-widths"};
+  char *ok8[] = {"osmos-serve", "--model", "/tmp/m.gguf", "--drafter", "/tmp/df.gguf", "--draft-widths"};
   assert(serve_cli_parse((int)(sizeof ok8 / sizeof *ok8), ok8, &a, err) && a.draft_widths);
   assert(w4a4_mat_bytes(16, 32) == W4A4_SUBTILE_BYTES && w4a4_mat_bytes(6656, 19968) == (6656ull / 16) * (19968ull / 32) * 288ull);
   assert(w4a4_mat_bytes(15, 32) == 0 && w4a4_mat_bytes(16, 48) == 0 && w4a4_mat_bytes(0, 32) == 0);
@@ -623,8 +623,9 @@ static void test_cli(void)
       {"osmos-serve", "--model", "/tmp/m.gguf", "--int4", "--int4-dense", NULL},
       {"osmos-serve", "--model", "/tmp/m.gguf", "--stream-ngram", "--no-stream-ngram", NULL},
       {"osmos-serve", "--model", "/tmp/m.gguf", "--prefill-step", "4096", "--max-tokens", "4096", NULL},
-      {"osmos-serve", "--model", "/tmp/m.gguf", "--draft-widths", "--draft-max", "8", NULL},
-      {"osmos-serve", "--model", "/tmp/m.gguf", "--draft-widths", "--draft-cum", "0.3", NULL},
+      {"osmos-serve", "--model", "/tmp/m.gguf", "--draft-widths", NULL},
+      {"osmos-serve", "--model", "/tmp/m.gguf", "--drafter", "/tmp/df.gguf", "--draft-widths", "--draft-max", "8"},
+      {"osmos-serve", "--model", "/tmp/m.gguf", "--drafter", "/tmp/df.gguf", "--draft-widths", "--draft-cum", "0.3"},
   };
   for (size_t i = 0; i < sizeof bad_cases / sizeof *bad_cases; i++)
   {

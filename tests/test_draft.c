@@ -132,6 +132,16 @@ int main(void)
     check(draft_width_budget(NULL, 2, 2, avail, cap, conf, B, 7) == 7, "NULL table: as given");
     const DraftWidths over = {.n = DRAFT_WIDTHS_MAX + 1u, .step = 4};
     check(draft_width_budget(&over, 2, 2, avail, cap, conf, B, 7) == 7, "oversized n: as given");
+    /* direct draft_width_us / draft_rank_walk hardening: invalid tables, NULL best_n, wide uint64 arithmetic */
+    check(draft_width_us(NULL, 4) == 0u && draft_width_us(&none, 4) == 0u && draft_width_us(&over, 4) == 0u,
+          "invalid table returns 0");
+    const DraftWidths no_step = {.n = 1, .w = {{4, 100}}, .step = 0, .step_us = 50};
+    check(draft_width_us(&no_step, 8) == 0u, "zero step returns 0");
+    const DraftWidths huge = {.n = 1, .w = {{1, 100}}, .step = 1, .step_us = 1000000000u};
+    check(draft_width_us(&huge, 11) == 10000000100ull, "draft_width_us avoids uint32 overflow");
+    conf[0] = conf[B] = 0.9f;
+    int walk_out[2] = {0};
+    check(draft_rank_walk(2, avail, cap, conf, B, 4, walk_out, &w, 2, NULL) == 4, "NULL best_n does not deref");
   }
 
   /* draft_lane_cum_min: S=1 untouched when whole or near-resident (>=0.50), raised to 0.45 under heavy NVMe

@@ -115,12 +115,15 @@ typedef struct DraftWidths
   uint32_t base_us, lane_us; /* the round's drafting: its pass, and each lane's share */
 } DraftWidths;
 
-static inline uint32_t draft_width_us(const DraftWidths *w, uint32_t rows)
+static inline uint64_t draft_width_us(const DraftWidths *w, uint64_t rows)
 {
+  if (!w || !w->n || w->n > DRAFT_WIDTHS_MAX || !w->step)
+    return 0u;
   for (uint32_t i = 0; i < w->n; i++)
     if (rows <= w->w[i].rows)
       return w->w[i].us;
-  return w->w[w->n - 1u].us + (rows - w->w[w->n - 1u].rows + w->step - 1u) / w->step * w->step_us;
+  const uint64_t last = w->w[w->n - 1u].rows, step = w->step;
+  return (uint64_t)w->w[w->n - 1u].us + ((rows - last + step - 1u) / step) * (uint64_t)w->step_us;
 }
 
 /* draft_rank_alloc's walk. with w, *best is the drafts at which rows + the expected ones over the time was greatest */
@@ -133,6 +136,8 @@ static inline uint32_t draft_rank_walk(uint32_t n, const int *avail, const int *
     out[j] = 0;
   if (!budget || !avail || !cap || !conf)
     return 0;
+  if (w && (!best_n || !w->n || w->n > DRAFT_WIDTHS_MAX || !w->step))
+    w = NULL;
   int lim[DRAFT_RANK_MAX_LANES];
   float cum[DRAFT_RANK_MAX_LANES];
   for (uint32_t j = 0; j < n; j++)
@@ -147,7 +152,8 @@ static inline uint32_t draft_rank_walk(uint32_t n, const int *avail, const int *
   }
   uint32_t total = 0;
   double e = rows, best_e = rows;
-  uint32_t best_us = w ? draft_width_us(w, rows) + w->base_us + n * w->lane_us : 0;
+  const uint64_t draft_us = w ? (uint64_t)w->base_us + (uint64_t)n * (uint64_t)w->lane_us : 0u;
+  uint64_t best_us = w ? draft_width_us(w, rows) + draft_us : 0u;
   while (total < budget)
   {
     int best = -1;
@@ -175,8 +181,8 @@ static inline uint32_t draft_rank_walk(uint32_t n, const int *avail, const int *
     if (!w)
       continue;
     e += best_cum;
-    const uint32_t us = draft_width_us(w, rows + total) + w->base_us + n * w->lane_us;
-    if (e * best_us > best_e * us)
+    const uint64_t us = draft_width_us(w, (uint64_t)rows + (uint64_t)total) + draft_us;
+    if (e * (double)best_us > best_e * (double)us)
       best_e = e, best_us = us, *best_n = total;
   }
   return total;

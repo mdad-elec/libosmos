@@ -356,6 +356,8 @@ bool serve_cli_parse(int argc, char **argv, ServeArgs *a, char err[OSMOS_ERR])
   if (!serve_parse_num(draft_cum_s, 0.0, 0.0, 1.0, &dc) || (dc > 0.0 && (float)dc < FLT_MIN))
     return osmos_fail(err, "--draft-cum '%s': cumulative confidence floor in [0, 1] (0: default)", draft_cum_s);
   a->draft_cum = (float)dc;
+  if (a->draft_widths && !a->dspark)
+    return osmos_fail(err, "--draft-widths requires --dspark / --drafter");
   if (a->draft_widths && (a->draft_max || a->draft_cum > 0.0f))
     return osmos_fail(err, "--draft-widths cannot be combined with --draft-max or --draft-cum");
   if (keep_s && !serve_parse_u32(keep_s, 0, 1, UINT32_MAX, &a->keep))
@@ -414,7 +416,7 @@ bool serve_cli_parse(int argc, char **argv, ServeArgs *a, char err[OSMOS_ERR])
     return osmos_fail(err, "--parallel '%s': integer in 1..%u", par_s, (unsigned)OSMOS_MAX_LANES);
   const uint32_t step_cap = a->max_tokens < a->max_ctx ? a->max_tokens : a->max_ctx;
   if (lanes_u > step_cap)
-    return osmos_fail(err, "--parallel %u exceeds min(--max-tokens, --max-context) (%u)", lanes_u, step_cap);
+    return osmos_fail(err, "--parallel %u exceeds min(%s, --max-context) (%u)", lanes_u, step_flag, step_cap);
   a->lanes = (int)lanes_u;
   a->framed = par_s != NULL;
   uint32_t cpu_u = 0;

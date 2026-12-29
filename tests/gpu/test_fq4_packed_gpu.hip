@@ -246,6 +246,8 @@ void test_what_does_not_fit_stays_wide() {
   CHECK(fq4_pack_base(&unscanned, C) == 0u && fq4_pack_base(&unscanned, 0u) == 0u);
   const Fq4Mat high_base = {dst.p, 255u};
   CHECK(!fq4_repack_q4k(src.p, R, C, &high_base, nullptr));
+  CHECK(fq4_mat_bytes(120u, R, C / 2) == 0u && fq4_mat_bytes(255u, R, C) == 0u &&
+        fq4_mat_bytes(0u, R + 1u, C) == 0u && fq4_mat_bytes(0u, R, C + 1u) == 0u);
 }
 #endif
 
@@ -265,6 +267,7 @@ int main() {
   CHECK(fq4_pack_base(&unscanned, 512u) == 0u);
   Dev<uint8_t> src(h), dst(fq4_mat_bytes(0u, 32, 512));
   const Fq4Mat packed_bad = {dst.p, 120u};
+  CHECK(fq4_mat_bytes(120u, 32, 512) == 0u);
   CHECK(!fq4_repack_q4k(src.p, 32, 512, &packed_bad, nullptr));
   Dev<int8_t> aq(512);
   Dev<float> sx(16), xs(2), y(32);

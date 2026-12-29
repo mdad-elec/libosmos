@@ -85,6 +85,24 @@ static bool parse_tok_line(const char *s, long long *rid_out, int32_t *tok_out)
   return true;
 }
 
+static bool parse_u64_field(const char **pp, uint64_t *out)
+{
+  const char *p = *pp;
+  if (*p < '0' || *p > '9')
+    return false;
+  uint64_t v = 0;
+  while (*p >= '0' && *p <= '9')
+  {
+    const uint64_t d = (uint64_t)(*p - '0');
+    if (v > (UINT64_MAX - d) / 10u)
+      return false;
+    v = v * 10u + d;
+    p++;
+  }
+  *pp = p, *out = v;
+  return true;
+}
+
 static void run_line(Engine *e, Run *r, const char *what, const char *l, char log_line[192])
 {
   if (r->done)
@@ -133,19 +151,27 @@ static void run_line(Engine *e, Run *r, const char *what, const char *l, char lo
     {
       uint64_t draft_acc = 0, draft_prop = 0;
       const char *tail = l + pos;
+      if (*tail && *tail != ' ')
+      {
+        engine_end_locked(e, r, "error", "malformed DONE line from engine");
+        return;
+      }
       while (*tail == ' ')
         tail++;
       if (*tail)
       {
-        long long acc = -1, drafted = -1;
-        int end = 0;
-        if (sscanf(tail, "%lld %lld%n", &acc, &drafted, &end) != 2 || (tail[end] && tail[end] != ' ') || acc < 0 ||
-            drafted < 0 || acc > drafted)
+        if (!parse_u64_field(&tail, &draft_acc) || *tail != ' ')
         {
           engine_end_locked(e, r, "error", "malformed DONE line from engine");
           return;
         }
-        draft_acc = (uint64_t)acc, draft_prop = (uint64_t)drafted;
+        while (*tail == ' ')
+          tail++;
+        if (!parse_u64_field(&tail, &draft_prop) || (*tail && *tail != ' ') || draft_acc > draft_prop)
+        {
+          engine_end_locked(e, r, "error", "malformed DONE line from engine");
+          return;
+        }
       }
       pthread_mutex_lock(&r->mu);
       r->decode_ms = dms;

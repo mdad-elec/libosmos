@@ -355,6 +355,8 @@ bool config_read(const char *path, Config *c, char err[OSMOS_ERR])
     return config_fail(err, "needs picks (experts are ranked by picks)", "keep");
   if (ok && c->drafter_feature[0] && (!c->drafter[0] || !strcmp(c->drafter, "inline")))
     return config_fail(err, "needs a drafter file (a DFlash2 drafter's taps)", "drafter_feature");
+  if (ok && c->draft_widths && !c->drafter[0])
+    return config_fail(err, "needs a drafter", "draft_widths");
   if (ok && c->kv_tokens && c->kv_gb > 0)
     return config_fail(err, "cannot both be set with kv_gb", "kv_tokens");
   if (ok && c->kv_q8 && c->kv_q4)

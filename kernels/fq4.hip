@@ -3494,8 +3494,10 @@ extern "C" uint32_t fq4_pack_base(const Fq4Scan* scan, uint32_t cols) {
 }
 
 extern "C" uint64_t fq4_mat_bytes(uint32_t base, uint32_t rows, uint32_t cols) {
+  if (!cols || rows % kTile || cols % kGroup) return 0u;
   const uint32_t nb = cols / kGroup;
-  return (rows / kTile) * (base ? fq4::Layout<true>::row_bytes(nb) : fq4::Layout<false>::row_bytes(nb));
+  if (!base_ok(base, nb)) return 0u;
+  return (uint64_t) (rows / kTile) * (base ? fq4::Layout<true>::row_bytes(nb) : fq4::Layout<false>::row_bytes(nb));
 }
 
 extern "C" bool fq4_repack_q4k(const void* q4k, uint32_t rows, uint32_t cols, const Fq4Mat* dst, void* stream) {
