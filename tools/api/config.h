@@ -38,6 +38,7 @@ typedef struct Config
   OsmosDenseQuant dense_quant;
   char calib[PATH_MAX];
   bool no_draft_depth;
+  bool draft_widths;
   char keep[16];
   bool profile;
   char drafter_feature[16];

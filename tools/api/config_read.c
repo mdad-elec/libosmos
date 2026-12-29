@@ -214,6 +214,8 @@ static bool field(Config *c, const char *cfg_dir, const char *k, const Json *v, 
     return config_path_val(v, cfg_dir, c->calib, sizeof c->calib, false, k, err);
   if (!strcmp(k, "draft_depth"))
     return bool_field(v, &c->no_draft_depth, true, k, err);
+  if (!strcmp(k, "draft_widths"))
+    return bool_field(v, &c->draft_widths, false, k, err);
   if (!strcmp(k, "stats"))
     return bool_field(v, &c->stats, false, k, err);
   if (!strcmp(k, "profile"))

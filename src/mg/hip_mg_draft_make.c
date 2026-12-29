@@ -121,6 +121,6 @@ DraftWidths mg_draft_widths(const MgForward *f)
                        .w = {{16, 69000}, {32, 80000}, {64, 120000}},
                        .step = 32,
                        .step_us = 53000,
-                       .base_us = 9000,
-                       .lane_us = 2000};
+                       .base_us = 4000,
+                       .lane_us = 4900};
 }

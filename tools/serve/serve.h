@@ -98,7 +98,7 @@ typedef struct Server
   uint32_t window;       /* a drafter seed's window: the positions it reads back from a prompt's end */
   uint32_t draft_max;       /* a lane's most drafts a round (--draft-max; 0: its drafter's block) */
   uint32_t draft_max_lanes; /* engine active-lane ceiling above which auto-drafting skips (0: unlimited) */
-  DraftWidths draft_widths; /* the engine's verify time by rows (n 0: none, or --draft-max / --draft-cum given) */
+  DraftWidths draft_widths; /* the engine's verify time by rows (--draft-widths; n 0: every ranked draft verified) */
   float draft_cum;          /* cumulative draft confidence floor (--draft-cum; 0: engine default) */
   uint32_t kv_pages;       /* cached immutable total KV pages (0: non-pooled) */
   uint32_t kv_page_tokens; /* cached immutable tokens per KV page */

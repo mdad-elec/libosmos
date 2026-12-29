@@ -2963,6 +2963,27 @@ static void test_0387_prefill_step_and_draft_metrics(void)
   fclose(f);
   CHECK(config_read(path, &c, err) && c.max_tokens == 8192u);
 
+  /* draft_widths: off unless true, then osmos-serve's --draft-widths; a bool or refused */
+  for (int on = -1; on <= 1; on++)
+  {
+    f = fopen(path, "w");
+    CHECK(f != NULL);
+    fprintf(f, "{\"pack\":\"p\",\"model\":\"/m.gguf\",\"max_context\":4096%s}",
+            on < 0 ? "" : on ? ",\"draft_widths\":true" : ",\"draft_widths\":false");
+    fclose(f);
+    CHECK(config_read(path, &c, err) && config_argv(&c, "/bin/true", 1, -1, NULL, argv, err));
+    bool saw = false;
+    for (int i = 0; argv[i]; i++)
+      saw = saw || !strcmp(argv[i], "--draft-widths");
+    CHECK(saw == (on == 1));
+  }
+  f = fopen(path, "w");
+  CHECK(f != NULL);
+  fputs("{\"pack\":\"p\",\"model\":\"/m.gguf\",\"max_context\":4096,\"draft_widths\":1}", f);
+  fclose(f);
+  osmos_clear(err);
+  CHECK(!config_read(path, &c, err) && strstr(err, "draft_widths") != NULL);
+
   /* 2. prefill_step and max_tokens together fail closed, and invalid prefill_step values are refused */
   const char *bad_cfgs[] = {
       "{\"pack\":\"p\",\"model\":\"/m.gguf\",\"max_context\":4096,\"prefill_step\":4096,\"max_tokens\":4096}",
