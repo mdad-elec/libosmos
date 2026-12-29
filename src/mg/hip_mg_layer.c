@@ -203,7 +203,7 @@ static bool ffn(MgForward *f, uint32_t n, int l)
     return w4a4_gate_up_swiglu(wg, wu, ff, D, &f->w4_d, n, &f->w4_ff, f->st) &&
            w4a4_mat(wd, D, ff, &f->w4_ff, n, f->y, D, f->st) && mg_part(f, 6, &t);
 
-  const void *fg = mg_fq4(f, L->ffn_gate), *fu = mg_fq4(f, L->ffn_up), *fd = mg_fq4(f, L->ffn_down);
+  const Fq4Mat *fg = mg_fq4(f, L->ffn_gate), *fu = mg_fq4(f, L->ffn_up), *fd = mg_fq4(f, L->ffn_down);
   if ((!f->probe || !f->ga) && fg && fu && fd && f->act_ff.q)
     return fq4_gate_up_swiglu(fg, fu, ff, D, &f->act_d, n, &f->act_ff, f->st) &&
            fq4_mat(fd, D, ff, &f->act_ff, n, f->y, D, f->st) && mg_part(f, 6, &t);

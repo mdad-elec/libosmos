@@ -2935,6 +2935,172 @@ static void test_anthropic_api(void)
   printf("  Anthropic /v1/messages translation, budget-oom safety, prompt-open & error envelopes ok\n");
 }
 
+static void test_0387_prefill_step_and_draft_metrics(void)
+{
+  char dir[] = "/tmp/osmos-api-0387-XXXXXX";
+  CHECK(mkdtemp(dir) != NULL);
+  char path[PATH_MAX], err[OSMOS_ERR] = "";
+  snprintf(path, sizeof path, "%s/osmos.json", dir);
+  Config c;
+
+  /* 1. prefill_step accepted as int and Nk string, forwarded to osmos-serve as --max-tokens */
+  FILE *f = fopen(path, "w");
+  CHECK(f != NULL);
+  fputs("{\"pack\":\"p\",\"model\":\"/m.gguf\",\"max_context\":131072,\"prefill_step\":16384}", f);
+  fclose(f);
+  CHECK(config_read(path, &c, err) && c.max_tokens == 16384u);
+  char *argv[CONFIG_ARGS_MAX];
+  CHECK(config_argv(&c, "/bin/true", 1, -1, NULL, argv, err));
+  bool saw_mt = false;
+  for (int i = 0; argv[i]; i++)
+    if (!strcmp(argv[i], "--max-tokens") && argv[i + 1] && !strcmp(argv[i + 1], "16384"))
+      saw_mt = true;
+  CHECK(saw_mt);
+
+  f = fopen(path, "w");
+  CHECK(f != NULL);
+  fputs("{\"pack\":\"p\",\"model\":\"/m.gguf\",\"max_context\":131072,\"prefill_step\":\"8k\"}", f);
+  fclose(f);
+  CHECK(config_read(path, &c, err) && c.max_tokens == 8192u);
+
+  /* draft_widths: off unless true (with a drafter), then osmos-serve's --draft-widths; a bool or refused */
+  for (int on = -1; on <= 1; on++)
+  {
+    f = fopen(path, "w");
+    CHECK(f != NULL);
+    fprintf(f, "{\"pack\":\"p\",\"model\":\"/m.gguf\",\"drafter\":\"/df.gguf\",\"max_context\":4096%s}",
+            on < 0 ? "" : on ? ",\"draft_widths\":true" : ",\"draft_widths\":false");
+    fclose(f);
+    CHECK(config_read(path, &c, err) && config_argv(&c, "/bin/true", 1, -1, NULL, argv, err));
+    bool saw = false;
+    for (int i = 0; argv[i]; i++)
+      saw = saw || !strcmp(argv[i], "--draft-widths");
+    CHECK(saw == (on == 1));
+  }
+  const char *bad_dw[] = {
+      "{\"pack\":\"p\",\"model\":\"/m.gguf\",\"max_context\":4096,\"draft_widths\":1}",
+      "{\"pack\":\"p\",\"model\":\"/m.gguf\",\"max_context\":4096,\"draft_widths\":true}",
+  };
+  for (size_t i = 0; i < sizeof bad_dw / sizeof *bad_dw; i++)
+  {
+    f = fopen(path, "w");
+    CHECK(f != NULL);
+    fputs(bad_dw[i], f);
+    fclose(f);
+    osmos_clear(err);
+    CHECK(!config_read(path, &c, err) && strstr(err, "draft_widths") != NULL);
+  }
+
+  /* 2. prefill_step and max_tokens together fail closed, and invalid prefill_step values are refused */
+  const char *bad_cfgs[] = {
+      "{\"pack\":\"p\",\"model\":\"/m.gguf\",\"max_context\":4096,\"prefill_step\":4096,\"max_tokens\":4096}",
+      "{\"pack\":\"p\",\"model\":\"/m.gguf\",\"max_context\":4096,\"prefill_step\":0}",
+      "{\"pack\":\"p\",\"model\":\"/m.gguf\",\"max_context\":4096,\"prefill_step\":-1}",
+      "{\"pack\":\"p\",\"model\":\"/m.gguf\",\"max_context\":4096,\"prefill_step\":\"4096\"}",
+      "{\"pack\":\"p\",\"model\":\"/m.gguf\",\"max_context\":4096,\"prefill_step\":1.5}",
+      "{\"pack\":\"p\",\"model\":\"/m.gguf\",\"max_context\":4096,\"prefill_step\":true}",
+  };
+  for (size_t i = 0; i < sizeof bad_cfgs / sizeof *bad_cfgs; i++)
+  {
+    f = fopen(path, "w");
+    CHECK(f != NULL);
+    fputs(bad_cfgs[i], f);
+    fclose(f);
+    osmos_clear(err);
+    CHECK(!config_read(path, &c, err) && strstr(err, "prefill_step") != NULL);
+  }
+  unlink(path);
+  rmdir(dir);
+
+  /* 3. DONE accepted/drafted parsing, accumulation, /metrics exposition, and fail-closed on malformed counts */
+  Api a;
+  memset(&a, 0, sizeof a);
+  snprintf(a.model, sizeof a.model, "osmos-muse-test");
+  a.max_conns = 8;
+  a.started = 1700000000;
+  pthread_mutex_init(&a.conn_mu, NULL);
+  char *sh_argv[] = {
+      "/bin/sh",
+      "-c",
+      "printf 'READY 4096\\n'; "
+      "while IFS= read -r line; do "
+      "  case \"$line\" in "
+      "    QUIT) break ;; "
+      "    GEN\\ *) "
+      "      rid=$(printf '%s' \"$line\" | sed 's/.*rid=\\([0-9]*\\).*/\\1/'); "
+      "      printf 'PP %s 10 10 5.0 2000.0 0 none\\n' \"$rid\"; "
+      "      printf 'T %s 42\\n' \"$rid\"; "
+      "      case \"$rid\" in "
+      "        1) printf 'DONE 1 20 10 5.0 100.0 stop 15 45 0 0 0\\n' ;; "
+      "        2) printf 'DONE 2 5 10 5.0 50.0 stop 0 30 0 0 0\\n' ;; "
+      "        3) printf 'DONE 3 1 10 5.0 10.0 stop\\n' ;; "
+      "        4) printf 'DONE 4 1 10 5.0 10.0 stop -1 10 0 0 0\\n' ;; "
+      "        5) printf 'DONE 5 1 10 5.0 10.0 stop 12 10 0 0 0\\n' ;; "
+      "        6) printf 'DONE 6 1 10 5.0 10.0 stop bad 10 0 0 0\\n' ;; "
+      "        7) printf 'DONE 7 1 10 5.0 10.0 stop 99999999999999999999 99999999999999999999 0 0 0\\n' ;; "
+      "        8) printf 'DONE 8 1 10 5.0 10.0 stop_overflow_01 15 45 0 0 0\\n' ;; "
+      "        9) printf 'DONE 9 1 10 5.0 10.0 stop +1 10 0 0 0\\n' ;; "
+      "      esac ;; "
+      "  esac; "
+      "done",
+      NULL,
+  };
+  CHECK(engine_start(&a.engine, sh_argv, true, -1, err));
+  for (int i = 0; i < 200 && !engine_ready(&a.engine, NULL); i++)
+    usleep(10 * 1000);
+  CHECK(engine_ready(&a.engine, NULL));
+
+  const int32_t prompt_ids[2] = {1, 2};
+  const Sampling samp = {0.0, 1.0, 0.0, 0, 0};
+  for (int k = 1; k <= 9; k++)
+  {
+    Run *r = engine_run(&a.engine, prompt_ids, 2, 16, 0, false, &samp, NULL, err);
+    CHECK(r != NULL);
+    pthread_mutex_lock(&r->mu);
+    while (!r->done)
+      pthread_cond_wait(&r->cv, &r->mu);
+    const bool expect_ok = (k <= 3);
+    if (expect_ok)
+      CHECK(!strcmp(r->finish, "stop"));
+    else
+      CHECK(!strcmp(r->finish, "error"));
+    pthread_mutex_unlock(&r->mu);
+    engine_release(&a.engine, r);
+  }
+
+  EngineSnapshot snap;
+  engine_snapshot(&a.engine, &snap);
+  CHECK(snap.metrics.draft_accepted == 15u);
+  CHECK(snap.metrics.draft_proposed == 75u);
+  CHECK(snap.metrics.requests[METRIC_STOP] == 3u);
+  CHECK(snap.metrics.requests[METRIC_ERROR] == 6u);
+
+  int sv[2];
+  CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+  Http h = {0};
+  h.fd = sv[0];
+  api_metrics(&a, &h, false);
+  shutdown(sv[0], SHUT_WR);
+  char body[16384];
+  size_t got = 0;
+  for (;;)
+  {
+    const ssize_t n = recv(sv[1], body + got, sizeof body - 1 - got, 0);
+    if (n <= 0)
+      break;
+    got += (size_t)n;
+  }
+  body[got] = '\0';
+  close(sv[0]), close(sv[1]);
+  CHECK(strstr(body, "vllm:spec_decode_num_draft_tokens_total{model_name=\"osmos-muse-test\"} 75\n") != NULL);
+  CHECK(strstr(body, "vllm:spec_decode_num_accepted_tokens_total{model_name=\"osmos-muse-test\"} 15\n") != NULL);
+
+  (void)engine_quit(&a.engine, 2, NULL);
+  engine_destroy(&a.engine);
+  pthread_mutex_destroy(&a.conn_mu);
+  printf("  0.38.7 prefill_step config alias & spec-decode /metrics counters ok\n");
+}
+
 int main(void)
 {
   printf("[test_api_safety] start\n");
@@ -2962,6 +3128,7 @@ int main(void)
   test_allow_host_and_x_api_key();
   test_thinking_budget_request();
   test_anthropic_api();
+  test_0387_prefill_step_and_draft_metrics();
   printf("[test_api_safety] ok\n");
   return 0;
 }

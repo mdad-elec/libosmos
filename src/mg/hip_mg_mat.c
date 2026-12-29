@@ -15,7 +15,7 @@ bool mg_mat_fq4_or_fb(MgForward *f, const GgufTensor *t, uint32_t rows, uint32_t
   const void *mw = mg_w4a4(f, t);
   if (mw && w4 && w4->q)
     return w4a4_mat(mw, rows, cols, w4, n, y, rows, f->st);
-  const void *fw = mg_fq4(f, t);
+  const Fq4Mat *fw = mg_fq4(f, t);
   if (fw && act && act->q)
     return fq4_mat(fw, rows, cols, act, n, y, rows, f->st);
   const GpuMatCtx c = {.stream = f->st,

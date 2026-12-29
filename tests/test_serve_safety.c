@@ -66,6 +66,7 @@ struct Osmos
   int32_t last_except[SERVE_MAX_EOS + 1];
   uint32_t last_n_except;
   uint32_t max_batch_n;
+  DraftWidths draft_widths;
   /* last batch bookkeeping */
   uint32_t last_n;
   bool last_was_batch;
@@ -589,6 +590,11 @@ static void test_cli(void)
   assert(serve_cli_parse((int)(sizeof ok5 / sizeof *ok5), ok5, &a, err) && a.int4_dense && !a.int4 && !a.sf.shared);
   char *ok6[] = {"osmos-serve", "--model", "/tmp/m.gguf", "--slot-shared"};
   assert(serve_cli_parse((int)(sizeof ok6 / sizeof *ok6), ok6, &a, err) && a.sf.shared);
+  char *ok7[] = {"osmos-serve", "--model", "/tmp/m.gguf", "--prefill-step=16k"};
+  assert(serve_cli_parse((int)(sizeof ok7 / sizeof *ok7), ok7, &a, err) && a.max_tokens == 16384);
+  assert(!a.draft_widths);
+  char *ok8[] = {"osmos-serve", "--model", "/tmp/m.gguf", "--drafter", "/tmp/df.gguf", "--draft-widths"};
+  assert(serve_cli_parse((int)(sizeof ok8 / sizeof *ok8), ok8, &a, err) && a.draft_widths);
   assert(w4a4_mat_bytes(16, 32) == W4A4_SUBTILE_BYTES && w4a4_mat_bytes(6656, 19968) == (6656ull / 16) * (19968ull / 32) * 288ull);
   assert(w4a4_mat_bytes(15, 32) == 0 && w4a4_mat_bytes(16, 48) == 0 && w4a4_mat_bytes(0, 32) == 0);
   assert(w4a4_act_q_bytes(4, 96) == 4 * 48 && w4a4_act_sx_bytes(4, 96) == 4 * 3 * sizeof(float));
@@ -616,6 +622,10 @@ static void test_cli(void)
       {"osmos-serve", "--model", "/tmp/m.gguf", "--int4-dense", "--no-int8", NULL},
       {"osmos-serve", "--model", "/tmp/m.gguf", "--int4", "--int4-dense", NULL},
       {"osmos-serve", "--model", "/tmp/m.gguf", "--stream-ngram", "--no-stream-ngram", NULL},
+      {"osmos-serve", "--model", "/tmp/m.gguf", "--prefill-step", "4096", "--max-tokens", "4096", NULL},
+      {"osmos-serve", "--model", "/tmp/m.gguf", "--draft-widths", NULL},
+      {"osmos-serve", "--model", "/tmp/m.gguf", "--drafter", "/tmp/df.gguf", "--draft-widths", "--draft-max", "8"},
+      {"osmos-serve", "--model", "/tmp/m.gguf", "--drafter", "/tmp/df.gguf", "--draft-widths", "--draft-cum", "0.3"},
   };
   for (size_t i = 0; i < sizeof bad_cases / sizeof *bad_cases; i++)
   {
@@ -633,7 +643,7 @@ static void test_cli(void)
     serve_cli_print_help(hf);
     fclose(hf);
     assert(strstr(hbuf, "--draft-max") && strstr(hbuf, "(0..16;") && !strstr(hbuf, "(0..8;"));
-    assert(strstr(hbuf, "--slot-shared"));
+    assert(strstr(hbuf, "--slot-shared") && strstr(hbuf, "--draft-widths"));
   }
   printf("  cli: --flag=value, k/m suffixes, narrowing, empty values, cross-flag rules ok\n");
 }
@@ -951,6 +961,7 @@ static char *run_session_after(Osmos *eng, int lanes, bool framed, const char *r
 {
   Server sv = {0};
   sv.e = eng, sv.max_ctx = 4096, sv.max_tokens = 1024, sv.round_tokens = 64, sv.vocab = eng->vocab;
+  sv.draft_widths = eng->draft_widths;
   sv.whole = true, sv.discrete = eng->discrete, sv.kv_pages = eng->kv_pages, sv.kv_page_tokens = eng->kv_page_tokens;
   sv.eos[0] = 1, sv.n_eos = 1, sv.embd = 4, sv.slots = g_session_slots, sv.slot_shared = g_session_slot_shared;
   sv.no_cache_prompt = g_session_no_cache;
@@ -1704,6 +1715,47 @@ static void test_multi_and_round(void)
         assert(round_plan_lanes(&m_dl, go, dr, cf, k, &need1) == 6 && eng_dl.draft_calls == 17);
         for (int i = 0; i < 6; i++)
           assert(k[i] == 2);
+      }
+
+      /* H8 (0.38.7): two lanes of 4 drafts are 10 rows; where the engine's times step at 8, a round takes 8 - and the
+         answers are the same */
+      {
+        char *said[2];
+        for (int steps = 0; steps < 2; steps++)
+        {
+          Osmos eng_w = {.apart = true, .block = 4, .next_tok = 7, .draft_toks = {7, 7, 7, 7}, .draft_cnt = 4};
+          if (steps)
+            eng_w.draft_widths = (DraftWidths){.n = 1, .w = {{8, 100}}, .step = 8, .step_us = 100};
+          const char *two = "GEN 40 rid=1 spec=1 5,6,7\nGEN 40 rid=2 spec=1 8,9,10\n";
+          said[steps] = run_session(&eng_w, 2, true, two, strlen(two), 2, 0, &rc);
+          assert(rc == 0 && strstr(said[steps], "ERR ") == NULL);
+          assert(eng_w.max_batch_n == (steps ? 8u : 10u));
+        }
+        for (int rid = 1; rid <= 2; rid++)
+        {
+          char tag[16];
+          snprintf(tag, sizeof tag, "\nT %d ", rid);
+          int seen[2] = {0};
+          for (int steps = 0; steps < 2; steps++)
+            for (const char *t = said[steps]; (t = strstr(t, tag)) != NULL; t++)
+              seen[steps]++;
+          assert(seen[0] > 0 && seen[0] == seen[1]);
+        }
+        free(said[0]), free(said[1]);
+      }
+
+      /* H9 (0.38.7): a lane's forced tokens are rows of the round too: 2 + 3 forced + 4 drafts are 9, 8 with the step */
+      for (int steps = 0; steps < 2; steps++)
+      {
+        Osmos eng_f = {.apart = true, .block = 4, .next_tok = 7, .draft_toks = {7, 7, 7, 7}, .draft_cnt = 4};
+        if (steps)
+          eng_f.draft_widths = (DraftWidths){.n = 1, .w = {{8, 100}}, .step = 8, .step_us = 100};
+        const char *two = "GEN 40 rid=1 spec=0 think_budget=3 think_close=50 think_force=50,51,52 5,6,7\n"
+                          "GEN 40 rid=2 spec=1 8,9,10\n";
+        out_s = run_session(&eng_f, 2, true, two, strlen(two), 2, 0, &rc);
+        assert(rc == 0 && strstr(out_s, "ERR ") == NULL);
+        assert(eng_f.max_batch_n == (steps ? 8u : 9u));
+        free(out_s);
       }
     }
   }

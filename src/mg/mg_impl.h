@@ -87,7 +87,7 @@ struct MgForward
   OsmosAdapterGpu ad;
 
   void **dev;  /* raw GGUF tensors on GPU (index in w->model->tensors); NULL for repacked tensors */
-  void **fq4;  /* repacked FQ4 buffers (owned in f->bufs); NULL if tensor stays in dev or w4a4 */
+  Fq4Mat *fq4; /* repacked FQ4 matrices (owned in f->bufs); w NULL if tensor stays in dev or w4a4 */
   void **w4a4; /* repacked W4H32 buffers (owned in f->bufs); NULL if tensor stays in dev or fq4 */
   bool *in_fq4;
   OsmosDenseQuant dq_mode;
@@ -157,7 +157,7 @@ struct MgForward
   /* Optional DFlash-2 drafter */
   const Q4xDflash *df;
   void **df_dev;
-  void **df_fq4; /* repacked uniform-Q4_K drafter weights (owned in f->bufs) */
+  Fq4Mat *df_fq4; /* repacked uniform-Q4_K drafter weights (owned in f->bufs) */
   bool *df_in_joint;
   void *df_joints[2 * Q4X_DFLASH_MAX_LAYERS];
   bool df_all_mm;
@@ -217,17 +217,19 @@ static inline const void *mg_dev(const MgForward *f, const GgufTensor *t)
   return f->dev[t - f->w->model->tensors];
 }
 static inline const float *mg_fv(const MgForward *f, const GgufTensor *t) { return (const float *)mg_dev(f, t); }
-static inline const void *mg_fq4(const MgForward *f, const GgufTensor *t)
+static inline const Fq4Mat *mg_fq4(const MgForward *f, const GgufTensor *t)
 {
-  return f->fq4 ? f->fq4[t - f->w->model->tensors] : NULL;
+  const Fq4Mat *m = f->fq4 ? &f->fq4[t - f->w->model->tensors] : NULL;
+  return m && m->w ? m : NULL;
 }
 static inline const void *mg_w4a4(const MgForward *f, const GgufTensor *t)
 {
   return f->w4a4 ? f->w4a4[t - f->w->model->tensors] : NULL;
 }
-static inline const void *mg_df_fq4(const MgForward *f, const GgufTensor *t)
+static inline const Fq4Mat *mg_df_fq4(const MgForward *f, const GgufTensor *t)
 {
-  return (f->df && f->df_fq4 && t) ? f->df_fq4[t - f->df->model->tensors] : NULL;
+  const Fq4Mat *m = (f->df && f->df_fq4 && t) ? &f->df_fq4[t - f->df->model->tensors] : NULL;
+  return m && m->w ? m : NULL;
 }
 static inline uint32_t mg_dq_type(const MgForward *f, const GgufTensor *t)
 {
@@ -276,6 +278,20 @@ static inline bool mg_part(MgForward *f, int k, double *t)
 
 /* hip_mg_bufs.c */
 bool mg_alloc(GpuBufs *b, void *p, uint64_t bytes);
+
+/* hip_mg_fq4.c: a Q4_K matrix asked into FQ4, and what its scan answered */
+typedef struct MgFq4Want
+{
+  const GgufTensor *t;
+  const void *src; /* its Q4_K blocks on the GPU; NULL: not asked */
+  uint32_t rows, cols;
+  bool with_next; /* shares a fused launch with the next one: one layout for both */
+  bool uniform;
+  uint32_t base; /* Fq4Mat's */
+} MgFq4Want;
+
+bool mg_fq4_scan(MgForward *f, MgFq4Want *want, uint32_t n, char *err);
+bool mg_fq4_repack(MgForward *f, const MgFq4Want *w, Fq4Mat *dst, char *err);
 bool mg_pinned(GpuBufs *b, void *p, uint64_t bytes);
 bool mg_mapped(GpuBufs *b, void *host_p, void *dev_p, uint64_t bytes);
 AttnCoreDesc mg_swa_desc(const MgForward *f);

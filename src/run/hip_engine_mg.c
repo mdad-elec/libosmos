@@ -150,6 +150,7 @@ static void e_stats(const void *p, OsmosStats *s)
   s->kv_used = mg_forward_kv_used(f);
   s->kv_page_tokens = KV_PAGE_TOKENS;
   s->resident_frac = 1.0f;
+  s->draft_widths = mg_draft_widths(f);
   mg_forward_dq_note(f, s->dense_quant, sizeof s->dense_quant);
   mg_forward_adapter_note(f, s->adapter, sizeof s->adapter);
 }

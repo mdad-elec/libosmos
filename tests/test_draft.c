@@ -96,6 +96,54 @@ int main(void)
     check(draft_rank_alloc(0, NULL, NULL, NULL, 0, 5, NULL) == 0, "n 0");
   }
 
+  /* draft_width_budget: the drafts that give the most expected tokens for the round's time, by the family's steps */
+  {
+    const DraftWidths w = {.n = 3, .w = {{4, 100}, {8, 110}, {12, 200}}, .step = 4, .step_us = 90, .base_us = 10};
+    check(draft_width_us(&w, 1) == 100 && draft_width_us(&w, 4) == 100 && draft_width_us(&w, 5) == 110, "a step's time");
+    check(draft_width_us(&w, 12) == 200 && draft_width_us(&w, 13) == 290 && draft_width_us(&w, 16) == 290 &&
+              draft_width_us(&w, 17) == 380, "past the last");
+    enum { B = 8 };
+    int avail[2] = {8, 8}, cap[2] = {8, 8};
+    float conf[2 * B];
+    for (int i = 0; i < 2 * B; i++)
+      conf[i] = 0.95f;
+    check(draft_width_budget(&w, 2, 2, avail, cap, conf, B, 7) == 6, "one row past a step: back to it");
+    check(draft_width_budget(&w, 2, 2, avail, cap, conf, B, 5) == 5, "a step not filled: all of them");
+    check(draft_width_budget(&w, 2, 6, avail, cap, conf, B, 3) == 2, "rows of other lanes count");
+    for (int i = 0; i < 2 * B; i++)
+      conf[i] = 1.0f;
+    check(draft_width_budget(&w, 2, 2, avail, cap, conf, B, 16) == 6, "sure drafts: the best step, not the widest");
+    DraftWidths slow = w;
+    slow.base_us = 10000;
+    check(draft_width_budget(&slow, 2, 2, avail, cap, conf, B, 16) == 16, "a slow drafting pass: worth more drafts");
+    slow.base_us = 0, slow.lane_us = 5000;
+    check(draft_width_budget(&slow, 2, 2, avail, cap, conf, B, 16) == 16, "its lanes' share too");
+    const DraftWidths flat = {.n = 1, .w = {{4, 100}}, .step = 4, .step_us = 1};
+    check(draft_width_budget(&flat, 2, 2, avail, cap, conf, B, 16) == 16, "cheap steps: every sure draft");
+    for (int i = 0; i < 2 * B; i++)
+      conf[i] = 0.1f;
+    check(draft_width_budget(&w, 2, 2, avail, cap, conf, B, 16) == 2, "unlikely drafts: the cheapest step's rows");
+    conf[0] = conf[B] = 0.0f;
+    check(draft_width_budget(&w, 2, 2, avail, cap, conf, B, 7) == 0, "drafts that add nothing: none");
+    conf[0] = conf[B] = NAN;
+    check(draft_width_budget(&w, 2, 2, avail, cap, conf, B, 7) == 0, "NaN: none");
+    const DraftWidths none = {.step = 4};
+    check(draft_width_budget(&none, 2, 2, avail, cap, conf, B, 7) == 7, "a family without steps: as given");
+    check(draft_width_budget(NULL, 2, 2, avail, cap, conf, B, 7) == 7, "NULL table: as given");
+    const DraftWidths over = {.n = DRAFT_WIDTHS_MAX + 1u, .step = 4};
+    check(draft_width_budget(&over, 2, 2, avail, cap, conf, B, 7) == 7, "oversized n: as given");
+    /* direct draft_width_us / draft_rank_walk hardening: invalid tables, NULL best_n, wide uint64 arithmetic */
+    check(draft_width_us(NULL, 4) == 0u && draft_width_us(&none, 4) == 0u && draft_width_us(&over, 4) == 0u,
+          "invalid table returns 0");
+    const DraftWidths no_step = {.n = 1, .w = {{4, 100}}, .step = 0, .step_us = 50};
+    check(draft_width_us(&no_step, 8) == 0u, "zero step returns 0");
+    const DraftWidths huge = {.n = 1, .w = {{1, 100}}, .step = 1, .step_us = 1000000000u};
+    check(draft_width_us(&huge, 11) == 10000000100ull, "draft_width_us avoids uint32 overflow");
+    conf[0] = conf[B] = 0.9f;
+    int walk_out[2] = {0};
+    check(draft_rank_walk(2, avail, cap, conf, B, 4, walk_out, &w, 2, NULL) == 4, "NULL best_n does not deref");
+  }
+
   /* draft_lane_cum_min: S=1 untouched when whole or near-resident (>=0.50), raised to 0.45 under heavy NVMe
      streaming (<0.50); fail-safe on <=0 or NaN; whole vs streamed multi-lane floors and base floor respected */
   check(fabsf(draft_lane_cum_min(1, true, 1.0f, 0.1f) - 0.1f) < 1e-6f, "S=1 whole passthrough");

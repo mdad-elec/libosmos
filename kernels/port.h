@@ -54,6 +54,11 @@ __device__ inline osmos_f8 osmos_wmma_f16(osmos_h16 a, osmos_h16 b, osmos_f8 c) 
 __device__ inline osmos_i8 osmos_wmma_iu8(osmos_i4 a, osmos_i4 b, osmos_i8 c) {
   return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(false, a, true, b, c, false);
 }
+// an iu8 dot's accumulator from start to float. started at the bits of 1.5 x 2^23, a dot under 2^22 in size leaves the
+// bits of 1.5 x 2^23 + dot: a subtract, which pairs with another in one cycle, is then the exact (float) dot
+constexpr float kDotBias = 0x1.8p23f;
+__device__ inline osmos_i8 osmos_dot_start() { return (osmos_i8) __float_as_int(kDotBias); }
+__device__ inline float osmos_dot_f32(int v) { return __int_as_float(v) - kDotBias; }
 __device__ inline osmos_i8 osmos_wmma_i4(osmos_i2 a, osmos_i2 b, osmos_i8 c) {
   return __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, a, true, b, c, false);
 }
@@ -233,6 +238,9 @@ typedef float osmos_f8 __attribute__((ext_vector_type(8)));
 typedef int osmos_i2 __attribute__((ext_vector_type(2)));
 typedef int osmos_i4 __attribute__((ext_vector_type(4)));
 typedef int osmos_i8 __attribute__((ext_vector_type(8)));
+
+__device__ inline osmos_i8 osmos_dot_start() { return osmos_i8{}; }
+__device__ inline float osmos_dot_f32(int v) { return (float) v; }
 
 __device__ inline osmos_i8 osmos_wmma_iu8(osmos_i4 a, osmos_i4 b, osmos_i8 c) {
   const int lane = threadIdx.x & 31, half = lane >> 4;

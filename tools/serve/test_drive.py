@@ -16,6 +16,13 @@ class DrafterOverride(unittest.TestCase):
         self.assertEqual(pack_serve_args(PACK), ["--model", "/m.gguf", "--dspark", "/df2.gguf",
                                                  "--drafter-feature", "hc_mixed"])
 
+    def test_draft_widths_follows_include_drafter(self):
+        cfg = {"model": "/m.gguf", "drafter": "/df2.gguf", "draft_widths": True}
+        self.assertIn("--draft-widths", pack_serve_args(cfg, include_drafter=True))
+        self.assertNotIn("--draft-widths", pack_serve_args(cfg, include_drafter=False))
+        self.assertNotIn("--draft-widths", pack_serve_args({"model": "/m.gguf", "draft_widths": True}))
+        self.assertNotIn("--draft-widths", pack_serve_args({"model": "/m.gguf", "draft_widths": False}))
+
     def test_int4_forwarded(self):
         self.assertIn("--int4", pack_serve_args({"model": "/m.gguf", "int4": True}))
         self.assertNotIn("--int4", pack_serve_args({"model": "/m.gguf", "int4": False}))

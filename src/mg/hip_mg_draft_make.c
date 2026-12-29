@@ -38,82 +38,55 @@ static bool df_mm_takes_init(void *ctx, uint32_t type, uint32_t rows, uint32_t c
   return (type == QTYPE_BF16 || mm_known(type)) && mm_fits(type, rows, cols);
 }
 
-typedef struct DfMat
-{
-  const GgufTensor *t;
-  uint32_t rows, cols;
-} DfMat;
+enum { DF_LAYER_MATS = 7 }; /* q, k, v, out, gate, up, down */
 
-static uint32_t df_mats(const Q4xDflash *df, DfMat *out)
+static MgFq4Want df_want(const MgForward *f, const GgufTensor *t, uint32_t rows, uint32_t cols, bool with_next)
 {
+  const void *src = t ? f->df_dev[t - f->df->model->tensors] : NULL;
+  return (MgFq4Want){.t = t, .src = src, .rows = rows, .cols = cols, .with_next = with_next};
+}
+
+static uint32_t df_wants(const MgForward *f, MgFq4Want *out)
+{
+  const Q4xDflash *df = f->df;
   const Q4xDflashGeometry *dg = &df->geo;
   const uint32_t D = (uint32_t)dg->n_embd, T = (uint32_t)dg->n_taps * D, ff = (uint32_t)dg->ff;
   const uint32_t qdim = (uint32_t)(dg->n_heads * dg->head_dim), kvdim = (uint32_t)(dg->n_kv_heads * dg->head_dim);
   uint32_t n = 0;
-  out[n++] = (DfMat){df->fc, D, T};
+  out[n++] = df_want(f, df->fc, D, T, false);
   for (int l = 0; l < dg->n_layers; l++)
   {
     const Q4xDflashLayer *L = &df->layer[l];
-    out[n++] = (DfMat){L->q, qdim, D}, out[n++] = (DfMat){L->k, kvdim, D}, out[n++] = (DfMat){L->v, kvdim, D};
-    out[n++] = (DfMat){L->out, D, qdim}, out[n++] = (DfMat){L->gate, ff, D}, out[n++] = (DfMat){L->up, ff, D};
-    out[n++] = (DfMat){L->down, D, ff};
+    out[n++] = df_want(f, L->q, qdim, D, false), out[n++] = df_want(f, L->k, kvdim, D, false);
+    out[n++] = df_want(f, L->v, kvdim, D, false), out[n++] = df_want(f, L->out, D, qdim, false);
+    out[n++] = df_want(f, L->gate, ff, D, true), out[n++] = df_want(f, L->up, ff, D, false);
+    out[n++] = df_want(f, L->down, D, ff, false);
   }
   return n;
-}
-
-static bool df_mat_uniform(MgForward *f, const DfMat *m, int32_t *d_unif, int32_t *h_unif, bool *uniform, char *err)
-{
-  *uniform = false;
-  if (!m->t || m->t->type != QTYPE_Q4_K || (m->rows % FQ4_TILE_ROWS) || (m->cols % FQ4_GROUP))
-    return true;
-  const void *src = f->df_dev[m->t - f->df->model->tensors];
-  if (!src)
-    return true;
-  *h_unif = 1;
-  if (!fq4_check_q4k(src, m->rows, m->cols, d_unif, f->st) || !gpu_stream_drain(f->st))
-    return osmos_fail(err, "mg: drafter FQ4 uniformity check failed on %s", m->t->name);
-  *uniform = *h_unif != 0;
-  return true;
-}
-
-static bool df_mat_repack(MgForward *f, const DfMat *m, char *err)
-{
-  const size_t idx = (size_t)(m->t - f->df->model->tensors);
-  if (!mg_alloc(&f->bufs, &f->df_fq4[idx], FQ4_MAT_BYTES(m->rows, m->cols)))
-    return gpu_fail_alloc(f->ledger, err, "GPU memory refused (drafter FQ4 repack)");
-  if (!fq4_repack_q4k(f->df_dev[idx], m->rows, m->cols, f->df_fq4[idx], f->st) || !gpu_stream_drain(f->st))
-    return osmos_fail(err, "mg: drafter FQ4 repack failed on %s", m->t->name);
-  ledger_free(f->ledger, f->df_dev[idx]);
-  f->df_dev[idx] = NULL;
-  f->df_in_joint[idx] = true;
-  return true;
 }
 
 /* every fc / q / k / v / out / gate / up / down a uniform Q4_K repacks to FQ4, or none does: the drafter's host
    (hip_mg_draft.c) runs one path for all of them */
 static bool repack_df_weights(MgForward *f, const Q4xDflash *df, char *err)
 {
-  DfMat mats[1 + 7 * Q4X_DFLASH_MAX_LAYERS];
-  const uint32_t n = df_mats(df, mats);
-  int32_t *h_unif = NULL, *d_unif = NULL;
-  if (ledger_host_malloc(f->ledger, (void **)&h_unif, 4u, hipHostMallocMapped | hipHostMallocCoherent) != hipSuccess ||
-      hipHostGetDevicePointer((void **)&d_unif, h_unif, 0) != hipSuccess)
-  {
-    if (h_unif)
-      ledger_host_free(f->ledger, h_unif);
-    return gpu_fail_alloc(f->ledger, err, "mapped host memory refused (drafter FQ4 check)");
-  }
-  bool ok = true, all = true;
-  for (uint32_t i = 0; ok && all && i < n; i++)
-    ok = df_mat_uniform(f, &mats[i], d_unif, h_unif, &all, err);
-  ledger_host_free(f->ledger, h_unif);
-  if (!ok || !all)
-    return ok;
+  MgFq4Want want[1 + DF_LAYER_MATS * Q4X_DFLASH_MAX_LAYERS];
+  const uint32_t n = df_wants(f, want);
+  if (!mg_fq4_scan(f, want, n, err))
+    return false;
+  for (uint32_t i = 0; i < n; i++)
+    if (!want[i].uniform)
+      return true;
   if (!(f->df_fq4 = calloc(df->model->n_tensors, sizeof *f->df_fq4)))
     return osmos_fail(err, "out of memory (drafter FQ4 table)");
   for (uint32_t i = 0; i < n; i++)
-    if (!df_mat_repack(f, &mats[i], err))
+  {
+    const size_t idx = (size_t)(want[i].t - df->model->tensors);
+    if (!mg_fq4_repack(f, &want[i], &f->df_fq4[idx], err))
       return false;
+    ledger_free(f->ledger, f->df_dev[idx]);
+    f->df_dev[idx] = NULL;
+    f->df_in_joint[idx] = true;
+  }
   f->df_w4a8 = true;
   return true;
 }
@@ -136,4 +109,23 @@ bool mg_df_make(MgForward *f, const Q4xDflash *df, const Q4xDflashGeometry *gw, 
   f->df_bytes = gpu_table_bytes(df->model, f->df_dev, f->df_in_joint);
   return df_common_bufs_init(&f->bufs, f->ledger, gw, f->max_tokens, f->max_ctx, f->df_ring, f->scratch,
                              f->scratch_bytes, &f->taps, &f->df_pin_overflow, &f->df_overflow, &f->df_ovf, &f->d, err);
+}
+
+DraftWidths mg_draft_widths(const MgForward *f)
+{
+#ifndef __HIP_PLATFORM_AMD__
+  (void)f;
+  return (DraftWidths){0};
+#else
+  if (!f || !f->df || f->int4 || !f->w4a8 || !f->all_ffn_fq4 || ledger_is_discrete(f->ledger))
+    return (DraftWidths){0};
+  /* Strix Halo, 2K of context (12K: 2-6% more, the same steps): 16 rows a token's time, 32 and 64 a tile of the matrix
+     kernels, then a tile of 32 more */
+  return (DraftWidths){.n = 3,
+                       .w = {{16, 69000}, {32, 80000}, {64, 120000}},
+                       .step = 32,
+                       .step_us = 53000,
+                       .base_us = 4000,
+                       .lane_us = 4900};
+#endif
 }

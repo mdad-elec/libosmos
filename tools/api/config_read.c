@@ -214,6 +214,8 @@ static bool field(Config *c, const char *cfg_dir, const char *k, const Json *v, 
     return config_path_val(v, cfg_dir, c->calib, sizeof c->calib, false, k, err);
   if (!strcmp(k, "draft_depth"))
     return bool_field(v, &c->no_draft_depth, true, k, err);
+  if (!strcmp(k, "draft_widths"))
+    return bool_field(v, &c->draft_widths, false, k, err);
   if (!strcmp(k, "stats"))
     return bool_field(v, &c->stats, false, k, err);
   if (!strcmp(k, "profile"))
@@ -275,14 +277,24 @@ static bool field(Config *c, const char *cfg_dir, const char *k, const Json *v, 
     c->max_body_mb = (unsigned)mb;
     return true;
   }
-  if (!strcmp(k, "parallel") || !strcmp(k, "max_tokens"))
+  if (!strcmp(k, "parallel"))
   {
     long long n = 0;
     if (!json_num_i64(v, 1, CONFIG_MAX_TOKENS_CAP, &n))
       return config_fail(err, "a positive integer", k);
-    if (!strcmp(k, "parallel") && n > OSMOS_MAX_LANES)
+    if (n > OSMOS_MAX_LANES)
       return osmos_fail(err, "osmos.json: %s: 1 to %d (osmos-serve's lanes at most)", k, OSMOS_MAX_LANES);
-    *(!strcmp(k, "parallel") ? &c->parallel : &c->max_tokens) = (unsigned)n;
+    c->parallel = (unsigned)n;
+    return true;
+  }
+  if (!strcmp(k, "prefill_step") || !strcmp(k, "max_tokens"))
+  {
+    if (!scaled_u32(v, 1, CONFIG_MAX_TOKENS_CAP, &c->max_tokens, k, "a positive integer (or Nk/Nm string)", err))
+      return false;
+    if (!strcmp(k, "prefill_step"))
+      c->prefill_step_set = true;
+    else
+      c->max_tokens_set = true;
     return true;
   }
   return config_fail(err, "not a setting osmos-api knows", k);
@@ -343,10 +355,14 @@ bool config_read(const char *path, Config *c, char err[OSMOS_ERR])
     return config_fail(err, "needs picks (experts are ranked by picks)", "keep");
   if (ok && c->drafter_feature[0] && (!c->drafter[0] || !strcmp(c->drafter, "inline")))
     return config_fail(err, "needs a drafter file (a DFlash2 drafter's taps)", "drafter_feature");
+  if (ok && c->draft_widths && !c->drafter[0])
+    return config_fail(err, "needs a drafter", "draft_widths");
   if (ok && c->kv_tokens && c->kv_gb > 0)
     return config_fail(err, "cannot both be set with kv_gb", "kv_tokens");
   if (ok && c->kv_q8 && c->kv_q4)
     return config_fail(err, "cannot both be set with kv_q4", "kv_q8");
+  if (ok && c->prefill_step_set && c->max_tokens_set)
+    return config_fail(err, "cannot both be set with max_tokens", "prefill_step");
   if (ok && c->int4 && c->no_int8)
     return config_fail(err, "cannot be true when int8 is false", "int4");
   if (ok && c->int4 && c->npu[0])

@@ -89,7 +89,7 @@ static bool launches(MgForward *f, const MgRun *run, uint32_t runs, uint32_t n, 
 
   const GgufTensor *ot = f->w->output;
   const uint32_t out_type = mg_type(f, ot);
-  const void *out_fq = mg_fq4(f, ot);
+  const Fq4Mat *out_fq = mg_fq4(f, ot);
   const uint32_t v16 = V & ~15u, rem = V - v16;
   const bool head_mm = !out_fq && v16 && (!rem || !(V % 8)) && mm_known(out_type) && mm_fits(out_type, v16, D);
   const bool head_x16 = !f->probe && head_mm && kept <= f->x16_rows;

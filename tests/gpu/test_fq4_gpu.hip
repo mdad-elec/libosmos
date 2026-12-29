@@ -88,6 +88,8 @@ static void decode_q4k_cpu(const uint8_t blk[144], float out[256], uint8_t q_out
   }
 }
 
+static Fq4Mat wide(uint8_t* w) { return {w, 0u}; }
+
 static void test_q4_1() {
   std::printf("  testing Q4_1 decode + mv + mm...\n");
   constexpr uint32_t R = 32, C = 512, NB = C / 32;
@@ -172,31 +174,33 @@ static void test_fq4_w4a8_invariance() {
     }
   }
   uint8_t *dq4k = nullptr, *dfq4 = nullptr;
-  int32_t* dunif = nullptr;
+  Fq4Scan* dscan = nullptr;
   CHECK(hipMalloc(&dq4k, hq4k.size()) == hipSuccess);
-  CHECK(hipMalloc(&dfq4, FQ4_MAT_BYTES(R, C)) == hipSuccess);
-  CHECK(hipMalloc(&dunif, 4) == hipSuccess);
+  CHECK(hipMalloc(&dfq4, fq4_mat_bytes(0u, R, C)) == hipSuccess);
+  CHECK(hipMalloc(&dscan, sizeof(Fq4Scan)) == hipSuccess);
+  const Fq4Mat mfq4 = wide(dfq4);
   CHECK(hipMemcpy(dq4k, hq4k.data(), hq4k.size(), hipMemcpyHostToDevice) == hipSuccess);
 
   // Uniform check must return 1
-  int32_t one = 1, got_u = 0;
-  CHECK(hipMemcpy(dunif, &one, 4, hipMemcpyHostToDevice) == hipSuccess);
-  CHECK(fq4_check_q4k(dq4k, R, C, dunif, nullptr));
-  CHECK(hipMemcpy(&got_u, dunif, 4, hipMemcpyDeviceToHost) == hipSuccess);
-  CHECK(got_u == 1);
+  const Fq4Scan init = FQ4_SCAN_INIT;
+  Fq4Scan got = {};
+  CHECK(hipMemcpy(dscan, &init, sizeof init, hipMemcpyHostToDevice) == hipSuccess);
+  CHECK(fq4_scan_q4k(dq4k, R, C, dscan, nullptr));
+  CHECK(hipMemcpy(&got, dscan, sizeof got, hipMemcpyDeviceToHost) == hipSuccess);
+  CHECK(got.uniform == 1);
 
   // Non-uniform block must return 0
   std::vector<uint8_t> hbad = hq4k;
   make_q4k_block(&hbad[(17 * NB + 2) * 144], f32_to_f16_bits(0.02f), f32_to_f16_bits(0.01f), 1, 3, true);
   CHECK(hipMemcpy(dq4k, hbad.data(), hbad.size(), hipMemcpyHostToDevice) == hipSuccess);
-  CHECK(hipMemcpy(dunif, &one, 4, hipMemcpyHostToDevice) == hipSuccess);
-  CHECK(fq4_check_q4k(dq4k, R, C, dunif, nullptr));
-  CHECK(hipMemcpy(&got_u, dunif, 4, hipMemcpyDeviceToHost) == hipSuccess);
-  CHECK(got_u == 0);
+  CHECK(hipMemcpy(dscan, &init, sizeof init, hipMemcpyHostToDevice) == hipSuccess);
+  CHECK(fq4_scan_q4k(dq4k, R, C, dscan, nullptr));
+  CHECK(hipMemcpy(&got, dscan, sizeof got, hipMemcpyDeviceToHost) == hipSuccess);
+  CHECK(got.uniform == 0);
 
   // Restore uniform and repack
   CHECK(hipMemcpy(dq4k, hq4k.data(), hq4k.size(), hipMemcpyHostToDevice) == hipSuccess);
-  CHECK(fq4_repack_q4k(dq4k, R, C, dfq4, nullptr));
+  CHECK(fq4_repack_q4k(dq4k, R, C, &mfq4, nullptr));
 
   // Random input activations [MAX_N, C]
   std::vector<float> hx(MAX_N * C);
@@ -272,7 +276,7 @@ static void test_fq4_w4a8_invariance() {
   std::vector<float> y1(MAX_N * R);
   for (uint32_t t = 0; t < MAX_N; t++) {
     Fq4Act a1 = {daq + (size_t) t * C, dasx + (size_t) t * NS, daxsum + (size_t) t * NB, C, 1, nullptr};
-    CHECK(fq4_mat(dfq4, R, C, &a1, 1, dy_ref + (size_t) t * R, R, nullptr));
+    CHECK(fq4_mat(&mfq4, R, C, &a1, 1, dy_ref + (size_t) t * R, R, nullptr));
   }
   CHECK(hipDeviceSynchronize() == hipSuccess);
   CHECK(hipMemcpy(y1.data(), dy_ref, y1.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess);
@@ -283,7 +287,7 @@ static void test_fq4_w4a8_invariance() {
   const uint32_t ms[] = {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 31, 32, 33, 63, 64, 65, 128, 513};
   for (uint32_t m : ms) {
     CHECK(hipMemset(dy_m, 0, m * R * sizeof(float)) == hipSuccess);
-    CHECK(fq4_mat(dfq4, R, C, &act, m, dy_m, R, nullptr));
+    CHECK(fq4_mat(&mfq4, R, C, &act, m, dy_m, R, nullptr));
     CHECK(hipDeviceSynchronize() == hipSuccess);
     std::vector<float> ym(m * R);
     CHECK(hipMemcpy(ym.data(), dy_m, ym.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess);
@@ -307,8 +311,8 @@ static void test_fq4_w4a8_invariance() {
     for (uint32_t m : mm_ms) {
       // Straddling 64+64 slices inside 128-row CTA (!coal_ok)
       constexpr uint32_t RH = R / 2;
-      const uint8_t* dfq4_hi = dfq4 + FQ4_MAT_BYTES(RH, C);
-      Fq4Out outs_straddle[2] = {{dfq4, RH, dy_big, R}, {dfq4_hi, RH, dy_big + RH, R}};
+      const Fq4Mat mhi = wide(dfq4 + fq4_mat_bytes(0u, RH, C));
+      Fq4Out outs_straddle[2] = {{&mfq4, RH, dy_big, R}, {&mhi, RH, dy_big + RH, R}};
       CHECK(hipMemset(dy_big, 0, m * R * sizeof(float)) == hipSuccess);
       CHECK(fq4_mat_multi(outs_straddle, 2, C, &act, m, nullptr));
       CHECK(hipDeviceSynchronize() == hipSuccess);
@@ -317,7 +321,7 @@ static void test_fq4_w4a8_invariance() {
       CHECK(std::memcmp(ys.data(), y1.data(), ys.size() * sizeof(float)) == 0);
 
       // Aligned 128+128 slices (coal_ok float4 epilogue)
-      Fq4Out outs_aligned[2] = {{dfq4, R, dy_big, R}, {dfq4, R, dy_big + (size_t) m * R, R}};
+      Fq4Out outs_aligned[2] = {{&mfq4, R, dy_big, R}, {&mfq4, R, dy_big + (size_t) m * R, R}};
       CHECK(hipMemset(dy_big, 0, 2 * m * R * sizeof(float)) == hipSuccess);
       CHECK(fq4_mat_multi(outs_aligned, 2, C, &act, m, nullptr));
       CHECK(hipDeviceSynchronize() == hipSuccess);
@@ -347,7 +351,7 @@ static void test_fq4_w4a8_invariance() {
           *dpart = nullptr;
     int8_t *dq1 = nullptr, *dq2 = nullptr;
     CHECK(hipMalloc(&dqg, hwg.size()) == hipSuccess && hipMalloc(&dqu, hwu.size()) == hipSuccess);
-    CHECK(hipMalloc(&dfg, FQ4_MAT_BYTES(RF, C)) == hipSuccess && hipMalloc(&dfu, FQ4_MAT_BYTES(RF, C)) == hipSuccess);
+    CHECK(hipMalloc(&dfg, fq4_mat_bytes(0u, RF, C)) == hipSuccess && hipMalloc(&dfu, fq4_mat_bytes(0u, RF, C)) == hipSuccess);
     CHECK(hipMalloc(&dga, M_MAX * RF * 4) == hipSuccess && hipMalloc(&dup, M_MAX * RF * 4) == hipSuccess);
     CHECK(hipMalloc(&dq1, M_MAX * RF) == hipSuccess && hipMalloc(&dq2, M_MAX * RF) == hipSuccess);
     CHECK(hipMalloc(&dsx1, M_MAX * NSF * 4) == hipSuccess && hipMalloc(&dxsum1, M_MAX * NBF * 4) == hipSuccess);
@@ -355,14 +359,15 @@ static void test_fq4_w4a8_invariance() {
     CHECK(hipMalloc(&dpart, M_MAX * NSF * 4) == hipSuccess);
     CHECK(hipMemcpy(dqg, hwg.data(), hwg.size(), hipMemcpyHostToDevice) == hipSuccess);
     CHECK(hipMemcpy(dqu, hwu.data(), hwu.size(), hipMemcpyHostToDevice) == hipSuccess);
-    CHECK(fq4_repack_q4k(dqg, RF, C, dfg, nullptr) && fq4_repack_q4k(dqu, RF, C, dfu, nullptr));
+    const Fq4Mat mfg = wide(dfg), mfu = wide(dfu);
+  CHECK(fq4_repack_q4k(dqg, RF, C, &mfg, nullptr) && fq4_repack_q4k(dqu, RF, C, &mfu, nullptr));
     const uint32_t gu_ms[] = {M_MAX, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 31, 32, 33, 63};
     std::vector<int8_t> big_q(M_MAX * RF);
     std::vector<float> big_sx(M_MAX * NSF), big_xs(M_MAX * NBF);
     for (uint32_t m : gu_ms) {
       Fq4Act out1 = {dq1, dsx1, dxsum1, RF, m, nullptr};
-      CHECK(fq4_mat(dfg, RF, C, &act, m, dga, RF, nullptr));
-      CHECK(fq4_mat(dfu, RF, C, &act, m, dup, RF, nullptr));
+      CHECK(fq4_mat(&mfg, RF, C, &act, m, dga, RF, nullptr));
+      CHECK(fq4_mat(&mfu, RF, C, &act, m, dup, RF, nullptr));
       CHECK(fq4_swiglu_quant(dga, dup, m, RF, nullptr, &out1, nullptr));
       std::vector<int8_t> hq1(m * RF), hq2(m * RF);
       std::vector<float> hsx1(m * NSF), hsx2(m * NSF), hxs1(m * NBF), hxs2(m * NBF);
@@ -375,7 +380,7 @@ static void test_fq4_w4a8_invariance() {
         CHECK(hipMemset(dq2, 0, hq2.size()) == hipSuccess);
         CHECK(hipMemset(dsx2, 0, hsx2.size() * 4) == hipSuccess);
         CHECK(hipMemset(dxsum2, 0, hxs2.size() * 4) == hipSuccess);
-        CHECK(fq4_gate_up_swiglu(dfg, dfu, RF, C, &act, m, &out2, nullptr));
+        CHECK(fq4_gate_up_swiglu(&mfg, &mfu, RF, C, &act, m, &out2, nullptr));
         CHECK(hipDeviceSynchronize() == hipSuccess);
         CHECK(hipMemcpy(hq2.data(), dq2, hq2.size(), hipMemcpyDeviceToHost) == hipSuccess);
         CHECK(hipMemcpy(hsx2.data(), dsx2, hsx2.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
@@ -424,15 +429,15 @@ static void test_fq4_w4a8_invariance() {
         // fq4_mat + fq4_mat_multi (straddling 64+64 slices)
         std::vector<float> py(CAP * R, canary_f);
         CHECK(hipMemcpy(dpy, py.data(), py.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
-        CHECK(fq4_mat(dfq4, R, C, &pact, m, dpy, R, nullptr));
+        CHECK(fq4_mat(&mfq4, R, C, &pact, m, dpy, R, nullptr));
         CHECK(hipDeviceSynchronize() == hipSuccess);
         CHECK(hipMemcpy(py.data(), dpy, py.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
         CHECK(std::memcmp(py.data(), y1.data(), m * R * 4) == 0);
         for (size_t i = (size_t) m * R; i < py.size(); i++) CHECK(std::memcmp(&py[i], &canary_f, 4) == 0);
 
         constexpr uint32_t RH = R / 2;
-        const uint8_t* dfq4_hi = dfq4 + FQ4_MAT_BYTES(RH, C);
-        Fq4Out outs_p[2] = {{dfq4, RH, dpy, R}, {dfq4_hi, RH, dpy + RH, R}};
+        const Fq4Mat mhi = wide(dfq4 + fq4_mat_bytes(0u, RH, C));
+        Fq4Out outs_p[2] = {{&mfq4, RH, dpy, R}, {&mhi, RH, dpy + RH, R}};
         std::fill(py.begin(), py.end(), canary_f);
         CHECK(hipMemcpy(dpy, py.data(), py.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
         CHECK(fq4_mat_multi(outs_p, 2, C, &pact, m, nullptr));
@@ -449,7 +454,7 @@ static void test_fq4_w4a8_invariance() {
           CHECK(hipMemcpy(dpos, pos.data(), pos.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
           CHECK(hipMemcpy(dpox, pox.data(), pox.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
           Fq4Act pout = {dpoq, dpos, dpox, RF, CAP, use_split ? dppart : nullptr};
-          CHECK(fq4_gate_up_swiglu(dfg, dfu, RF, C, &pact, m, &pout, nullptr));
+          CHECK(fq4_gate_up_swiglu(&mfg, &mfu, RF, C, &pact, m, &pout, nullptr));
           CHECK(hipDeviceSynchronize() == hipSuccess);
           CHECK(hipMemcpy(poq.data(), dpoq, poq.size(), hipMemcpyDeviceToHost) == hipSuccess);
           CHECK(hipMemcpy(pos.data(), dpos, pos.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
@@ -544,7 +549,7 @@ static void test_fq4_w4a8_invariance() {
           hipFree(dq_o) == hipSuccess && hipFree(dsx_o) == hipSuccess && hipFree(dxs_o) == hipSuccess);
   }
 
-  CHECK(hipFree(dq4k) == hipSuccess && hipFree(dfq4) == hipSuccess && hipFree(dunif) == hipSuccess);
+  CHECK(hipFree(dq4k) == hipSuccess && hipFree(dfq4) == hipSuccess && hipFree(dscan) == hipSuccess);
   CHECK(hipFree(dx) == hipSuccess && hipFree(dy_ref) == hipSuccess && hipFree(dy_m) == hipSuccess);
   CHECK(hipFree(daq) == hipSuccess && hipFree(dasx) == hipSuccess && hipFree(daxsum) == hipSuccess);
 }
@@ -730,7 +735,7 @@ static void test_fq4_tma_ws_large_prefill() {
         *dpart = nullptr;
   int8_t *daq = nullptr, *doq1 = nullptr, *doq2 = nullptr;
   CHECK(hipMalloc(&dqg, hwg.size()) == hipSuccess && hipMalloc(&dqu, hwu.size()) == hipSuccess);
-  CHECK(hipMalloc(&dfg, FQ4_MAT_BYTES(R, C)) == hipSuccess && hipMalloc(&dfu, FQ4_MAT_BYTES(R, C)) == hipSuccess);
+  CHECK(hipMalloc(&dfg, fq4_mat_bytes(0u, R, C)) == hipSuccess && hipMalloc(&dfu, fq4_mat_bytes(0u, R, C)) == hipSuccess);
   CHECK(hipMalloc(&dx, (size_t) M * C * 4) == hipSuccess);
   CHECK(hipMalloc(&daq, (size_t) CAP * C) == hipSuccess && hipMalloc(&dasx, (size_t) CAP * NS * 4) == hipSuccess &&
         hipMalloc(&daxsum, (size_t) CAP * NB * 4) == hipSuccess);
@@ -742,7 +747,8 @@ static void test_fq4_tma_ws_large_prefill() {
         hipMalloc(&doxs2, (size_t) CAP * NBF * 4) == hipSuccess && hipMalloc(&dpart, (size_t) CAP * NSF * 4) == hipSuccess);
   CHECK(hipMemcpy(dqg, hwg.data(), hwg.size(), hipMemcpyHostToDevice) == hipSuccess);
   CHECK(hipMemcpy(dqu, hwu.data(), hwu.size(), hipMemcpyHostToDevice) == hipSuccess);
-  CHECK(fq4_repack_q4k(dqg, R, C, dfg, nullptr) && fq4_repack_q4k(dqu, R, C, dfu, nullptr));
+  const Fq4Mat mfg = wide(dfg), mfu = wide(dfu);
+  CHECK(fq4_repack_q4k(dqg, R, C, &mfg, nullptr) && fq4_repack_q4k(dqu, R, C, &mfu, nullptr));
 
   std::vector<float> hx((size_t) M * C);
   for (float& v : hx) v = randf();
@@ -760,8 +766,8 @@ static void test_fq4_tma_ws_large_prefill() {
   for (uint32_t t = 0; t < M; t += 16u) {
     const uint32_t n = (M - t < 16u) ? (M - t) : 16u;
     Fq4Act asub = {daq + (size_t) t * C, dasx + (size_t) t * NS, daxsum + (size_t) t * NB, C, n, nullptr};
-    CHECK(fq4_mat(dfg, R, C, &asub, n, dy_ref + (size_t) t * R, R, nullptr));
-    CHECK(fq4_mat(dfu, R, C, &asub, n, du_ref + (size_t) t * R, R, nullptr));
+    CHECK(fq4_mat(&mfg, R, C, &asub, n, dy_ref + (size_t) t * R, R, nullptr));
+    CHECK(fq4_mat(&mfu, R, C, &asub, n, du_ref + (size_t) t * R, R, nullptr));
   }
   Fq4Act out1 = {doq1, dosx1, doxs1, R, M, nullptr};
   CHECK(fq4_swiglu_quant(dy_ref, du_ref, M, R, nullptr, &out1, nullptr));
@@ -781,7 +787,7 @@ static void test_fq4_tma_ws_large_prefill() {
   // 1) Single-slice large prefill + canary check
   std::vector<float> ygot((size_t) CAP * R, canary_f);
   CHECK(hipMemcpy(dy_big, ygot.data(), ygot.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
-  CHECK(fq4_mat(dfg, R, C, &act_m, M, dy_big, R, nullptr));
+  CHECK(fq4_mat(&mfg, R, C, &act_m, M, dy_big, R, nullptr));
   CHECK(hipDeviceSynchronize() == hipSuccess);
   CHECK(hipMemcpy(ygot.data(), dy_big, ygot.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
   CHECK(std::memcmp(ygot.data(), yref.data(), (size_t) M * R * 4) == 0);
@@ -789,7 +795,8 @@ static void test_fq4_tma_ws_large_prefill() {
 
   // 2) MultiSpec straddling non-128-aligned slice boundary (48 + 4048 = 4096 -> straddles tile 3 inside CTA 0!)
   constexpr uint32_t R0 = 48, R1 = R - R0;
-  Fq4Out outs_str[2] = {{dfg, R0, dy_big, R}, {dfg + FQ4_MAT_BYTES(R0, C), R1, dy_big + R0, R}};
+  const Fq4Mat mhi = wide(dfg + fq4_mat_bytes(0u, R0, C));
+  Fq4Out outs_str[2] = {{&mfg, R0, dy_big, R}, {&mhi, R1, dy_big + R0, R}};
   std::fill(ygot.begin(), ygot.end(), canary_f);
   CHECK(hipMemcpy(dy_big, ygot.data(), ygot.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
   CHECK(fq4_mat_multi(outs_str, 2, C, &act_m, M, nullptr));
@@ -805,7 +812,7 @@ static void test_fq4_tma_ws_large_prefill() {
   CHECK(hipMemcpy(dosx2, sxgot.data(), sxgot.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
   CHECK(hipMemcpy(doxs2, xsgot.data(), xsgot.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
   Fq4Act out2 = {doq2, dosx2, doxs2, R, CAP, dpart};
-  CHECK(fq4_gate_up_swiglu(dfg, dfu, R, C, &act_m, M, &out2, nullptr));
+  CHECK(fq4_gate_up_swiglu(&mfg, &mfu, R, C, &act_m, M, &out2, nullptr));
   CHECK(hipDeviceSynchronize() == hipSuccess);
   CHECK(hipMemcpy(qgot.data(), doq2, qgot.size(), hipMemcpyDeviceToHost) == hipSuccess);
   CHECK(hipMemcpy(sxgot.data(), dosx2, sxgot.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);

@@ -330,6 +330,10 @@ void round_all(Multi *m)
 
   for (int j = 0; j < n; j++)
     cap[j] = (go[j]->g.spec && go[j]->think_st != THINK_FORCE) ? round_lane_cap(m, go[j], kd[j]) : 0;
+  uint32_t rows = (uint32_t)n;
+  for (int j = 0; j < n; j++)
+    rows += (uint32_t)force_take[j];
+  slack = draft_width_budget(&sv->draft_widths, (uint32_t)n, rows, kd, cap, cf[0], OSMOS_MAX_BLOCK, slack);
   draft_rank_alloc((uint32_t)n, kd, cap, cf[0], OSMOS_MAX_BLOCK, slack, take);
   round_trim_draft_pages(m, go, n, need1 + force_extra_p, cf, take);
 

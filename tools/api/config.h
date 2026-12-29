@@ -38,6 +38,7 @@ typedef struct Config
   OsmosDenseQuant dense_quant;
   char calib[PATH_MAX];
   bool no_draft_depth;
+  bool draft_widths;
   char keep[16];
   bool profile;
   char drafter_feature[16];
@@ -49,6 +50,7 @@ typedef struct Config
   double npu_share;
   unsigned max_context, parallel;
   unsigned max_tokens;
+  bool max_tokens_set, prefill_step_set;
   unsigned max_body_mb; /* optional request body cap in MiB (1..128; 0: default 32 MiB) */
   unsigned kv_tokens;
   double kv_gb;

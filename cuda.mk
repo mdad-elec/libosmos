@@ -31,7 +31,7 @@ CUDA_KERNEL_OBJS := $(patsubst $(KERNEL_DIR)/%.hip,$(CUDA_OBJ)/kernels/%.o,$(CUD
 CUDA_LIB := $(LIB_DIR)/libosmos_cuda.a
 CUDA_TESTS ?= test_kvfmt_gpu test_mv_gpu test_mv_f32_wide_gpu test_mm_gpu test_q8_gpu test_q8_experts_gpu test_cpu_q8_gpu test_quant_gpu \
 	test_quant_pack_gpu test_dq_all_families_gpu \
-	test_attn_gpu test_attn_dec16_gpu test_mg_attn_gpu test_fq4_gpu test_select_gpu test_argmax_gpu \
+	test_attn_gpu test_attn_dec16_gpu test_mg_attn_gpu test_mg_attn_one_gpu test_fq4_gpu test_fq4_packed_gpu test_select_gpu test_argmax_gpu \
 	test_fuse_gpu test_copy_gpu test_gated_mean_gpu test_wait_gpu test_q4x_attn_gpu test_q4x_deltanet_gpu \
 	test_q4x_conv_sum_gpu test_q4x_qsa_gpu test_lsa_gpu test_mm_fp4_gpu test_lfm3_rope_gpu test_w4a4_gpu \
 	test_m5_ops_gpu test_m5_dsa_gpu test_bands_gpu test_m5_head_gpu test_m5_head_mm_gpu test_m5_fuse_gpu test_m5_down_gpu test_m5_down_mm_gpu \

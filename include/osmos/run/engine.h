@@ -7,6 +7,7 @@
 #include "osmos/err.h"
 #include "osmos/model/dense_quant.h"
 #include "osmos/model/state_io.h"
+#include "osmos/run/draft.h"
 
 #define OSMOS_MAX_BLOCK 16 /* a drafter's most drafts a round, any family's */
 #define OSMOS_MAX_LANES 64 /* a round's most sequences at once (osmos-serve's round.c) */
@@ -198,6 +199,7 @@ typedef struct OsmosStats
   uint32_t keep, keep_of;        /* the experts a layer kept (OsmosOptions' keep, as built) of a layer's: 0, 0 where
                                     none are pruned */
   uint32_t draft_max_lanes;      /* active-lane ceiling above which auto-drafting skips (0: unlimited) */
+  DraftWidths draft_widths;      /* a verify step's time by its rows (osmos-serve's --draft-widths), or none measured */
   float resident_frac;           /* expert cache pool room / live expert bytes (0..1; 1.0 when whole/non-streaming) */
   char recur[256];               /* the looped adapter as built (recur_line): "" without one, or at T = 1 */
   char adapter[128];             /* residual-direction adapter summary ("" when none) */

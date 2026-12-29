@@ -81,6 +81,10 @@ void api_metrics(Api *a, Http *h, bool head_only)
            a->model, m.decode_seconds);
   prom_u64(&b, "vllm:prompt_tokens_cached_total", "Total prompt tokens served from prefix cache.", "counter", a->model,
            m.prompt_tokens_cached);
+  prom_u64(&b, "vllm:spec_decode_num_draft_tokens_total", "Total speculative draft tokens proposed.", "counter",
+           a->model, m.draft_proposed);
+  prom_u64(&b, "vllm:spec_decode_num_accepted_tokens_total", "Total speculative draft tokens accepted.", "counter",
+           a->model, m.draft_accepted);
   json_puts(&b, "# HELP vllm:request_success_total Total completed requests by finish reason.\n"
                 "# TYPE vllm:request_success_total counter\n");
   static const char *const reasons[METRIC_FINISH_COUNT] = {"stop", "length", "cancel", "error"};

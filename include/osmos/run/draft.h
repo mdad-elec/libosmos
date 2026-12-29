@@ -101,20 +101,43 @@ static inline bool draft_depth_more(const DraftDepth *d, float conf, const Draft
   return (r->e + p) * r->c > r->e * (r->c + d->row + d->step);
 }
 
-/* deterministic confidence-ranked multi-lane draft budget allocation:
-   selects up to `budget` total drafts across n lanes (<= DRAFT_RANK_MAX_LANES), each with avail[j] candidate drafts
-   capped at cap[j] and per-token confidences conf[j * stride + d]. repeatedly picks the next prefix token (j, out[j])
-   with highest cumulative confidence prod_{t<=d} conf[j * stride + t]; ties break deterministically by smaller depth,
-   then smaller lane index. NaN or out-of-[0,1] confidences fail closed for that lane's suffix. */
-static inline uint32_t draft_rank_alloc(uint32_t n, const int *avail, const int *cap, const float *conf,
-                                        uint32_t stride, uint32_t budget, int *out)
+/* a family's verify time by its rows, a staircase (its kernels compute rows by the tile): measured once, declared by the
+   family (OsmosStats), so a round's width is a pure function of the confidences. n 0: none declared */
+#define DRAFT_WIDTHS_MAX 4
+typedef struct DraftWidths
 {
-  if (!n || !out)
+  uint32_t n;
+  struct
+  {
+    uint32_t rows, us; /* up to rows of them, us */
+  } w[DRAFT_WIDTHS_MAX]; /* ascending */
+  uint32_t step, step_us;    /* past the last: each step rows more, step_us more */
+  uint32_t base_us, lane_us; /* the round's drafting: its pass, and each lane's share */
+} DraftWidths;
+
+static inline uint64_t draft_width_us(const DraftWidths *w, uint64_t rows)
+{
+  if (!w || !w->n || w->n > DRAFT_WIDTHS_MAX || !w->step)
+    return 0u;
+  for (uint32_t i = 0; i < w->n; i++)
+    if (rows <= w->w[i].rows)
+      return w->w[i].us;
+  const uint64_t last = w->w[w->n - 1u].rows, step = w->step;
+  return (uint64_t)w->w[w->n - 1u].us + ((rows - last + step - 1u) / step) * (uint64_t)w->step_us;
+}
+
+/* draft_rank_alloc's walk. with w, *best is the drafts at which rows + the expected ones over the time was greatest */
+static inline uint32_t draft_rank_walk(uint32_t n, const int *avail, const int *cap, const float *conf, uint32_t stride,
+                                       uint32_t budget, int *out, const DraftWidths *w, uint32_t rows, uint32_t *best_n)
+{
+  if (!n || !out || n > DRAFT_RANK_MAX_LANES)
     return 0;
   for (uint32_t j = 0; j < n; j++)
     out[j] = 0;
-  if (!budget || !avail || !cap || !conf || n > DRAFT_RANK_MAX_LANES)
+  if (!budget || !avail || !cap || !conf)
     return 0;
+  if (w && (!best_n || !w->n || w->n > DRAFT_WIDTHS_MAX || !w->step))
+    w = NULL;
   int lim[DRAFT_RANK_MAX_LANES];
   float cum[DRAFT_RANK_MAX_LANES];
   for (uint32_t j = 0; j < n; j++)
@@ -128,6 +151,9 @@ static inline uint32_t draft_rank_alloc(uint32_t n, const int *avail, const int 
     cum[j] = 1.0f;
   }
   uint32_t total = 0;
+  double e = rows, best_e = rows;
+  const uint64_t draft_us = w ? (uint64_t)w->base_us + (uint64_t)n * (uint64_t)w->lane_us : 0u;
+  uint64_t best_us = w ? draft_width_us(w, rows) + draft_us : 0u;
   while (total < budget)
   {
     int best = -1;
@@ -152,8 +178,38 @@ static inline uint32_t draft_rank_alloc(uint32_t n, const int *avail, const int 
     cum[best] = best_cum;
     out[best]++;
     total++;
+    if (!w)
+      continue;
+    e += best_cum;
+    const uint64_t us = draft_width_us(w, (uint64_t)rows + (uint64_t)total) + draft_us;
+    if (e * (double)best_us > best_e * (double)us)
+      best_e = e, best_us = us, *best_n = total;
   }
   return total;
+}
+
+/* deterministic confidence-ranked multi-lane draft budget allocation:
+   selects up to `budget` total drafts across n lanes (<= DRAFT_RANK_MAX_LANES), each with avail[j] candidate drafts
+   capped at cap[j] and per-token confidences conf[j * stride + d]. repeatedly picks the next prefix token (j, out[j])
+   with highest cumulative confidence prod_{t<=d} conf[j * stride + t]; ties break deterministically by smaller depth,
+   then smaller lane index. NaN or out-of-[0,1] confidences fail closed for that lane's suffix. */
+static inline uint32_t draft_rank_alloc(uint32_t n, const int *avail, const int *cap, const float *conf,
+                                        uint32_t stride, uint32_t budget, int *out)
+{
+  return draft_rank_walk(n, avail, cap, conf, stride, budget, out, NULL, 0, NULL);
+}
+
+/* the budget, at most the one given, whose drafts raise the round's expected tokens per unit of time the most: rows are
+   the round's before its drafts (each lane's own token, and forced ones), each a token. equal: the fewer rows */
+static inline uint32_t draft_width_budget(const DraftWidths *w, uint32_t n, uint32_t rows, const int *avail,
+                                          const int *cap, const float *conf, uint32_t stride, uint32_t budget)
+{
+  if (!w || !w->n || w->n > DRAFT_WIDTHS_MAX || !w->step || !n || n > DRAFT_RANK_MAX_LANES)
+    return budget;
+  int out[DRAFT_RANK_MAX_LANES];
+  uint32_t best = 0;
+  (void)draft_rank_walk(n, avail, cap, conf, stride, budget, out, w, rows, &best);
+  return best;
 }
 
 /* deterministic cumulative confidence floor by lane count & expert cache residency (zero timing dependence):

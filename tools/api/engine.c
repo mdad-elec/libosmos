@@ -61,6 +61,8 @@ void engine_end_locked(Engine *e, Run *r, const char *finish, const char *why)
       e->metrics.prompt_tokens_computed += r->prompt_done;
       e->metrics.prompt_tokens_cached += r->reused;
       e->metrics.generation_tokens += (uint64_t)r->n;
+      e->metrics.draft_proposed += r->draft_proposed;
+      e->metrics.draft_accepted += r->draft_accepted;
       if (r->prompt_ms > 0.0 && isfinite(r->prompt_ms))
         e->metrics.prompt_seconds += r->prompt_ms / 1e3;
       if (r->decode_ms > 0.0 && isfinite(r->decode_ms))

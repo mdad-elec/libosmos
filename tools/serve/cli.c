@@ -171,7 +171,7 @@ void serve_cli_print_help(FILE *out)
         "  --rope-stages <f:s,...>    YaRN RoPE stages (from:factor,...)\n\n"
         "Context, batching & memory:\n"
         "  --max-context N[k|m]       Max sequence context (default 1048576, 1..16777216)\n"
-        "  --max-tokens N[k|m]        Max tokens per prefill step (default 2048, 1..16777216)\n"
+        "  --prefill-step N[k|m]      Max tokens per prefill step (alias --max-tokens, not an output cap; default 2048)\n"
         "  --parallel N               Concurrent conversation lanes (1..64; enables framed protocol)\n"
         "  --budget GiB|auto          GPU weight budget (default auto)\n"
         "  --fill GiB                 System RAM kept free (default 8 GiB, >= 0)\n"
@@ -189,6 +189,7 @@ void serve_cli_print_help(FILE *out)
         "  --draft-max N              Max drafts per lane per round (0..16; 0=drafter block)\n"
         "  --draft-cum F              Cumulative draft confidence floor in [0, 1] (0=default)\n"
         "  --no-draft-depth           Disable adaptive draft depth gating\n"
+        "  --draft-widths             Size draft rounds to the model's measured verify steps (helps at 4+ streams)\n"
         "  --drafter-feature <feat>   DFlash2 tap feature when absent in GGUF (mean|hc_mixed)\n"
         "  --vision <mmproj>          Native GPU vision projector GGUF\n"
         "  --vision-tokens N          Max merged vision patches per image (default 4096 Qwen & Muse / 3025 Pixtral,\n"
@@ -223,7 +224,8 @@ bool serve_cli_parse(int argc, char **argv, ServeArgs *a, char err[OSMOS_ERR])
 {
   osmos_clear(err);
   memset(a, 0, sizeof *a);
-  const char *max_ctx_s = NULL, *max_tok_s = NULL, *budget_s = NULL, *fill_s = NULL, *par_s = NULL;
+  const char *max_ctx_s = NULL, *max_tok_s = NULL, *prefill_step_s = NULL, *budget_s = NULL, *fill_s = NULL;
+  const char *par_s = NULL;
   const char *kv_tok_s = NULL, *kv_gb_s = NULL, *eos_s = NULL, *share_s = NULL;
   const char *draft_max_s = NULL, *draft_cum_s = NULL, *keep_s = NULL, *vision_tok_s = NULL;
   const char *recur_passes_s = NULL, *recur_cd_s = NULL, *cd_ref = NULL;
@@ -246,6 +248,7 @@ bool serve_cli_parse(int argc, char **argv, ServeArgs *a, char err[OSMOS_ERR])
       {"--q8-dense", &a->q8_dense},
       {"--q5k-dense", &a->q5k_dense},
       {"--no-draft-depth", &a->no_draft_depth},
+      {"--draft-widths", &a->draft_widths},
       {"--profile", &a->profile},
       {"--stats", &a->stats},
       {"--no-slots", &a->no_slots},
@@ -262,7 +265,8 @@ bool serve_cli_parse(int argc, char **argv, ServeArgs *a, char err[OSMOS_ERR])
       {"--adapter", &a->adapter},       {"--adapter-strength", &ad_str_s},
       {"--adapter-rank", &ad_rank_s},   {"--adapter-layers", &a->adapter_layers},
       {"--lsa", &a->lsa},               {"--max-context", &max_ctx_s},
-      {"--max-tokens", &max_tok_s},     {"--budget", &budget_s},
+      {"--max-tokens", &max_tok_s},     {"--prefill-step", &prefill_step_s},
+      {"--budget", &budget_s},
       {"--fill", &fill_s},              {"--parallel", &par_s},
       {"--kv-tokens", &kv_tok_s},       {"--kv-gb", &kv_gb_s},
       {"--eos", &eos_s},                {"--answer-after", &a->answer_after},
@@ -338,8 +342,12 @@ bool serve_cli_parse(int argc, char **argv, ServeArgs *a, char err[OSMOS_ERR])
     return osmos_fail(err, "--slot-days '%s': number in 0..%.0f", slot_days_s, SERVE_SLOT_DAYS_MAX);
   if (!serve_parse_scaled_u32(max_ctx_s, SERVE_MAX_CTX_DEFAULT, 1, SERVE_CTX_LIMIT, &a->max_ctx))
     return osmos_fail(err, "--max-context '%s': integer (or Nk/Nm) in 1..%u", max_ctx_s, SERVE_CTX_LIMIT);
-  if (!serve_parse_scaled_u32(max_tok_s, SERVE_MAX_TOK_DEFAULT, 1, SERVE_CTX_LIMIT, &a->max_tokens))
-    return osmos_fail(err, "--max-tokens '%s': integer (or Nk/Nm) in 1..%u", max_tok_s, SERVE_CTX_LIMIT);
+  if (prefill_step_s && max_tok_s)
+    return osmos_fail(err, "--prefill-step and --max-tokens cannot be combined");
+  const char *step_s = prefill_step_s ? prefill_step_s : max_tok_s;
+  const char *step_flag = prefill_step_s ? "--prefill-step" : "--max-tokens";
+  if (!serve_parse_scaled_u32(step_s, SERVE_MAX_TOK_DEFAULT, 1, SERVE_CTX_LIMIT, &a->max_tokens))
+    return osmos_fail(err, "%s '%s': integer (or Nk/Nm) in 1..%u", step_flag, step_s, SERVE_CTX_LIMIT);
   if (!serve_parse_u32(draft_max_s, 0, 0, OSMOS_MAX_BLOCK, &a->draft_max))
     return osmos_fail(err, "--draft-max '%s': whole count in 0..%u", draft_max_s, (unsigned)OSMOS_MAX_BLOCK);
   if (a->drafter_feature && strcmp(a->drafter_feature, "mean") && strcmp(a->drafter_feature, "hc_mixed"))
@@ -348,6 +356,10 @@ bool serve_cli_parse(int argc, char **argv, ServeArgs *a, char err[OSMOS_ERR])
   if (!serve_parse_num(draft_cum_s, 0.0, 0.0, 1.0, &dc) || (dc > 0.0 && (float)dc < FLT_MIN))
     return osmos_fail(err, "--draft-cum '%s': cumulative confidence floor in [0, 1] (0: default)", draft_cum_s);
   a->draft_cum = (float)dc;
+  if (a->draft_widths && !a->dspark)
+    return osmos_fail(err, "--draft-widths requires --dspark / --drafter");
+  if (a->draft_widths && (a->draft_max || a->draft_cum > 0.0f))
+    return osmos_fail(err, "--draft-widths cannot be combined with --draft-max or --draft-cum");
   if (keep_s && !serve_parse_u32(keep_s, 0, 1, UINT32_MAX, &a->keep))
     return osmos_fail(err, "--keep '%s': whole count of experts/layer >= 1", keep_s);
   if (a->keep && !a->picks)
@@ -404,7 +416,7 @@ bool serve_cli_parse(int argc, char **argv, ServeArgs *a, char err[OSMOS_ERR])
     return osmos_fail(err, "--parallel '%s': integer in 1..%u", par_s, (unsigned)OSMOS_MAX_LANES);
   const uint32_t step_cap = a->max_tokens < a->max_ctx ? a->max_tokens : a->max_ctx;
   if (lanes_u > step_cap)
-    return osmos_fail(err, "--parallel %u exceeds min(--max-tokens, --max-context) (%u)", lanes_u, step_cap);
+    return osmos_fail(err, "--parallel %u exceeds min(%s, --max-context) (%u)", lanes_u, step_flag, step_cap);
   a->lanes = (int)lanes_u;
   a->framed = par_s != NULL;
   uint32_t cpu_u = 0;
