@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- `osmos-api` accepts the benchmark driver's `draft_max` and `draft_cum` pack settings. Both default to the
+  existing automatic behavior. Invalid limits and conflicts with `draft_widths` fail at configuration time.
+
 ## [0.39.1]: NPU Linux 7.4 `amdxdna` `-EFAULT` Diagnostics & Imported DMA-BUF Pre-Faulting
 
 Addresses [#188](https://github.com/mrsirg97-rgb/libosmos/issues/188) (thanks to `@nackenlanger` for reporting the Linux 7.4 NPU `-EFAULT` failure and tracking down the upstream `amdxdna` commits `df4d5352063a`, `e32e83a6c5ec`, and `amd/xdna-driver#1915`):
